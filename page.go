@@ -1,0 +1,203 @@
+package vayu
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"html/template"
+	"io"
+	"io/fs"
+	"mime"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// pageEngine renders html/templates (auto-escaping on).
+type pageEngine struct {
+	tpl *template.Template
+}
+
+func newPageEngine() *pageEngine { return &pageEngine{} }
+
+// Templates loads templates from a glob pattern, e.g. "views/*.html".
+// Layouts/components are just named templates ({{define "layout"}}...).
+func (a *App) Templates(pattern string) error {
+	t, err := template.ParseGlob(pattern)
+	if err != nil {
+		return err
+	}
+	a.templates.tpl = t
+	return nil
+}
+
+// TemplatesFS loads templates from an fs.FS (embed.FS friendly).
+func (a *App) TemplatesFS(fsys fs.FS, pattern string) error {
+	t, err := template.ParseFS(fsys, pattern)
+	if err != nil {
+		return err
+	}
+	a.templates.tpl = t
+	return nil
+}
+
+// Render renders a named template as the HTML response.
+func (c *ctx) Render(name string, data any) error {
+	if c.app.templates.tpl == nil {
+		return Err(500, "no templates loaded (call app.Templates first)")
+	}
+	var buf bytes.Buffer
+	if err := c.app.templates.tpl.ExecuteTemplate(&buf, name, data); err != nil {
+		return Err(500, "template render: "+err.Error())
+	}
+	c.Set("Content-Type", "text/html; charset=utf-8")
+	c.respBody = buf.Bytes()
+	return nil
+}
+
+// Page registers a server-rendered page route.
+func (a *App) Page(path, templateName string, data func(c Ctx) (any, error)) *Route {
+	return a.Get(path, func(c Ctx) error {
+		d, err := data(c)
+		if err != nil {
+			return err
+		}
+		return c.Render(templateName, d)
+	})
+}
+
+// Static serves files from dir under prefix, with ETag + cache headers.
+// Path traversal is rejected.
+func (a *App) Static(prefix, dir string) {
+	prefix = "/" + strings.Trim(prefix, "/")
+	handler := func(c Ctx) error {
+		cc := c.(*ctx)
+		rel := c.Params("wildcard")
+		if rel == "" {
+			rel = strings.TrimPrefix(cc.path, prefix)
+		}
+		rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+		full := filepath.Join(dir, rel)
+		if !strings.HasPrefix(full, filepath.Clean(dir)+string(os.PathSeparator)) &&
+			full != filepath.Clean(dir) {
+			return Err(403, "forbidden")
+		}
+		info, err := os.Stat(full)
+		if err != nil || info.IsDir() {
+			return Err(404, "not found")
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return Err(500, "read file")
+		}
+		sum := sha256.Sum256(data)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		c.Set("ETag", etag)
+		c.Set("Cache-Control", "public, max-age=3600")
+		if c.Get("If-None-Match") == etag {
+			c.Status(304)
+			return nil
+		}
+		ct := mime.TypeByExtension(filepath.Ext(full))
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		c.Set("Content-Type", ct)
+		cc.respBody = data
+		return nil
+	}
+	a.Get(prefix+"/*wildcard", handler)
+}
+
+// SendFile sends a file as the response. On HTTP/1.1 it streams via
+// io.Copy (sendfile on Linux) instead of buffering the whole file.
+func (c *ctx) SendFile(path string) error {
+	return c.sendFile(path, "inline", filepath.Base(path))
+}
+
+// Download sends a file as an attachment.
+func (c *ctx) Download(path, filename string) error {
+	return c.sendFile(path, "attachment", filename)
+}
+
+func (c *ctx) sendFile(path, disposition, filename string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return Err(404, "file not found")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return Err(404, "file not found")
+	}
+	ct := mime.TypeByExtension(filepath.Ext(path))
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	c.Set("Content-Type", ct)
+	c.Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, filename))
+	if c.conn != nil {
+		var b strings.Builder
+		fmt.Fprintf(&b, "HTTP/1.1 %d OK\r\n", c.status)
+		for k, vs := range c.respHeader {
+			for _, v := range vs {
+				fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+			}
+		}
+		fmt.Fprintf(&b, "Content-Length: %d\r\n\r\n", info.Size())
+		if err := c.flushFn([]byte(b.String())); err != nil {
+			return err
+		}
+		c.streaming = true
+		c.written = true
+		_, err = io.Copy(c.conn, f) // sendfile fast path on Linux
+		return err
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return Err(500, "read file")
+	}
+	c.respBody = data
+	return nil
+}
+
+type fragEntry struct {
+	body    []byte
+	expires time.Time
+}
+
+// RenderCached renders a template fragment with TTL caching.
+func (c *ctx) RenderCached(name string, data any, ttl time.Duration) error {
+	key := name
+	c.app.fragMu.Lock()
+	if c.app.fragCache == nil {
+		c.app.fragCache = map[string]fragEntry{}
+	}
+	if e, ok := c.app.fragCache[key]; ok && time.Now().Before(e.expires) {
+		body := e.body
+		c.app.fragMu.Unlock()
+		c.Set("Content-Type", "text/html; charset=utf-8")
+		c.Set("X-Fragment-Cache", "hit")
+		c.respBody = body
+		return nil
+	}
+	c.app.fragMu.Unlock()
+	if err := c.Render(name, data); err != nil {
+		return err
+	}
+	c.app.fragMu.Lock()
+	c.app.fragCache[key] = fragEntry{body: append([]byte{}, c.respBody...),
+		expires: time.Now().Add(ttl)}
+	c.app.fragMu.Unlock()
+	c.Set("X-Fragment-Cache", "miss")
+	return nil
+}
+
+// InvalidateFragment drops a cached fragment (call from update workflows).
+func (a *App) InvalidateFragment(name string) {
+	a.fragMu.Lock()
+	defer a.fragMu.Unlock()
+	delete(a.fragCache, name)
+}

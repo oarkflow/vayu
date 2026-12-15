@@ -1,0 +1,19 @@
+{
+  "addr": ":8080",
+  "cells": 4,
+  "reactor": "",
+  "maxConns": 10000,
+  "readTimeoutSec": 10,
+  "writeTimeoutSec": 30,
+  "idleTimeoutSec": 120,
+  "adminPath": "/admin",
+  "metricsPath": "/metrics",
+  "journalDir": "data/journal",
+  "kvPath": "data/kv.json",
+  "credentialsPath": "data/creds.json",
+  "credentialsKeyEnv": "VAYU_CRED_KEY",
+  "tlsCert": "",
+  "tlsKey": "",
+  "http3Addr": "",
+  "altSvc": ""
+}

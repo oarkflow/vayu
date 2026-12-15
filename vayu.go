@@ -1,0 +1,923 @@
+// Package vayu is a zero-dependency, multi-protocol HTTP server framework
+// for Go: Fiber-like API, compiled router, workflow/DAG pipelines, page
+// rendering, WebSocket, SSE, raw TCP/UDP. Standard library only.
+package vayu
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Protocols is a bitmask of enabled protocols.
+type Protocols uint32
+
+const (
+	HTTP1 Protocols = 1 << iota
+	HTTP2
+	HTTP3 // reserved: QUIC transport is on the roadmap, see ARCHITECTURE.md
+	WebSocketProto
+	SSEProto
+	RawTCP
+	RawUDP
+)
+
+// Config configures an App. Zero values get production defaults.
+type Config struct {
+	AppName          string
+	Protocols        Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
+	MaxHeaderBytes   int       // default 64 KiB
+	MaxBodyBytes     int64     // default 10 MiB
+	ReadTimeout      time.Duration
+	WriteTimeout     time.Duration
+	IdleTimeout      time.Duration
+	ShutdownGrace    time.Duration
+	ServerHeader     string // default "Vayu"; set "-" to omit
+	AltSvc           string // optional Alt-Svc header value
+	QUICRetry        bool   // require Retry address validation for HTTP/3
+	QUICMaxEarlyData int    // >0 enables 0-RTT session tickets
+	QPACKCapacity    int    // QPACK dynamic table capacity (0 = static only)
+	MaxConns         int    // max concurrent TCP connections (0 = unlimited)
+	Cells            int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Reactor          string // "" (goroutine) or "epoll" (Linux reactor, plaintext H1)
+	ReactorInline    bool   // run handlers on reactor goroutine (fast, handlers must not block)
+	CaseSensitive    bool   // routing case sensitivity (default true paths, methods always)
+	StrictRouting    bool   // trailing slash strict (default: /a == /a/)
+	ErrorHandler     func(c *ctx, err error) error
+	DisableDate      bool
+}
+
+func (cfg *Config) defaults() {
+	if cfg.Protocols == 0 {
+		cfg.Protocols = HTTP1 | HTTP2 | WebSocketProto | SSEProto
+	}
+	if cfg.MaxHeaderBytes <= 0 {
+		cfg.MaxHeaderBytes = 64 << 10
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = 10 << 20
+	}
+	if cfg.ReadTimeout <= 0 {
+		cfg.ReadTimeout = 30 * time.Second
+	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 30 * time.Second
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = 120 * time.Second
+	}
+	if cfg.ShutdownGrace <= 0 {
+		cfg.ShutdownGrace = 15 * time.Second
+	}
+	if cfg.ServerHeader == "" {
+		cfg.ServerHeader = "Vayu"
+	}
+}
+
+// Handler is the universal handler/node signature (Fiber-style).
+// Ctx is an interface; the concrete implementation is pooled internally.
+type Handler func(c Ctx) error
+
+// Ctx is the request/workflow context passed to handlers.
+type Ctx interface {
+	Method() string
+	Path() string
+	Host() string
+	Protocol() string
+	Authority() string
+	RemoteIP() string
+	App() *App
+	Context() context.Context
+	SetContext(ctx context.Context)
+	RouteName() string
+	Clone() Ctx
+	Params(key string) string
+	ParamsInt(key string) int
+	AllParams() map[string]string
+	Query(key string) string
+	QueryInt(key string, def int) int
+	Get(key string) string
+	Headers() map[string][]string
+	Cookie(name string) string
+	SetCookie(name, value string, maxAge int)
+	Body() []byte
+	JSONData() any
+	BindJSON(v any) error
+	FormValue(key string) string
+	Locals(key string, v ...any) any
+	Var(key string, v ...any) any
+	Output(key string, v ...any) any
+	Status(code int) Ctx
+	StatusCode() int
+	Set(key, value string) Ctx
+	Append(key, value string) Ctx
+	SetTrailer(key, value string)
+	SendString(s string) error
+	SendBytes(b []byte) error
+	JSON(v any) error
+	JSONMap(m Map) error
+	JSONString(s string) error
+	JSONBuilder() *JSONBuilder
+	HTML(s string) error
+	NoContent() error
+	Redirect(location string, status ...int) error
+	Render(name string, data any) error
+	RenderCached(name string, data any, ttl time.Duration) error
+	SendFile(path string) error
+	Download(path, filename string) error
+	ResponseBody() []byte
+	SetResponseBody(b []byte)
+	WebSocket() (*WSConn, error)
+	StartSSE() error
+	SSEvent(event string, data any) error
+	SSEComment(s string) error
+	LastEventID() string
+	Tunnel(addr string) error
+	StdRequest() *http.Request
+	ReadGRPCMessage() ([]byte, error)
+	SendGRPCMessage(payload []byte) error
+	GRPCError(code int, message string) error
+}
+
+// Middleware wraps a Handler (onion model).
+type Middleware func(next Handler) Handler
+
+// Map is a convenience JSON object type.
+type Map map[string]any
+
+// HTTPError carries a status code through the error handler.
+type HTTPError struct {
+	Status  int
+	Message string
+}
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("%d %s", e.Status, e.Message) }
+
+// Err creates an HTTPError.
+func Err(status int, msg string) error { return &HTTPError{Status: status, Message: msg} }
+
+// App is the server application.
+type App struct {
+	cfg        Config
+	router     *router
+	middleware []Middleware
+	methods    *methodRegistry
+	templates  *pageEngine
+	flows      map[string]*Flow
+	workflows  map[string]*WorkflowDef
+	nodes      map[string]Handler
+	executions []*Execution
+	execMu     sync.Mutex
+	execSeq    int64
+
+	mu              sync.Mutex
+	listeners       []net.Listener
+	servers         []*http.Server
+	conns           sync.WaitGroup
+	active          map[net.Conn]bool
+	closing         bool
+	addr            string
+	done            chan struct{}
+	tcpApps         []tcpService
+	udpApps         []udpService
+	schedMu         sync.Mutex
+	jobs            []*scheduledJob
+	schedOn         bool
+	events          map[string][]Handler
+	queues          map[string]chan any
+	journal         *journal
+	datagramHandler func(remote string, data []byte, send func([]byte) error)
+	kvMu            sync.Mutex
+	kvCache         map[string]any
+	kvStore         *KVStore
+	dbMu            sync.Mutex
+	dbs             map[string]*sql.DB
+	errorWorkflow   string
+	metricsOnce     sync.Once
+	metrics         *metrics
+	tracer          Tracer
+	creds           *credentialStore
+	acme            *acmeClient
+	fragMu          sync.Mutex
+	fragCache       map[string]fragEntry
+}
+
+// New creates an App.
+func New(cfg ...Config) *App {
+	var c Config
+	if len(cfg) > 0 {
+		c = cfg[0]
+	}
+	c.defaults()
+	a := &App{
+		cfg:       c,
+		router:    newRouter(c.StrictRouting),
+		methods:   newMethodRegistry(),
+		templates: newPageEngine(),
+		active:    map[net.Conn]bool{},
+		done:      make(chan struct{}),
+		flows:     map[string]*Flow{},
+		workflows: map[string]*WorkflowDef{},
+		nodes:     map[string]Handler{},
+	}
+	return a
+}
+
+// Config returns the app config.
+func (a *App) Config() Config { return a.cfg }
+
+// Use adds global middleware.
+func (a *App) Use(mw ...Middleware) *App {
+	a.middleware = append(a.middleware, mw...)
+	return a
+}
+
+func (a *App) chain(h Handler, extra []Middleware) Handler {
+	// extra (route/group) middleware wraps inside global middleware.
+	for i := len(extra) - 1; i >= 0; i-- {
+		h = extra[i](h)
+	}
+	for i := len(a.middleware) - 1; i >= 0; i-- {
+		h = a.middleware[i](h)
+	}
+	return h
+}
+
+// dispatch routes a context and runs the handler chain. It is the single
+// entry point shared by HTTP/1.1, HTTP/2, and tests.
+func (a *App) dispatch(c *ctx) {
+	route, params, allow := a.router.match(c.method, c.host, c.path, c.paramBuf[:0])
+	if route == nil {
+		if len(allow) > 0 {
+			c.Set("Allow", strings.Join(allow, ", "))
+			if c.method == "OPTIONS" {
+				c.Status(204)
+				return
+			}
+			a.fail(c, Err(405, "Method Not Allowed"))
+			return
+		}
+		a.fail(c, Err(404, "Not Found"))
+		return
+	}
+	c.params = params
+	c.route = route
+	c.routeName = route.Name
+	if err := route.handler(c); err != nil {
+		a.fail(c, err)
+	}
+}
+
+func (a *App) fail(c *ctx, err error) {
+	if c.written || c.streaming {
+		return
+	}
+	if a.cfg.ErrorHandler != nil {
+		if e := a.cfg.ErrorHandler(c, err); e == nil {
+			return
+		}
+	}
+	status := 500
+	msg := "Internal Server Error"
+	var he *HTTPError
+	if errors.As(err, &he) {
+		status, msg = he.Status, he.Message
+	}
+	c.status = status
+	c.respBody = nil
+	_ = c.JSON(Map{"error": msg, "status": status})
+	c.status = status
+}
+
+// Addr returns the address the main listener is bound to (after Start).
+func (a *App) Addr() string { return a.addr }
+
+// Shutdown gracefully stops listeners and drains connections.
+func (a *App) Shutdown(ctx context.Context) error {
+	a.mu.Lock()
+	if !a.closing {
+		close(a.done)
+	}
+	a.closing = true
+	lns := a.listeners
+	srvs := a.servers
+	a.mu.Unlock()
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
+	for _, s := range srvs {
+		_ = s.Shutdown(ctx)
+	}
+	done := make(chan struct{})
+	go func() { a.conns.Wait(); close(done) }()
+	// Brief drain window, then force-close remaining (idle keep-alive) conns.
+	select {
+	case <-done:
+		return nil
+	case <-time.After(150 * time.Millisecond):
+	}
+	a.mu.Lock()
+	for conn := range a.active {
+		_ = conn.Close()
+	}
+	a.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *App) isClosing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closing
+}
+
+// ---------------- Ctx ----------------
+
+type param struct{ key, val string }
+
+// Ctx is the request context. It is valid only during the handler call;
+// use Clone to retain data in goroutines.
+type ctx struct {
+	app       *App
+	reqCtx    context.Context
+	method    string
+	path      string
+	host      string
+	protocol  string // "http1" | "http2" | "http3"
+	authority string // CONNECT target
+	remoteIP  string
+
+	params    []param
+	paramBuf  [8]param
+	route     *Route
+	routeName string
+	headers   map[string][]string // lower-case keys
+	// common request headers kept in fields (no map store on hot path)
+	hdrHost, hdrUserAgent, hdrAccept, hdrContentType, hdrAuthorization, hdrCookie string
+	query                                                                         url.Values
+	rawQuery                                                                      string
+	body                                                                          []byte
+	jsonData                                                                      any
+	jsonOK                                                                        bool
+
+	status      int
+	contentType string
+	respHeader  map[string][]string
+	respBody    []byte
+	bodyStr     string
+	jsonBuf     []byte
+	jsonBuilder *JSONBuilder
+	written     bool
+	streaming   bool
+	headOnly    bool
+
+	// transport hooks
+	conn      net.Conn
+	bufReader io.Reader // buffered reader over conn (H1)
+	flushFn   func([]byte) error
+	stdReq    *http.Request
+	stdResp   http.ResponseWriter
+
+	vars     map[string]any
+	outputs  map[string]any
+	flowPort string
+	ws       *WSConn
+	h3wsR    io.Reader
+	h3wsW    io.Writer
+	trailers map[string][]string
+	locals   map[string]any
+	stateMu  *sync.Mutex
+}
+
+var ctxPool sync.Pool
+
+func getCtx(app *App) *ctx {
+	if v := ctxPool.Get(); v != nil {
+		c := v.(*ctx)
+		c.app = app
+		return c
+	}
+	return newCtx(app)
+}
+
+func putCtx(c *ctx) {
+	if c.streaming || c.ws != nil {
+		return
+	}
+	mu := c.stateMu
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	jb := c.jsonBuf
+	jbd := c.jsonBuilder
+	*c = ctx{
+		headers:     c.headers,
+		respHeader:  c.respHeader,
+		stateMu:     mu,
+		jsonBuf:     jb[:0],
+		jsonBuilder: jbd,
+	}
+	// Keep header slices (cap) for reuse; empty values read as absent.
+	for k, vs := range c.headers {
+		c.headers[k] = vs[:0]
+	}
+	for k, vs := range c.respHeader {
+		c.respHeader[k] = vs[:0]
+	}
+	c.reqCtx = context.Background()
+	c.status = 200
+	ctxPool.Put(c)
+}
+
+func newCtx(app *App) *ctx {
+	return &ctx{
+		app: app, reqCtx: context.Background(), status: 200, stateMu: &sync.Mutex{},
+		headers: map[string][]string{}, respHeader: map[string][]string{},
+		// vars/outputs/locals are lazily allocated (hot-path saving)
+	}
+}
+
+// Context returns the request context (cancelled on disconnect/timeout).
+func (c *ctx) Context() context.Context { return c.reqCtx }
+
+// SetContext replaces the request context.
+func (c *ctx) SetContext(ctx context.Context) { c.reqCtx = ctx }
+
+func (c *ctx) Method() string    { return c.method }
+func (c *ctx) Path() string      { return c.path }
+func (c *ctx) Host() string      { return c.host }
+func (c *ctx) Protocol() string  { return c.protocol }
+func (c *ctx) Authority() string { return c.authority }
+func (c *ctx) RemoteIP() string  { return c.remoteIP }
+
+// App returns the owning App.
+func (c *ctx) App() *App { return c.app }
+
+// RouteName returns the matched route's name.
+func (c *ctx) RouteName() string { return c.routeName }
+
+// Clone returns a shallow copy safe to retain after the handler returns
+// (streaming/websocket hooks are dropped).
+func (c *ctx) Clone() Ctx {
+	cp := *c
+	cp.conn, cp.flushFn, cp.stdResp, cp.ws = nil, nil, nil, nil
+	cp.streaming, cp.written = false, true
+	return &cp
+}
+
+// SetTrailer sets a response trailer (HTTP/2/H3; gRPC status etc).
+func (c *ctx) SetTrailer(key, value string) {
+	if c.trailers == nil {
+		c.trailers = map[string][]string{}
+	}
+	c.trailers[key] = append(c.trailers[key], value)
+}
+
+// Params returns a route parameter.
+func (c *ctx) Params(key string) string {
+	for _, p := range c.params {
+		if p.key == key {
+			return p.val
+		}
+	}
+	return ""
+}
+
+// ParamsInt returns a route parameter as int (0 on failure).
+func (c *ctx) ParamsInt(key string) int {
+	n, _ := strconv.Atoi(c.Params(key))
+	return n
+}
+
+// AllParams returns all route parameters.
+func (c *ctx) AllParams() map[string]string {
+	m := make(map[string]string, len(c.params))
+	for _, p := range c.params {
+		m[p.key] = p.val
+	}
+	return m
+}
+
+// Query returns a query parameter (first value).
+func (c *ctx) Query(key string) string {
+	c.parseQuery()
+	return c.query.Get(key)
+}
+
+// QueryInt returns a query parameter as int with a default.
+func (c *ctx) QueryInt(key string, def int) int {
+	if v := c.Query(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func (c *ctx) parseQuery() {
+	if c.query == nil {
+		c.query, _ = url.ParseQuery(c.rawQuery)
+		if c.query == nil {
+			c.query = url.Values{}
+		}
+	}
+}
+
+// Get returns a request header.
+func (c *ctx) Get(key string) string {
+	switch key {
+	case "Host", "host":
+		if c.hdrHost != "" {
+			return c.hdrHost
+		}
+		return c.host
+	case "User-Agent", "user-agent":
+		if c.hdrUserAgent != "" {
+			return c.hdrUserAgent
+		}
+	case "Accept", "accept":
+		if c.hdrAccept != "" {
+			return c.hdrAccept
+		}
+	case "Content-Type", "content-type":
+		if c.hdrContentType != "" {
+			return c.hdrContentType
+		}
+	case "Authorization", "authorization":
+		if c.hdrAuthorization != "" {
+			return c.hdrAuthorization
+		}
+	case "Cookie", "cookie":
+		if c.hdrCookie != "" {
+			return c.hdrCookie
+		}
+	}
+	if vs := c.headers[strings.ToLower(key)]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
+}
+
+// setCommonHeader stores a common header in a field; false = use map.
+func (c *ctx) setCommonHeader(key, val string) bool {
+	switch key {
+	case "host":
+		c.hdrHost = val
+	case "user-agent":
+		c.hdrUserAgent = val
+	case "accept":
+		c.hdrAccept = val
+	case "content-type":
+		c.hdrContentType = val
+	case "authorization":
+		c.hdrAuthorization = val
+	case "cookie":
+		c.hdrCookie = val
+	default:
+		return false
+	}
+	return true
+}
+
+// Headers returns all request headers (lower-case keys).
+func (c *ctx) Headers() map[string][]string {
+	// Materialize common headers kept in fields.
+	for _, kv := range [][2]string{
+		{"host", c.hdrHost}, {"user-agent", c.hdrUserAgent},
+		{"accept", c.hdrAccept}, {"content-type", c.hdrContentType},
+		{"authorization", c.hdrAuthorization}, {"cookie", c.hdrCookie},
+	} {
+		if kv[1] != "" && len(c.headers[kv[0]]) == 0 {
+			c.headers[kv[0]] = []string{kv[1]}
+		}
+	}
+	return c.headers
+}
+
+// Body returns the raw request body.
+func (c *ctx) Body() []byte { return c.body }
+
+// BindJSON decodes the JSON body into v.
+func (c *ctx) BindJSON(v any) error {
+	if len(c.body) == 0 {
+		return Err(400, "empty body")
+	}
+	if err := json.Unmarshal(c.body, v); err != nil {
+		return Err(400, "invalid JSON: "+err.Error())
+	}
+	return nil
+}
+
+// JSONData returns the body decoded as generic JSON (cached).
+func (c *ctx) JSONData() any {
+	if !c.jsonOK {
+		c.jsonOK = true
+		if len(c.body) > 0 {
+			_ = json.Unmarshal(c.body, &c.jsonData)
+		}
+	}
+	return c.jsonData
+}
+
+// FormValue returns a form field (urlencoded or query fallback).
+func (c *ctx) FormValue(key string) string {
+	if strings.Contains(c.Get("Content-Type"), "application/x-www-form-urlencoded") {
+		if vs, err := url.ParseQuery(string(c.body)); err == nil {
+			if v := vs.Get(key); v != "" {
+				return v
+			}
+		}
+	}
+	return c.Query(key)
+}
+
+// Cookie returns a request cookie value.
+func (c *ctx) Cookie(name string) string {
+	for _, part := range strings.Split(c.Get("Cookie"), ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) == 2 && kv[0] == name {
+			return kv[1]
+		}
+	}
+	return ""
+}
+
+// SetCookie sets a response cookie.
+func (c *ctx) SetCookie(name, value string, maxAge int) {
+	v := fmt.Sprintf("%s=%s; Path=/; HttpOnly; SameSite=Lax", name, value)
+	if maxAge != 0 {
+		v += fmt.Sprintf("; Max-Age=%d", maxAge)
+	}
+	c.Append("Set-Cookie", v)
+}
+
+// Locals stores per-request values (middleware -> handler).
+func (c *ctx) Locals(key string, v ...any) any {
+	if c.stateMu == nil {
+		c.stateMu = &sync.Mutex{}
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if len(v) > 0 {
+		if c.locals == nil {
+			c.locals = map[string]any{}
+		}
+		c.locals[key] = v[0]
+		return v[0]
+	}
+	return c.locals[key]
+}
+
+// Var gets/sets a workflow variable.
+func (c *ctx) Var(key string, v ...any) any {
+	if c.stateMu == nil {
+		c.stateMu = &sync.Mutex{}
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if len(v) > 0 {
+		if c.vars == nil {
+			c.vars = map[string]any{}
+		}
+		c.vars[key] = v[0]
+		return v[0]
+	}
+	return c.vars[key]
+}
+
+// Output gets/sets a workflow node output value.
+func (c *ctx) Output(key string, v ...any) any {
+	if c.stateMu == nil {
+		c.stateMu = &sync.Mutex{}
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if len(v) > 0 {
+		if c.outputs == nil {
+			c.outputs = map[string]any{}
+		}
+		c.outputs[key] = v[0]
+		return v[0]
+	}
+	return c.outputs[key]
+}
+
+// Status sets the response status and returns c for chaining.
+func (c *ctx) Status(code int) Ctx { c.status = code; return c }
+
+// StatusCode returns the current response status.
+func (c *ctx) StatusCode() int { return c.status }
+
+// Set sets a response header.
+func (c *ctx) Set(key, value string) Ctx {
+	if key == "Content-Type" {
+		c.contentType = value
+		return c
+	}
+	c.respHeader[http.CanonicalHeaderKey(key)] = []string{value}
+	return c
+}
+
+// Append appends a response header value.
+func (c *ctx) Append(key, value string) Ctx {
+	k := http.CanonicalHeaderKey(key)
+	c.respHeader[k] = append(c.respHeader[k], value)
+	return c
+}
+
+// SendString sends a text response (zero-copy: no []byte conversion).
+func (c *ctx) SendString(s string) error {
+	if c.contentType == "" {
+		c.contentType = "text/plain; charset=utf-8"
+	}
+	c.respBody = nil
+	c.bodyStr = s
+	return nil
+}
+
+// SendBytes sends a byte response.
+func (c *ctx) SendBytes(b []byte) error { c.respBody = b; c.bodyStr = ""; return nil }
+
+func (c *ctx) respLen() int {
+	if c.bodyStr != "" {
+		return len(c.bodyStr)
+	}
+	return len(c.respBody)
+}
+
+func (c *ctx) appendRespBody(buf []byte) []byte {
+	if c.bodyStr != "" {
+		return append(buf, c.bodyStr...)
+	}
+	return append(buf, c.respBody...)
+}
+
+// materializeBody converts a string body to bytes (middleware that
+// needs []byte, e.g. compression).
+func (c *ctx) materializeBody() {
+	if c.bodyStr != "" {
+		c.respBody = []byte(c.bodyStr)
+		c.bodyStr = ""
+	}
+}
+
+// JSON sends a JSON response.
+func (c *ctx) JSON(v any) error {
+	if m, ok := v.(Map); ok {
+		if b, ok := encodeMapJSONInto(c.jsonBuf[:0], m); ok {
+			c.jsonBuf = b
+			c.contentType = "application/json"
+			c.respBody = b
+			c.bodyStr = ""
+			return nil
+		}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	c.contentType = "application/json"
+	c.respBody = b
+	c.bodyStr = ""
+	return nil
+}
+
+// JSONMap sends a Map as JSON without interface boxing.
+func (c *ctx) JSONMap(m Map) error {
+	if b, ok := encodeMapJSONInto(c.jsonBuf[:0], m); ok {
+		c.jsonBuf = b
+		c.contentType = "application/json"
+		c.respBody = b
+		c.bodyStr = ""
+		return nil
+	}
+	return c.JSON(m)
+}
+
+// JSONString sends pre-encoded JSON (zero allocation).
+func (c *ctx) JSONString(s string) error {
+	c.contentType = "application/json"
+	c.respBody = nil
+	c.bodyStr = s
+	return nil
+}
+
+// JSONBuilder builds a JSON object into the pooled ctx buffer.
+// Zero allocation in steady state:
+//
+//	return c.JSONBuilder().Str("hello", "world").Int("n", 42).Send()
+type JSONBuilder struct {
+	c     *ctx
+	first bool
+}
+
+func (c *ctx) JSONBuilder() *JSONBuilder {
+	c.jsonBuf = append(c.jsonBuf[:0], '{')
+	if c.jsonBuilder == nil {
+		c.jsonBuilder = &JSONBuilder{}
+	}
+	c.jsonBuilder.c = c
+	c.jsonBuilder.first = true
+	return c.jsonBuilder
+}
+
+func (b *JSONBuilder) key(k string) {
+	if !b.first {
+		b.c.jsonBuf = append(b.c.jsonBuf, ',')
+	}
+	b.first = false
+	b.c.jsonBuf = appendJSONString(b.c.jsonBuf, k)
+	b.c.jsonBuf = append(b.c.jsonBuf, ':')
+}
+
+func (b *JSONBuilder) Str(k, v string) *JSONBuilder {
+	b.key(k)
+	b.c.jsonBuf = appendJSONString(b.c.jsonBuf, v)
+	return b
+}
+
+func (b *JSONBuilder) Int(k string, v int64) *JSONBuilder {
+	b.key(k)
+	b.c.jsonBuf = strconv.AppendInt(b.c.jsonBuf, v, 10)
+	return b
+}
+
+func (b *JSONBuilder) Float(k string, v float64) *JSONBuilder {
+	b.key(k)
+	b.c.jsonBuf = strconv.AppendFloat(b.c.jsonBuf, v, 'g', -1, 64)
+	return b
+}
+
+func (b *JSONBuilder) Bool(k string, v bool) *JSONBuilder {
+	b.key(k)
+	b.c.jsonBuf = strconv.AppendBool(b.c.jsonBuf, v)
+	return b
+}
+
+// Raw inserts a pre-encoded JSON value.
+func (b *JSONBuilder) Raw(k, rawJSON string) *JSONBuilder {
+	b.key(k)
+	b.c.jsonBuf = append(b.c.jsonBuf, rawJSON...)
+	return b
+}
+
+func (b *JSONBuilder) Send() error {
+	b.c.jsonBuf = append(b.c.jsonBuf, '}')
+	b.c.contentType = "application/json"
+	b.c.respBody = b.c.jsonBuf
+	b.c.bodyStr = ""
+	return nil
+}
+
+// HTML sends an HTML response.
+func (c *ctx) HTML(s string) error {
+	c.contentType = "text/html; charset=utf-8"
+	c.respBody = nil
+	c.bodyStr = s
+	return nil
+}
+
+// Redirect sends a redirect.
+func (c *ctx) Redirect(location string, status ...int) error {
+	code := 302
+	if len(status) > 0 {
+		code = status[0]
+	}
+	c.status = code
+	c.Set("Location", location)
+	c.respBody = nil
+	return nil
+}
+
+// NoContent sends 204.
+func (c *ctx) NoContent() error { c.status = 204; c.respBody = nil; return nil }
+
+// ResponseBody returns the buffered response body (middleware/tests).
+func (c *ctx) ResponseBody() []byte {
+	c.materializeBody()
+	return c.respBody
+}
+
+// SetResponseBody replaces the buffered response body (middleware).
+func (c *ctx) SetResponseBody(b []byte) { c.respBody = b; c.bodyStr = "" }
+
+// HandleDatagram registers a QUIC datagram handler (RFC 9221).
+// send replies with a datagram on the same connection.
+func (a *App) HandleDatagram(h func(remote string, data []byte, send func([]byte) error)) *App {
+	a.datagramHandler = h
+	return a
+}

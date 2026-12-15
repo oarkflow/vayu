@@ -1,0 +1,19 @@
+[Unit]
+Description=Vayu application server
+After=network.target
+
+[Service]
+Type=simple
+User=vayu
+WorkingDirectory=/opt/vayu
+ExecStart=/opt/vayu/app
+Environment=VAYU_ADDR=:8080
+EnvironmentFile=-/opt/vayu/vayu.env
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=1048576
+# QUIC/HTTP3 + many connections
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target
