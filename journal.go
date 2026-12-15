@@ -2,7 +2,7 @@ package vayu
 
 import (
 	"bufio"
-	"encoding/json"
+	"github.com/sujit/vayu/json"
 	"os"
 	"path/filepath"
 	"sync"

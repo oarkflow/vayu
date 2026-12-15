@@ -3,8 +3,8 @@ package vayu
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
+	"github.com/sujit/vayu/json"
 	"io"
 	"net/http"
 	"strings"

@@ -2,8 +2,8 @@ package vayu
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
+	"github.com/sujit/vayu/json"
 	"os"
 	"path/filepath"
 	"sync"

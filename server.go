@@ -2,6 +2,7 @@ package vayu
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -9,9 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -24,8 +28,32 @@ func (a *App) Listen(addr string) error {
 	if err := a.Start(addr); err != nil {
 		return err
 	}
-	<-a.done
+	a.fireStartup()
+	for _, fn := range a.hooks.OnListen {
+		fn(a, a.Addr())
+	}
+	for _, fn := range a.hooks.OnReady {
+		fn(a)
+	}
+	a.printBanner(a.Addr())
+	a.waitShutdown()
 	return nil
+}
+
+// waitShutdown blocks until Shutdown or SIGINT/SIGTERM (graceful).
+func (a *App) waitShutdown() {
+	if a.cfg.DisableSignals {
+		<-a.done
+		return
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	select {
+	case <-a.done:
+	case <-sig:
+		_ = a.Shutdown(context.Background())
+	}
 }
 
 // ListenTLS starts the HTTPS server (blocking).
@@ -36,7 +64,15 @@ func (a *App) ListenTLS(addr, certFile, keyFile string) error {
 	if err := a.StartTLS(addr, certFile, keyFile); err != nil {
 		return err
 	}
-	<-a.done
+	a.fireStartup()
+	for _, fn := range a.hooks.OnListen {
+		fn(a, a.Addr())
+	}
+	for _, fn := range a.hooks.OnReady {
+		fn(a)
+	}
+	a.printBanner(a.Addr())
+	a.waitShutdown()
 	return nil
 }
 
@@ -135,6 +171,9 @@ func (a *App) acceptLoop(ln net.Listener, tc *tls.Config) {
 		a.mu.Lock()
 		a.active[conn] = true
 		a.mu.Unlock()
+		for _, fn := range a.hooks.OnConnection {
+			fn(conn)
+		}
 		go func() {
 			defer a.conns.Done()
 			defer func() {

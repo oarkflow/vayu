@@ -1,7 +1,7 @@
 package vayu
 
 import (
-	"encoding/json"
+	"github.com/sujit/vayu/json"
 	"os"
 	"strconv"
 	"strings"

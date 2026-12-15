@@ -1,4 +1,4 @@
-# Vayu v2.1.0 — Implementation Status
+# Vayu v2.9.0 — Implementation Status
 
 Honest status against ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.

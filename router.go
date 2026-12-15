@@ -441,6 +441,12 @@ func (a *App) addRoute(method, host, pattern, name string, mw []Middleware, h Ha
 	rt := &Route{Method: method, Pattern: pattern, Name: name, Host: host,
 		handler: a.chain(h, mw)}
 	a.router.add(rt)
+	a.mu.Lock()
+	a.routes = append(a.routes, rt)
+	a.mu.Unlock()
+	for _, fn := range a.hooks.OnRoute {
+		fn(rt)
+	}
 	return rt
 }
 

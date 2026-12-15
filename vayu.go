@@ -6,9 +6,9 @@ package vayu
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/sujit/vayu/json"
 	"io"
 	"net"
 	"net/http"
@@ -34,27 +34,30 @@ const (
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
-	AppName          string
-	Protocols        Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
-	MaxHeaderBytes   int       // default 64 KiB
-	MaxBodyBytes     int64     // default 10 MiB
-	ReadTimeout      time.Duration
-	WriteTimeout     time.Duration
-	IdleTimeout      time.Duration
-	ShutdownGrace    time.Duration
-	ServerHeader     string // default "Vayu"; set "-" to omit
-	AltSvc           string // optional Alt-Svc header value
-	QUICRetry        bool   // require Retry address validation for HTTP/3
-	QUICMaxEarlyData int    // >0 enables 0-RTT session tickets
-	QPACKCapacity    int    // QPACK dynamic table capacity (0 = static only)
-	MaxConns         int    // max concurrent TCP connections (0 = unlimited)
-	Cells            int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
-	Reactor          string // "" (goroutine) or "epoll" (Linux reactor, plaintext H1)
-	ReactorInline    bool   // run handlers on reactor goroutine (fast, handlers must not block)
-	CaseSensitive    bool   // routing case sensitivity (default true paths, methods always)
-	StrictRouting    bool   // trailing slash strict (default: /a == /a/)
-	ErrorHandler     func(c *ctx, err error) error
-	DisableDate      bool
+	AppName               string
+	Protocols             Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
+	MaxHeaderBytes        int       // default 64 KiB
+	MaxBodyBytes          int64     // default 10 MiB
+	ReadTimeout           time.Duration
+	WriteTimeout          time.Duration
+	IdleTimeout           time.Duration
+	ShutdownGrace         time.Duration
+	ServerHeader          string // default "Vayu"; set "-" to omit
+	AltSvc                string // optional Alt-Svc header value
+	QUICRetry             bool   // require Retry address validation for HTTP/3
+	QUICMaxEarlyData      int    // >0 enables 0-RTT session tickets
+	QPACKCapacity         int    // QPACK dynamic table capacity (0 = static only)
+	MaxConns              int    // max concurrent TCP connections (0 = unlimited)
+	Cells                 int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Reactor               string // "" (goroutine) or "epoll" (Linux reactor, plaintext H1)
+	ReactorInline         bool   // run handlers on reactor goroutine (fast, handlers must not block)
+	CaseSensitive         bool   // routing case sensitivity (default true paths, methods always)
+	StrictRouting         bool   // trailing slash strict (default: /a == /a/)
+	ErrorHandler          func(c Ctx, err error) error
+	DisableDate           bool
+	Banner                string // custom startup banner (empty = default)
+	DisableStartupMessage bool   // silence banner on Listen
+	DisableSignals        bool   // don't trap SIGINT/SIGTERM in Listen
 }
 
 func (cfg *Config) defaults() {
@@ -114,6 +117,20 @@ type Ctx interface {
 	JSONData() any
 	BindJSON(v any) error
 	FormValue(key string) string
+	FormFile(name string) (*UploadedFile, error)
+	FormFiles(name string) ([]*UploadedFile, error)
+	Bind(v any) error
+	BindQuery(v any) error
+	BindHeaders(v any) error
+	SetCookieOpts(name, value string, o CookieOptions)
+	SetSignedCookie(name, value, secret string, o CookieOptions)
+	SignedCookie(name, secret string) (string, bool)
+	Session() map[string]any
+	Negotiate(offers ...string) string
+	CheckETag() bool
+	Stream(contentType string, r io.Reader) error
+	IP(trustedProxies ...string) string
+	Problem(status int, title, detail string) error
 	Locals(key string, v ...any) any
 	Var(key string, v ...any) any
 	Output(key string, v ...any) any
@@ -133,6 +150,7 @@ type Ctx interface {
 	Redirect(location string, status ...int) error
 	Render(name string, data any) error
 	RenderCached(name string, data any, ttl time.Duration) error
+	RenderWithoutLayout(name string, data any) error
 	SendFile(path string) error
 	Download(path, filename string) error
 	ResponseBody() []byte
@@ -168,17 +186,33 @@ func Err(status int, msg string) error { return &HTTPError{Status: status, Messa
 
 // App is the server application.
 type App struct {
-	cfg        Config
-	router     *router
-	middleware []Middleware
-	methods    *methodRegistry
-	templates  *pageEngine
-	flows      map[string]*Flow
-	workflows  map[string]*WorkflowDef
-	nodes      map[string]Handler
-	executions []*Execution
-	execMu     sync.Mutex
-	execSeq    int64
+	cfg          Config
+	router       *router
+	middleware   []Middleware
+	methods      *methodRegistry
+	templates    *pageEngine
+	flows        map[string]*Flow
+	plugins      map[string]Plugin
+	hooks        Hooks
+	cleanups     []cleanupEntry
+	preHandlers  []hookEntry
+	postHandlers []hookEntry
+	phaseSeq     int
+	sessionStore SessionStore
+	container    *Container
+	logger       *SLogger
+	healthChecks map[string]HealthCheck
+	jobsQueue    *jobQueue
+	cache        Cache
+	storage      Storage
+	pubsub       PubSub
+	mailer       Mailer
+	routes       []*Route
+	workflows    map[string]*WorkflowDef
+	nodes        map[string]Handler
+	executions   []*Execution
+	execMu       sync.Mutex
+	execSeq      int64
 
 	mu              sync.Mutex
 	listeners       []net.Listener
@@ -256,6 +290,17 @@ func (a *App) chain(h Handler, extra []Middleware) Handler {
 // dispatch routes a context and runs the handler chain. It is the single
 // entry point shared by HTTP/1.1, HTTP/2, and tests.
 func (a *App) dispatch(c *ctx) {
+	if len(a.hooks.OnRequest) > 0 || len(a.hooks.OnResponse) > 0 {
+		start := time.Now()
+		for _, fn := range a.hooks.OnRequest {
+			fn(c)
+		}
+		defer func() {
+			for _, fn := range a.hooks.OnResponse {
+				fn(c, c.status, time.Since(start))
+			}
+		}()
+	}
 	route, params, allow := a.router.match(c.method, c.host, c.path, c.paramBuf[:0])
 	if route == nil {
 		if len(allow) > 0 {
@@ -264,8 +309,18 @@ func (a *App) dispatch(c *ctx) {
 				c.Status(204)
 				return
 			}
+			for _, fn := range a.hooks.OnMethodNotAllowed {
+				if err := fn(c, allow); err == nil {
+					return
+				}
+			}
 			a.fail(c, Err(405, "Method Not Allowed"))
 			return
+		}
+		for _, fn := range a.hooks.OnNotFound {
+			if err := fn(c); err == nil {
+				return
+			}
 		}
 		a.fail(c, Err(404, "Not Found"))
 		return
@@ -273,12 +328,74 @@ func (a *App) dispatch(c *ctx) {
 	c.params = params
 	c.route = route
 	c.routeName = route.Name
-	if err := route.handler(c); err != nil {
+	for _, fn := range a.hooks.OnHeaders {
+		fn(c)
+	}
+	if len(c.body) > 0 {
+		for _, fn := range a.hooks.OnBody {
+			fn(c)
+		}
+	}
+	for _, fn := range a.hooks.PreHandler {
+		if err := fn(c); err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
+	for _, e := range a.preHandlers {
+		if err := e.fn(c); err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
+	if err := a.runHandler(c, route.handler); err != nil {
 		a.fail(c, err)
+		return
+	}
+	for _, e := range a.postHandlers {
+		if err := e.fn(c); err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
+	for _, fn := range a.hooks.PostHandler {
+		if err := fn(c); err != nil {
+			a.fail(c, err)
+			return
+		}
+	}
+	for _, fn := range a.hooks.OnResponseStart {
+		fn(c)
+	}
+	for _, fn := range a.hooks.OnRequestEnd {
+		fn(c)
 	}
 }
 
+func (a *App) runHandler(c *ctx, h Handler) (err error) {
+	if len(a.hooks.OnPanic) == 0 {
+		return h(c)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			for _, fn := range a.hooks.OnPanic {
+				fn(c, r)
+			}
+			err = Err(500, "Internal Server Error")
+		}
+	}()
+	return h(c)
+}
+
 func (a *App) fail(c *ctx, err error) {
+	for _, fn := range a.hooks.OnError {
+		fn(c, err)
+	}
+	for _, fn := range a.hooks.OnErrorRecover {
+		if fn(c, err) {
+			return
+		}
+	}
 	if c.written || c.streaming {
 		return
 	}
@@ -304,6 +421,16 @@ func (a *App) Addr() string { return a.addr }
 
 // Shutdown gracefully stops listeners and drains connections.
 func (a *App) Shutdown(ctx context.Context) error {
+	for _, fn := range a.hooks.OnShutdownStart {
+		fn(a)
+	}
+	a.fireShutdown()
+	defer func() {
+		a.runCleanups(ctx)
+		for _, fn := range a.hooks.OnShutdownComplete {
+			fn(a)
+		}
+	}()
 	a.mu.Lock()
 	if !a.closing {
 		close(a.done)

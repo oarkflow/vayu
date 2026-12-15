@@ -17,7 +17,45 @@ import (
 
 // pageEngine renders html/templates (auto-escaping on).
 type pageEngine struct {
-	tpl *template.Template
+	tpl    *template.Template
+	layout string
+}
+
+// resolve maps "home" -> "home.html" when needed.
+func (e *pageEngine) resolve(name string) string {
+	if e.tpl.Lookup(name) != nil {
+		return name
+	}
+	if e.tpl.Lookup(name+".html") != nil {
+		return name + ".html"
+	}
+	return name
+}
+
+// Layout sets the default layout template. Rendered pages are
+// injected into the layout as {{.Embed}}; page data fields are
+// available alongside it (Map data is merged, other data is .Data).
+//
+//	app.Templates("views/*.html")
+//	app.Layout("layout")   // views/layout.html with {{.Embed}}
+//	c.Render("home", vayu.Map{"Title": "Home"})
+func (a *App) Layout(name string) *App {
+	a.templates.layout = name
+	return a
+}
+
+// Views loads templates from dir/*.html and sets the layout in one call.
+func (a *App) Views(dir, layout string) error {
+	if err := a.Templates(dir + "/*.html"); err != nil {
+		return err
+	}
+	a.Layout(layout)
+	return nil
+}
+
+// RenderWithoutLayout renders a template bypassing the layout.
+func (c *ctx) RenderWithoutLayout(name string, data any) error {
+	return c.render(name, data, false)
 }
 
 func newPageEngine() *pageEngine { return &pageEngine{} }
@@ -43,17 +81,37 @@ func (a *App) TemplatesFS(fsys fs.FS, pattern string) error {
 	return nil
 }
 
-// Render renders a named template as the HTML response.
+// Render renders a named template as the HTML response, wrapped in
+// the app layout when one is set (app.Layout).
 func (c *ctx) Render(name string, data any) error {
+	return c.render(name, data, true)
+}
+
+func (c *ctx) render(name string, data any, useLayout bool) error {
 	if c.app.templates.tpl == nil {
 		return Err(500, "no templates loaded (call app.Templates first)")
 	}
 	var buf bytes.Buffer
-	if err := c.app.templates.tpl.ExecuteTemplate(&buf, name, data); err != nil {
+	if err := c.app.templates.tpl.ExecuteTemplate(&buf, c.app.templates.resolve(name), data); err != nil {
 		return Err(500, "template render: "+err.Error())
 	}
-	c.Set("Content-Type", "text/html; charset=utf-8")
+	layout := c.app.templates.layout
+	if useLayout && layout != "" && layout != name {
+		layoutData := Map{"Embed": template.HTML(buf.String()), "Data": data}
+		if m, ok := data.(Map); ok {
+			for k, v := range m {
+				layoutData[k] = v
+			}
+		}
+		var out bytes.Buffer
+		if err := c.app.templates.tpl.ExecuteTemplate(&out, c.app.templates.resolve(layout), layoutData); err != nil {
+			return Err(500, "layout render: "+err.Error())
+		}
+		buf = out
+	}
+	c.contentType = "text/html; charset=utf-8"
 	c.respBody = buf.Bytes()
+	c.bodyStr = ""
 	return nil
 }
 

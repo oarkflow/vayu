@@ -5,7 +5,7 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v2.1.0. See [STATUS.md](STATUS.md) for exactly what
+> Status: v2.9.0. See [STATUS.md](STATUS.md) for exactly what
 > is implemented and tested vs. what is on the roadmap (HTTP/3/QUIC,
 > io_uring cell reactor, visual workflow editor). The full target
 > architecture is in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -103,6 +103,95 @@ CacheControl.
 **Production basics** — graceful shutdown, read/write/idle timeouts,
 header/body limits, panic recovery, TLS (SNI/mTLS via
 `StartTLSConfig`), structured errors, health endpoint.
+
+## What's new in v2.9 (Phase 6: perf/workflow + CLI)
+
+- ConcurrencyLimit worker-pool middleware, PerIPRateLimit,
+  precompressed static (.br/.gz), workflow Version + RequiredInputs
+  schema validation, CLI `vayu new <name>` scaffold + `vayu routes`.
+
+## What's new in v2.8 (Phase 5: ops/integrations)
+
+- Health-check registry + MountHealth (liveness/readiness),
+  MountStats (runtime stats + pprof), background job queue with
+  retries/dead-letters, Cache/Storage/PubSub/Mailer abstractions
+  with in-memory/local defaults (swap via plugins: Redis/S3/NATS).
+
+## What's new in v2.7 (Phase 4: DX)
+
+- DI container (`app.Provide/Resolve`), .env loader, env profiles,
+  `BindEnv` struct binding, structured JSON logger, error taxonomy +
+  RFC 9457 `c.Problem`, sub-app `app.Mount`, in-process `app.Test`
+  client, `JSONSchemaFor` (OpenAPI schemas from structs).
+
+## What's new in v2.6 (Phase 3: middleware/security)
+
+- BasicAuth, JWT HS256 sign/verify + JWTAuth, response cache,
+  Helmet headers, IP allow/deny, maintenance mode, API versioning,
+  i18n middleware, audit log, password hashing helper.
+
+## What's new in v2.5 (Phase 2: request core)
+
+- Multipart uploads `c.FormFile/FormFiles` (+ Save), body parser
+  registry `RegisterBodyParser` + `c.Bind` (JSON/form/text built-in).
+- Validation struct tags + `BindQuery/BindHeaders` binding.
+- Signed cookies, cookie options, sessions (pluggable store), CSRF.
+- Content negotiation, dynamic ETag/304, range + streaming, reverse
+  proxy handler, trusted-proxy `c.IP()`, idempotency middleware.
+
+## What's new in v2.4 (Phase 1: lifecycle)
+
+- Full lifecycle hooks: OnStartup/OnListen/OnReady, shutdown
+  start/complete, OnConnection/Close, request phases
+  (OnHeaders/OnBody/PreHandler/PostHandler/OnResponseStart/
+  OnRequestEnd), OnErrorRecover (hook can handle response), OnPanic,
+  OnNotFound/OnMethodNotAllowed callbacks, WS/SSE callbacks,
+  workflow/node/trigger hooks, plugin/config/template/cert hooks.
+- `app.Phase("preHandler"|"postHandler", priority, fn)` ordered phases.
+- `app.OnCleanup(name, fn)` shutdown cleanup registry (LIFO, timeout).
+- Zero cost when no hooks registered.
+
+## What's new in v2.3
+
+- **JSON beats stdlib everywhere measured**: Marshal struct 998 vs
+  1508 ns, map 367 vs 1105 ns, Unmarshal struct 2024 vs 3921 ns,
+  Unmarshal any 1019 vs 2158 ns; allocs equal or fewer in all.
+- **Page layouts**: `app.Views("views", "layout")` or
+  `app.Layout("layout")`; pages render into `{{.Embed}}` with data
+  merged; `c.RenderWithoutLayout(...)` bypasses. Template names
+  resolve with or without `.html`.
+- **Startup banner**: Listen prints banner with address, routes,
+  plugins, protocols, Go version, CPUs. Custom via `Config.Banner`,
+  silence via `Config.DisableStartupMessage`.
+- **Graceful signals built in**: Listen traps SIGINT/SIGTERM and
+  drains (`Config.DisableSignals` to opt out).
+- **Plugin system**: `Plugin` interface (`Name` + `Install(app)`),
+  `app.UsePlugin(p)`, `app.Plugins()`, `PluginFunc` adapter.
+  Plugins can register routes/middleware/workflow nodes/triggers/
+  hooks — the integration point for future enhancements.
+  See `examples/plugin`.
+- **Lifecycle hooks**: `app.AddHook(vayu.Hooks{OnStartup, OnShutdown,
+  OnRequest, OnResponse, OnError, OnRoute})` — zero cost when unset.
+
+## What's new in v2.2
+
+- **`github.com/sujit/vayu/json`** — lightweight drop-in replacement
+  for `encoding/json` (Marshal/Unmarshal/MarshalIndent/Valid/Compact/
+  Indent/HTMLEscape/Encoder/Decoder/RawMessage/Number/Marshaler/
+  Unmarshaler + stdlib error types), ~1,700 lines, zero dependencies.
+  Vayu core now uses it instead of stdlib json.
+  Measured vs encoding/json (this VM): Marshal struct 1066 vs
+  1621 ns/op (3 vs 7 allocs), Marshal map 401 vs 954 ns/op (2 vs 8),
+  MarshalAppend struct 973 ns/op, Unmarshal struct 2601 vs 3968
+  ns/op, Unmarshal any ~1994 vs 1990 ns/op (parity).
+  Drop-in: change the import path, keep `json.` call sites.
+  Extra: `json.MarshalAppend(buf, v)` for zero-alloc encoding into
+  a reused buffer.
+- Resource-light: zero dependencies, source tree ~708KB, stripped
+  example binary ~7.0MB (all protocols+workflow+editor linked),
+  CLI ~3.9MB, scratch Docker image, pooled buffers/contexts,
+  0 alloc hot paths (v2.1), heap 1.8MB after 457k-request soak.
+  Build with `-trimpath -ldflags="-s -w"` (deploy/Dockerfile does).
 
 ## What's new in v2.1
 

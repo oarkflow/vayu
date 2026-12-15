@@ -3,8 +3,8 @@ package vayu
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"github.com/sujit/vayu/json"
 	"os"
 	"sort"
 	"strings"
@@ -412,11 +412,13 @@ type EdgeDef struct {
 
 // WorkflowDef is the JSON workflow model (same graph the builder creates).
 type WorkflowDef struct {
-	Name     string       `json:"name"`
-	Triggers []TriggerDef `json:"triggers"`
-	Nodes    []NodeDef    `json:"nodes"`
-	Edges    []EdgeDef    `json:"edges"`
-	Settings struct {
+	Name           string       `json:"name"`
+	Version        int          `json:"version,omitempty"`
+	RequiredInputs []string     `json:"required_inputs,omitempty"`
+	Triggers       []TriggerDef `json:"triggers"`
+	Nodes          []NodeDef    `json:"nodes"`
+	Edges          []EdgeDef    `json:"edges"`
+	Settings       struct {
 		TimeoutMs int `json:"timeout_ms,omitempty"`
 	} `json:"settings,omitempty"`
 }

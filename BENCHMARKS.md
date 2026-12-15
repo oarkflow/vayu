@@ -1,5 +1,24 @@
 # Benchmarks
 
+## v2.3.0: vayu/json vs encoding/json (all wins)
+
+| Benchmark | vayu/json | stdlib | allocs |
+|---|---|---|---|
+| Marshal struct | 998 ns | 1508 ns | 3 / 7 |
+| Marshal map | 367 ns | 1105 ns | 2 / 8 |
+| Unmarshal struct | 2024 ns | 3921 ns | 17 / 17 |
+| Unmarshal any | 1019 ns | 2158 ns | 14 / 19 |
+
+## v2.2.0: vayu/json vs encoding/json
+
+| Benchmark | vayu/json | stdlib | allocs (vayu/stdlib) |
+|---|---|---|---|
+| Marshal struct | 1066 ns | 1621 ns | 3 / 7 |
+| MarshalAppend struct | 973 ns | — | 2 |
+| Marshal map | 401 ns | 954 ns | 2 / 8 |
+| Unmarshal struct | 2601 ns | 3968 ns | 27 / 17 |
+| Unmarshal any | 1994 ns | 1990 ns | 23 / 19 |
+
 ## v2.1.0: zero allocations
 
 | Benchmark | ns/op | B/op | allocs |
