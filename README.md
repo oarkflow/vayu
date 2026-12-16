@@ -5,10 +5,10 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v5.8.0. See [STATUS.md](STATUS.md) for exactly what
+> Status: v7.1.0. See [docs/STATUS.md](docs/STATUS.md) for exactly what
 > is implemented and tested vs. what is on the roadmap (HTTP/3/QUIC,
 > io_uring cell reactor, visual workflow editor). The full target
-> architecture is in [ARCHITECTURE.md](ARCHITECTURE.md).
+> architecture is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -113,6 +113,118 @@ tracing/request-logger. Every one: config struct + functional options
 header/body limits, panic recovery, TLS (SNI/mTLS via
 `StartTLSConfig`), structured errors, health endpoint.
 
+## What's new in v6.6 (streaming files + examples)
+
+- c.MultipartReader() streaming parts, c.StreamUploadToFile()
+  bounded-memory upload to disk, SaveStream().
+- Download/SendFile sendfile streaming, c.Stream chunked.
+- examples/streaming-files (README+test.sh), verified 1MB
+  upload/download/stream byte-identical. All 16 examples have
+  README + test.sh.
+
+## What's new in v6.5 (protocol reliability audit)
+
+The v5.9–v6.4 protocol additions shipped fast and were audited
+principle-wide; they were not reliable yet. Fixed, with raw-wire
+tests (`protocols_test.go`, run under `-race`):
+
+- **MQTT**: QoS>0 forwards previously kept the publisher packet ID
+  inside the payload (subscriber corruption); no wildcard matching;
+  unbounded remaining-length allocation; publish-before-CONNECT
+  accepted; subscriptions leaked on disconnect; QoS 2 delivered
+  before PUBREL (not exactly-once). Now: CONNECT-first + optional
+  `Auth` + last-will, `+`/`#` filters, multi-topic
+  subscribe/unsubscribe, retained messages, QoS 0/1/2 both
+  directions, per-client write locking, keepalive, packet cap
+  (`MaxPacketBytes`, default 1 MiB), client-ID takeover.
+- **CoAP**: only the first Uri-Path segment was recognized (option
+  deltas are cumulative), token dropped, NON answered as ACK, every
+  method answered 2.05, handler panic killed the server. Now:
+  cumulative + extended options, Uri-Query, token/MID echo, CON→ACK
+  / NON→NON, method success codes, 5.00 on panic,
+  `ServeCoAPContext` for shutdown.
+- **DoH**: padded base64url rejected, POST content-type checked
+  against the response header (never fired), nil resolver panicked.
+  Now all validated.
+- **Streaming**: empty `WriteStream` emitted the terminating
+  0-chunk; double `EndStream` corrupted keep-alive; streamed
+  headers were injection-prone; H2 trailers on a streamed body
+  dispatched the handler a second time and hung the first; the H2
+  body queue could stall the whole connection read loop. All fixed.
+- **gRPC stream**: compressed-flag messages now rejected,
+  send-after-close errors, `CloseSend` idempotent. WebTransport
+  session is documented as in-memory only (no wire protocol).
+- New `examples/protocols` (MQTT + CoAP + DoH + stream echo).
+- Honest remaining: H3 early dispatch (wire collects DATA first),
+  CoAP DTLS (plugin hook only, no silent plaintext), io_uring
+  multishot runtime and external H3 interop need real hardware;
+  MQTT persistent sessions / MQTT 5 not included.
+
+## What's new in v6.4
+
+- CoAP DTLS entry point with explicit plugin transport hook
+  (no silent plaintext fallback).
+
+## What's new in v6.3
+
+- MQTT QoS1 PUBACK + QoS2 PUBREC/PUBREL/PUBCOMP handshake.
+
+## What's new in v6.2 (folder cleanup + H3 stream API)
+
+- Docs moved to docs/ (API, ARCHITECTURE, BENCHMARKS, STABILITY,
+  STATUS); README stays root. Go package files stay root by Go
+  rule (same package); subpackages: middlewares/, json/, cmd/,
+  examples/, deploy/, docs/.
+- H3 BodyReader parity when StreamRequestBody (wire still
+  collects DATA before dispatch; documented).
+
+## What's new in v6.1 (remaining implemented)
+
+- HTTP/2 request-body streaming: dispatch on headers, DATA frames
+  feed BodyReader via buffered chanReader, MaxBody enforced,
+  verified curl h2c echo. H3 body buffered (documented).
+- MQTT 3.1.1 broker, CoAP server, DoH handler, gRPC stub codegen,
+  vayu_lite build tag + make lite.
+- io_uring multishot: probe exists; runtime needs real Linux host
+  (sandbox EPERM), epoll fallback verified.
+
+## What's new in v6.0 (enhancements implemented)
+
+- gRPC streaming Recv/Send over stream r/w, WebTransport session
+  datagram API, OCSP stapling + ECH config (TLSHardening),
+  StreamRequestBody auto-selects goroutine transport,
+  parser smuggling conformance corpus, Makefile lite target.
+- Honest: H2/H3 request-body streaming + io_uring multishot +
+  build-tag pruning remain (need dedicated hardware/audit).
+
+## What's new in v5.9 (stream read/write)
+
+- Stream read: Config{StreamRequestBody:true}, c.BodyReader()
+  incremental chunked/CL, cap enforced while streaming.
+- Stream write: c.ResponseWriter()/WriteStream/EndStream;
+  c.Stream() truly chunked/backpressured (was whole-buffered).
+
+## What's new in v6.4.0 (HTTP/2 reliability audit)
+
+- The v5.8 custom HTTP/2 server was audited principle-wide and was
+  not yet reliable: it ignored client flow-control windows (sent a
+  200 KB response on a 64 KB window), `MaxBodyBytes` /
+  `MaxHeaderBytes`, stream-state rules and all deadlines. Fixed:
+  outbound flow control (connection + stream windows, client
+  SETTINGS initial-window/max-frame, WINDOW_UPDATE overflow),
+  inbound flow-control enforcement, 413/431 limits, max concurrent
+  streams (`Config.HTTP2MaxConcurrentStreams`, default 250,
+  REFUSED_STREAM beyond it), pseudo-header / uppercase /
+  connection-header validation, content-length mismatch, HPACK
+  bounds (index 0, table-size cap, integer overflow, decoded-size
+  cap), CONTINUATION interleaving, idle/write deadlines, handler
+  panic recovery per stream. Raw-frame tests in `http2_test.go`,
+  verified live with curl h2c (200 KB response) and a raw client
+  holding the default window (exactly 65535 bytes, then stall).
+- Honest limits: inbound trailers are validated, not surfaced to
+  handlers; extended CONNECT is a marker (`:protocol` in Locals),
+  WebSocket-over-H2 is not wired; no server push.
+
 ## What's new in v5.8 (completely custom server)
 
 - NO net/http stdlib server anywhere: HTTP/2 implemented from
@@ -133,7 +245,7 @@ header/body limits, panic recovery, TLS (SNI/mTLS via
 - HNSW-lite vector index, secret store with rotation,
   conformance tests incl extensible transport registry.
   All P0+P1+P2 future-proof items implemented or plugin-pointed
-  with honest limits in STATUS.md.
+  with honest limits in docs/STATUS.md.
 
 ## What's new in v5.6 (P1)
 
@@ -148,7 +260,7 @@ header/body limits, panic recovery, TLS (SNI/mTLS via
 - PluginInfo compat check, typed extension registry with lifecycle,
   middleware ordering metadata + validation, typed event bus + DLQ,
   config schema validation, PBKDF2-HMAC-SHA256 passwords,
-  STABILITY.md semver/ABI policy.
+  docs/STABILITY.md semver/ABI policy.
 
 ## What's new in v5.4 (client audit fix)
 
@@ -269,7 +381,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   breaker, audit log) under `middlewares.<snake_name>.<field>`, each
   honoring `.enabled`; call-site options override. Non-scalar params
   (users, rules, functions, stores, token lists) stay at call site.
-- **Version single source of truth:** `vayu.Version` = "5.8.0" (SBOM
+- **Version single source of truth:** `vayu.Version` = "7.1.0" (SBOM
   previously hardcoded 3.4.0, MCP 3.1.0; CLI/banner/docs now agree).
 - Bug fix found by new tests: `Ctx.HasResponseHeader` stayed true on
   pooled contexts after first use (broke repeat Compress).
@@ -554,11 +666,11 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
 - Benchmarks now compare against **Fiber v3** (not v2): same harness,
   same VM, Vayu and Fiber v3 at parity (~16k req/s each under current
   shared-CPU throttling; earlier unthrottled runs ~31k). See
-  BENCHMARKS.md.
+  docs/BENCHMARKS.md.
 
 ## What's new in v1.6
 
-- **Performance phase** (BENCHMARKS.md): static JSON dispatch
+- **Performance phase** (docs/BENCHMARKS.md): static JSON dispatch
   1003->~390ns (9->3 allocs), param dispatch 484->285ns,
   epoll inline ~19k->~30k req/s (parity with goroutine engine/Fiber
   on shared-VM workload). Nested-map static routing, stack segment/
@@ -619,7 +731,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   (value routing), crypto.hash, time.now, text.template, file.read,
   file.write, data.jsonParse, data.jsonStringify. Template/expression
   evaluation helpers `EvalTemplate`/`RenderTemplateString`.
-- **API.md** reference summary.
+- **docs/API.md** reference summary.
 
 ## What's new in v1.1
 
@@ -661,7 +773,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
 - **Performance**: parser fast paths (origin-form target without
   url.Parse, ReadSlice line reading, method/header interning), coarse
   deadline syscalls. Now at **parity with Fiber within noise** and
-  ~20% ahead of Gin/stdlib on this box (BENCHMARKS.md, 3 runs each).
+  ~20% ahead of Gin/stdlib on this box (docs/BENCHMARKS.md, 3 runs each).
 - **QUIC datagrams** (RFC 9221): `app.HandleDatagram(...)` with reply
   sender; max_datagram_frame_size advertised.
 - **QUIC key update** (RFC 9001 §6): read-side phase-flip detection,
@@ -702,7 +814,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   Huffman), SETTINGS/control streams, dispatch into the same handlers.
   `app.StartHTTP3(":8443", "cert.pem", "key.pem")` — see
   `examples/http3`. Verified end-to-end over UDP loopback with an
-  in-repo QUIC client test. Scope limits in STATUS.md (no Retry/0-RTT/
+  in-repo QUIC client test. Scope limits in docs/STATUS.md (no Retry/0-RTT/
   migration/datagrams yet; QPACK dynamic table disabled by SETTINGS).
 
 ## What's new in v0.4
@@ -711,7 +823,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   key derivation verified against RFC 9001 Appendix A vectors, AEAD
   seal/open, header-protection mask, frame codec (CRYPTO/STREAM/MAX_*),
   HTTP/3 frame codec, QPACK static-table encode/decode. Full transport
-  integration is the remaining phase (STATUS.md).
+  integration is the remaining phase (docs/STATUS.md).
 - **io_uring foundation**: raw ring setup + NOP completion probe
   (`vayu doctor`); sandbox kernels may block it (EPERM), reported clearly.
 - **ACME auto-renewal**: `CertManager` with expiry-aware renewal loop and
@@ -727,7 +839,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   raw epoll + accept4 multiplexing, no goroutine per idle connection,
   keep-alive/chunked/QUERY/WS/SSE supported. Best for many idle/long-lived
   connections; the default goroutine engine is still faster for hot
-  keep-alive request throughput on this box (see BENCHMARKS.md).
+  keep-alive request throughput on this box (see docs/BENCHMARKS.md).
   `ReactorInline: true` runs handlers on the reactor goroutine.
 - **Durable resume**: journal records per-step completion;
   `app.ResumeWorkflow(ctx, def, executionID)` skips completed nodes.
@@ -760,7 +872,7 @@ BenchmarkRouterStatic   105.7 ns/op    8 B/op   1 allocs/op
 BenchmarkRouterParam    544.4 ns/op  216 B/op   6 allocs/op
 ```
 Reproduce: `go test -run=NONE -bench=. -benchmem .`
-Full-server comparison vs Fiber/Gin/stdlib: see [BENCHMARKS.md](BENCHMARKS.md)
+Full-server comparison vs Fiber/Gin/stdlib: see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
 (Vayu ahead of Gin/stdlib, ~7-10% behind Fiber on this box — published honestly).
 
 ## Development

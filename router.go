@@ -10,12 +10,15 @@ import (
 
 // Route is a registered route.
 type Route struct {
-	Method   string
-	Pattern  string
-	Name     string
-	Host     string
-	handler  Handler
-	skipAuth bool
+	Method    string
+	Pattern   string
+	Name      string
+	Host      string
+	handler   Handler
+	skipAuth  bool
+	streaming bool
+	blocking  bool
+	requires  []Capability
 }
 
 // RouteBuilder builds a route with pipeline middleware.

@@ -114,10 +114,16 @@ func (a *App) checkProtocols() error {
 
 // Start starts listening without blocking (tests, embedding).
 func (a *App) Start(addr string) error {
+	if err := a.startup(); err != nil {
+		return err
+	}
 	// Extensible transport selection with fallback chain.
 	name := a.cfg.Transport
 	if name == "" {
 		name = a.cfg.Reactor
+	}
+	if a.cfg.StreamRequestBody || a.hasStreamingRoutes() {
+		name = "goroutine" // streaming body needs per-conn reader
 	}
 	if name != "" && name != "goroutine" {
 		if t, ok := lookupTransport(name); ok {
@@ -146,6 +152,9 @@ func (a *App) StartTLS(addr, certFile, keyFile string) error {
 
 // StartTLSConfig starts a TLS listener with a custom config (SNI, mTLS...).
 func (a *App) StartTLSConfig(addr string, tc *tls.Config) error {
+	if err := a.startup(); err != nil {
+		return err
+	}
 	if len(tc.NextProtos) == 0 {
 		tc.NextProtos = []string{"h2", "http/1.1"}
 	}
@@ -425,6 +434,25 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 	}
 
 	// Body. (Read deadline managed coarsely by serveHTTP1.)
+	// Per-route streaming: dispatch after headers for routes marked
+	// .Streaming(), without the global StreamRequestBody switch.
+	streamBody := a.cfg.StreamRequestBody
+	if !streamBody {
+		if rt := a.routeFor(method, c.host, c.path); rt != nil && rt.streaming {
+			streamBody = true
+		}
+	}
+	if streamBody && (chunked || contentLength > 0) {
+		rem := contentLength
+		if chunked {
+			rem = -1
+		}
+		c.bodyReader = &bodyStreamReader{br: br, remaining: rem, max: a.cfg.MaxBodyBytes}
+		if method == "HEAD" {
+			c.headOnly = true
+		}
+		return c, keepAlive, nil
+	}
 	switch {
 	case chunked:
 		body, err := readChunked(br, a.cfg.MaxBodyBytes)

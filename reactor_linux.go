@@ -277,23 +277,25 @@ func (r *reactor) tryDispatch(ec *epollConn) bool {
 		leftover = append([]byte{}, ec.buf[consumed:]...)
 	}
 	ec.buf = ec.buf[:0]
-	if r.app.cfg.ReactorInline {
-		r.serve(ec, c, leftover, keepAlive)
+	// Adaptive execution: simple handlers run inline on the event
+	// loop; routes marked .Blocking()/.Streaming() are promoted to
+	// their own goroutine so they cannot stall the loop.
+	if r.app.cfg.ReactorInline && !r.app.routeNeedsPromotion(c) {
+		r.serve(ec, c, leftover, keepAlive, true)
 		return true
 	}
 	// Stop read events while a worker owns the connection.
 	ev := syscall.EpollEvent{Events: 0, Fd: int32(ec.fd)}
 	_ = syscall.EpollCtl(r.epfd, syscall.EPOLL_CTL_MOD, ec.fd, &ev)
 	r.app.conns.Add(1)
-	go r.serve(ec, c, leftover, keepAlive)
+	go r.serve(ec, c, leftover, keepAlive, false)
 	return true
 }
 
-func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) {
-	if !r.app.cfg.ReactorInline {
+func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool, inline bool) {
+	if !inline {
 		defer r.app.conns.Done()
 	}
-	inline := r.app.cfg.ReactorInline
 	if !inline {
 		// Blocking mode for handler writes / WS / SSE.
 		_ = syscall.SetNonblock(ec.fd, false)
@@ -318,11 +320,11 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) 
 		return
 	}
 	// Re-arm for next keep-alive request; leftover may already hold it.
-	if !r.app.cfg.ReactorInline {
+	if !inline {
 		ec.mu.Lock()
 	}
 	ec.buf = leftover
-	if !r.app.cfg.ReactorInline {
+	if !inline {
 		ec.mu.Unlock()
 	}
 	if !inline {
@@ -331,7 +333,7 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) 
 			return
 		}
 	}
-	if !r.app.cfg.ReactorInline {
+	if !inline {
 		ev := syscall.EpollEvent{Events: syscall.EPOLLIN | syscall.EPOLLRDHUP, Fd: int32(ec.fd)}
 		if err := syscall.EpollCtl(r.epfd, syscall.EPOLL_CTL_MOD, ec.fd, &ev); err != nil {
 			r.closeConn(ec)
@@ -339,7 +341,7 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) 
 		}
 	}
 	if len(leftover) > 0 {
-		if r.app.cfg.ReactorInline {
+		if inline {
 			r.tryDispatch(ec)
 		} else {
 			ec.mu.Lock()

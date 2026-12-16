@@ -22,3 +22,7 @@ examples:
 
 clean:
 	rm -rf bin
+
+lite:
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" ./...
+	@echo "lite build: stripped, trimpath, CGO off"

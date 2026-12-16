@@ -1,3 +1,5 @@
+//go:build !vayu_lite
+
 package vayu
 
 import (
@@ -79,6 +81,10 @@ type h3Stream struct {
 	uniType  int64
 	typeRead bool
 	wsPipe   *io.PipeWriter
+	// Early dispatch (streaming routes): handler runs on headers,
+	// DATA frames feed earlyBody as they arrive.
+	earlyBody   *chanReader
+	earlyParsed int
 }
 
 type quicConnState struct {
@@ -110,6 +116,9 @@ type quicConnState struct {
 
 	udp                *net.UDPConn // connected socket for replies (send path)
 	streams            map[uint64]*h3Stream
+	pendingAppPackets  [][]byte // 1-RTT datagrams received before TLS installs app keys
+	pendingAppBytes    int
+	wtSessions         map[uint64]*WebTransportSession
 	validated          bool
 	bytesRecv          int64
 	bytesSent          int64
@@ -181,6 +190,9 @@ func (a *App) ListenHTTP3(addr, certFile, keyFile string) error {
 
 // StartHTTP3TLS starts an HTTP/3 listener with a TLS config.
 func (a *App) StartHTTP3TLS(addr string, tc *tls.Config) error {
+	if err := a.startup(); err != nil {
+		return err
+	}
 	lc := net.ListenConfig{
 		Control: func(network, address string, rc syscall.RawConn) error {
 			return rc.Control(func(fd uintptr) { setReusePort(fd) })
@@ -510,6 +522,9 @@ func (c *quicConnState) sendControlStream() {
 	setting(0x01, uint64(c.app.cfg.QPACKCapacity)) // QPACK max table capacity
 	setting(0x07, 0)                               // QPACK blocked streams = 0
 	setting(0x06, 65536)                           // max field section size
+	setting(0x08, 1)                               // ENABLE_CONNECT_PROTOCOL (WebTransport)
+	setting(0x2b603742, 16)                        // WT_MAX_SESSIONS
+	setting(0x33, 1)                               // H3_DATAGRAM
 	var data []byte
 	data = AppendQUICVarint(data, 0x00) // control stream type
 	data = EncodeH3Frame(data, H3FrameSettings, settings)
@@ -809,6 +824,12 @@ func (c *quicConnState) processPacket(pkt []byte, h *QUICLongHeader) {
 	}
 	keys := c.readKeys[space]
 	if keys == nil || len(pkt) < pnOffset+20 {
+		if space == spaceApp && keys == nil &&
+			len(c.pendingAppPackets) < 64 && c.pendingAppBytes+len(pkt) <= 1<<20 {
+			c.pendingAppPackets = append(c.pendingAppPackets, append([]byte(nil), pkt...))
+			c.pendingAppBytes += len(pkt)
+			return
+		}
 		if os.Getenv("VAYU_DEBUG") != "" {
 			fmt.Fprintf(os.Stderr, "h3: drop space=%d keys=%v len=%d pnOff=%d\n",
 				space, keys != nil, len(pkt), pnOffset)
@@ -896,6 +917,7 @@ func (c *quicConnState) processPacket(pkt []byte, h *QUICLongHeader) {
 		c.handleFrame(space, f)
 	}
 	c.drainTLSEvents()
+	c.drainPendingAppPackets()
 	ackSpace := space
 	if ackSpace == spaceEarly {
 		ackSpace = spaceApp
@@ -907,6 +929,21 @@ func (c *quicConnState) processPacket(pkt []byte, h *QUICLongHeader) {
 			Type: QUICFrameACK, Max: largest, Offset: largest - smallest,
 		})
 		c.sendPacket(ackSpace, ack)
+	}
+}
+
+// QUIC permits 1-RTT packets to arrive before the peer's final Handshake
+// packet. Keep a small bounded queue until TLS derives the application keys,
+// then process those packets in arrival order.
+func (c *quicConnState) drainPendingAppPackets() {
+	if c.readKeys[spaceApp] == nil || len(c.pendingAppPackets) == 0 {
+		return
+	}
+	packets := c.pendingAppPackets
+	c.pendingAppPackets = nil
+	c.pendingAppBytes = 0
+	for _, packet := range packets {
+		c.processDatagram(packet)
 	}
 }
 
@@ -934,7 +971,9 @@ func (c *quicConnState) handleFrame(space int, f QUICFrame) {
 	case f.Type >= QUICFrameStreamBase && f.Type <= 0x0f:
 		c.handleStreamData(f)
 	case f.Type == 0x30 || f.Type == 0x31: // DATAGRAM
-		if c.app.datagramHandler != nil {
+		if c.routeWebTransportDatagram(f.Data) {
+			// delivered to a WebTransport session
+		} else if c.app.datagramHandler != nil {
 			send := func(data []byte) error {
 				c.mu.Lock()
 				defer c.mu.Unlock()
@@ -1035,6 +1074,19 @@ func (c *quicConnState) handleStreamData(f QUICFrame) {
 	if c.tryStartH3WebSocket(st) {
 		return
 	}
+	if st.earlyBody != nil {
+		c.feedEarlyData(st)
+		if st.fin {
+			st.earlyBody.Close()
+		}
+		return
+	}
+	if c.tryEarlyDispatch(st) {
+		if st.fin && st.earlyBody != nil {
+			st.earlyBody.Close()
+		}
+		return
+	}
 	if st.fin && !st.handled {
 		st.handled = true
 		c.handleRequest(st)
@@ -1078,6 +1130,15 @@ func (c *quicConnState) handleRequest(st *h3Stream) {
 	ctx := getCtx(c.app)
 	ctx.protocol = "http3"
 	ctx.body = body
+	if c.app.cfg.StreamRequestBody {
+		cr := newChanReader()
+		if len(body) > 0 {
+			cr.Write(body)
+		}
+		cr.Close()
+		ctx.bodyReader = cr
+		ctx.body = nil
+	}
 	ctx.remoteIP = c.remote.IP.String()
 	for _, h := range headers {
 		switch h[0] {
@@ -1108,7 +1169,11 @@ func (c *quicConnState) handleRequest(st *h3Stream) {
 		ctx.headOnly = true
 	}
 	c.app.dispatch(ctx)
+	c.respondH3(ctx, st)
+}
 
+// respondH3 builds and sends the H3 response for a dispatched ctx.
+func (c *quicConnState) respondH3(ctx *ctx, st *h3Stream) {
 	// Build response HEADERS + DATA.
 	respHeaders := [][2]string{{":status", strconv.Itoa(ctx.status)}}
 	hasCT := ctx.contentType != ""

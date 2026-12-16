@@ -1,7 +1,7 @@
 # Vayu API reference (summary)
 
-Full docs: `go doc github.com/sujit/vayu`. Architecture: ARCHITECTURE.md.
-Status/limits: STATUS.md. Benchmarks: BENCHMARKS.md.
+Full docs: `go doc github.com/sujit/vayu`. Architecture: docs/ARCHITECTURE.md.
+Status/limits: docs/STATUS.md. Benchmarks: docs/BENCHMARKS.md.
 
 ## App
 

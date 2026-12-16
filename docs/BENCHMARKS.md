@@ -124,7 +124,7 @@ Representative runs (req/s, higher is better):
 Honest reading: Vayu is **ahead of Gin and stdlib (~10%)** and
 **~7-10% behind Fiber** on this micro-workload in this environment.
 Closing the Fiber gap is the job of the io_uring/epoll cell reactor
-phase (STATUS.md). No "fastest" claim is made until then, measured on
+phase (docs/STATUS.md). No "fastest" claim is made until then, measured on
 dedicated hardware with an external load generator.
 
 ## Router dispatch (in-process)

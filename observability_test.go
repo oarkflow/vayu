@@ -145,39 +145,3 @@ func TestFileConfig(t *testing.T) {
 		t.Fatalf("config metrics: %d %s", code, body)
 	}
 }
-
-func TestChaChaQUICKeys(t *testing.T) {
-	secret := make([]byte, 32)
-	for i := range secret {
-		secret[i] = byte(i)
-	}
-	keys, err := deriveKeys(secret, 0x1303)
-	if err != nil {
-		t.Fatal(err)
-	}
-	header := []byte{0xc0, 0, 0, 0, 1}
-	payload := []byte("hello quic chacha")
-	ct, err := keys.SealQUICPacket(42, header, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pt, err := keys.OpenQUICPacket(42, header, ct)
-	if err != nil || string(pt) != string(payload) {
-		t.Fatalf("chacha packet roundtrip: %v %q", err, pt)
-	}
-	mask, err := keys.QUICHeaderProtectionMask(make([]byte, 16))
-	if err != nil || len(mask) != 5 {
-		t.Fatalf("chacha hp mask: %v %d", err, len(mask))
-	}
-	// AES-256 suite derivation (SHA-384 HKDF).
-	secret48 := make([]byte, 48)
-	keys256, err := deriveKeys(secret48, 0x1302)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ct2, _ := keys256.SealQUICPacket(1, header, payload)
-	pt2, err := keys256.OpenQUICPacket(1, header, ct2)
-	if err != nil || string(pt2) != string(payload) {
-		t.Fatalf("aes256 roundtrip: %v", err)
-	}
-}

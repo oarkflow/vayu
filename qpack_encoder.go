@@ -1,3 +1,5 @@
+//go:build !vayu_lite
+
 package vayu
 
 import "strings"

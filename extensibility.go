@@ -63,6 +63,7 @@ var globalExtensions = &extensionRegistry{byID: map[string]any{}}
 
 // RegisterExtension registers any extension value by kind+name.
 func RegisterExtension(kind, name string, impl any) {
+	panicIfFrozen("extension")
 	globalExtensions.mu.Lock()
 	defer globalExtensions.mu.Unlock()
 	globalExtensions.byID[kind+"/"+name] = impl
@@ -103,7 +104,10 @@ type MiddlewareMeta struct {
 
 var middlewareMetas = map[string]MiddlewareMeta{}
 
-func RegisterMiddlewareMeta(m MiddlewareMeta) { middlewareMetas[m.Name] = m }
+func RegisterMiddlewareMeta(m MiddlewareMeta) {
+	panicIfFrozen("middleware metadata")
+	middlewareMetas[m.Name] = m
+}
 
 // ValidateMiddlewareOrder checks declared order constraints.
 func ValidateMiddlewareOrder(order []string) error {

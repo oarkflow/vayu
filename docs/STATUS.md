@@ -1,6 +1,6 @@
-# Vayu v5.8.0 — Implementation Status
+# Vayu v7.1.0 — Implementation Status
 
-Honest status against ARCHITECTURE.md. Nothing below is claimed unless
+Honest status against docs/ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.
 
 ## Implemented and tested
@@ -15,8 +15,11 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
 - **HTTP/1.1**: own parser, keep-alive, chunked request bodies,
   100-continue, header/body limits, timeouts, anti-smuggling checks
   (conflicting Content-Length, chunked+CL), graceful shutdown.
-- **HTTP/2**: TLS ALPN `h2` dispatched to stdlib HTTP/2 server, same
-  router/handlers (integration-tested with a self-signed cert).
+- **HTTP/2**: from-scratch server (no net/http), TLS ALPN `h2` + h2c
+  prior-knowledge, HPACK, flow control both directions, stream-state
+  validation, header/body limits, max concurrent streams, deadlines
+  (raw-frame tests in `http2_test.go`, TLS integration test, curl
+  h2c smoke). Inbound trailers validated, not surfaced; no push.
 - **WebSocket**: RFC 6455 handshake/frames, masking enforcement,
   fragmentation reassembly, ping/pong, close, message size limit.
 - **SSE**: events, comments/heartbeat, Last-Event-ID, chunked + H2 flush.
@@ -46,7 +49,12 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   bulkhead with queue timeout, hedging with loser cancellation,
   failover load balancing, SSRF guard (IP/DNS/redirect), response
   size cap, config struct + functional options for every parameter.
-- **Examples**: api, pages, chat (WS+SSE), workflow, all-methods, tcp-udp.
+- **Examples**: api, pages, chat (WS+SSE), workflow, all-methods, tcp-udp,
+  protocols (MQTT/CoAP/DoH/stream), and the rest under examples/.
+- **MQTT/CoAP/DoH/streaming** (v6.1, audit-fixed v6.5): see README
+  v6.5 notes; raw-wire tests in protocols_test.go. MQTT persistent
+  sessions and MQTT 5 not included; CoAP DTLS is a plugin hook only;
+  WebTransport session object is in-memory only (no wire protocol).
 
 ## Added in v2.0.0 (implemented + tested)
 
@@ -57,7 +65,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
 
 - Performance phase: allocation cuts across router/JSON/response/
   parser; epoll inline at goroutine-engine parity on bench workload;
-  soak run clean. See BENCHMARKS.md.
+  soak run clean. See docs/BENCHMARKS.md.
 
 ## Added in v1.5.0 (implemented + tested)
 
@@ -77,7 +85,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
 
 ## Added in v1.2.0 (implemented + tested)
 
-- QPACK encoder dynamic table; 9 new built-in workflow nodes; API.md.
+- QPACK encoder dynamic table; 9 new built-in workflow nodes; docs/API.md.
 
 ## Added in v1.1.0 (implemented + tested)
 
@@ -99,7 +107,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
 ## Added in v0.8.0 (implemented + tested)
 
 - Parser/deadline performance work; Fiber parity within noise,
-  ~20% ahead of Gin/stdlib (BENCHMARKS.md).
+  ~20% ahead of Gin/stdlib (docs/BENCHMARKS.md).
 - QUIC datagrams + key update.
 
 ## Added in v0.7.0 (implemented + tested)
@@ -163,7 +171,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
 - AES-256-GCM credential store; api.httpCall credential injection.
 - Visual workflow editor at `/admin/ui` (SVG graph, executions, palette).
 - gRPC framing helpers. Full-server benchmarks vs Fiber/Gin/stdlib
-  published in BENCHMARKS.md.
+  published in docs/BENCHMARKS.md.
 
 ## Remaining (validation, not code)
 
@@ -184,3 +192,16 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   shown in examples/production).
 - Benchmark parity with Fiber is one JSON micro-workload on a shared
   VM; no universal "fastest" claim.
+
+## v7.1.0 Exchange Kernel
+
+- P0 wiring: middleware-order, plugin-compat and capability
+  validation run at startup; extensions start/stop with the app;
+  registries freeze while serving.
+- P1: canonical Exchange/Principal/capabilities in `kernel/`;
+  MQTT and CoAP dispatch into the app pipeline; per-route
+  streaming; canonical error mapping; CBOR codec.
+- P2: `codecs/` and `stores/` extracted; Ctx composed of
+  sub-interfaces; adaptive reactor promotion; lite build strips
+  HTTP/3/MQTT/CoAP for real. See docs/ARCHITECTURE.md section 19
+  for what is still not claimed.

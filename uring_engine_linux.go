@@ -24,6 +24,11 @@ import (
 const (
 	ioringOpAccept = 13
 	ioringOpRecv   = 27
+	// IORING_ACCEPT_MULTISHOT (kernel >= 5.19): one SQE produces a
+	// CQE per accepted connection; IORING_CQE_F_MORE on the CQE
+	// means the multishot request is still armed.
+	ioringAcceptMultishot = 1 << 0
+	ioringCQEFMore        = 1 << 1
 )
 
 type ioRing struct {
@@ -122,12 +127,13 @@ type uringConn struct {
 }
 
 type uringReactor struct {
-	app      *App
-	ring     *ioRing
-	listener net.Listener
-	lfd      int
-	mu       sync.Mutex
-	conns    map[int]*uringConn
+	app       *App
+	ring      *ioRing
+	listener  net.Listener
+	lfd       int
+	mu        sync.Mutex
+	conns     map[int]*uringConn
+	multishot bool
 }
 
 func (a *App) startIOUring(addr string) error {
@@ -148,7 +154,7 @@ func (a *App) startIOUring(addr string) error {
 	_ = syscall.SetNonblock(lfd, true)
 	a.registerListener(ln)
 	r := &uringReactor{app: a, ring: ring, listener: ln, lfd: lfd,
-		conns: map[int]*uringConn{}}
+		conns: map[int]*uringConn{}, multishot: true}
 	if err := r.submitAccept(); err != nil {
 		return err
 	}
@@ -157,10 +163,14 @@ func (a *App) startIOUring(addr string) error {
 }
 
 func (r *uringReactor) submitAccept() error {
+	flags := uint32(syscall.SOCK_NONBLOCK | syscall.SOCK_CLOEXEC)
+	if r.multishot {
+		flags |= ioringAcceptMultishot
+	}
 	return r.ring.submit(ioUringSQE{
 		Opcode:   ioringOpAccept,
 		Fd:       int32(r.lfd),
-		OpFlags:  syscall.SOCK_NONBLOCK | syscall.SOCK_CLOEXEC,
+		OpFlags:  flags,
 		UserData: 1,
 	})
 }
@@ -186,8 +196,16 @@ func (r *uringReactor) loop() {
 			case cqe.UserData == 1: // accept
 				if cqe.Res >= 0 {
 					r.onAccept(int(cqe.Res))
+				} else if r.multishot && (cqe.Res == -int32(syscall.EINVAL) || cqe.Res == -int32(syscall.ENOSYS)) {
+					// Old kernel without multishot accept: fall back
+					// to one-shot accept resubmission permanently.
+					r.multishot = false
+					_ = r.submitAccept()
+					continue
 				}
-				_ = r.submitAccept()
+				if cqe.Flags&ioringCQEFMore == 0 {
+					_ = r.submitAccept()
+				}
 			case cqe.UserData&0xff == 2: // recv
 				fd := int(cqe.UserData >> 8)
 				r.mu.Lock()

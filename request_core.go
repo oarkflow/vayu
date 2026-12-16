@@ -417,9 +417,28 @@ func (c *ctx) CheckETag() bool {
 	return false
 }
 
-// Stream sends a streaming response from reader.
+// Stream sends a streaming response from reader incrementally
+// (chunked, backpressured, never whole-buffered; Range requests
+// fall back to buffered seek).
 func (c *ctx) Stream(contentType string, r io.Reader) error {
 	c.contentType = contentType
+	if c.Get("Range") == "" && c.flushFn != nil {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				if werr := c.WriteStream(buf[:n]); werr != nil {
+					return werr
+				}
+			}
+			if err == io.EOF {
+				return c.EndStream()
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return err

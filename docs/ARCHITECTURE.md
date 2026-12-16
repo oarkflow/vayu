@@ -647,3 +647,84 @@ bench/                reproducible benchmarks vs Fiber/Gin/Echo/stdlib
 
 Each phase: benchmarked, fuzzed, property-tested (generated route
 sets and workflow graphs checked against a slow reference engine).
+
+## 19. v7.0.0 Exchange Kernel (implemented)
+
+The audit of v6.6.0 against the protocol-agnostic architecture
+found the HTTP-family kernel strong but MQTT/CoAP/TCP/UDP living
+beside it, capability/ordering validation present but unwired,
+registries global and mutable, and the lite build stripping
+nothing. v7.0.0 implements P0+P1+P2:
+
+- **Kernel subpackage** (`kernel/`): canonical `Exchange`,
+  `Principal`, `Capability`, canonical error mapping
+  (HTTP status -> gRPC/CoAP/MQTT codes). Depends on nothing in
+  vayu; adapters/plugins import it without cycles.
+- **Codecs and stores extracted** (`codecs/`, `stores/`) with
+  root aliases keeping the public surface stable. Codec registry
+  is concurrent-safe, frozen while serving, and gained CBOR +
+  opaque protobuf + streaming codec interface.
+- **One pipeline for every protocol**: MQTT publishes
+  (`app.MQTTTopic`) and CoAP requests (`app.CoAP` +
+  `app.ServeCoAPApp`) dispatch through router/middleware/auth
+  with principal and typed extensions (`mqtt.qos`, `coap.token`).
+  `app.DispatchExchange` is the custom-adapter SDK;
+  `Client.DoExchange` is its outbound mirror.
+- **Startup gate**: `Listen`/`Start`/TLS/HTTP3/MQTT/CoAP entry
+  points validate middleware ordering (`UseNamed` +
+  `RegisterMiddlewareMeta`), plugin manifest compatibility, and
+  route capability requirements (`Route.Require`) against enabled
+  protocols (union semantics), start extensions, then freeze all
+  registries. `Shutdown` stops extensions and unfreezes, so .env
+  reload restarts cleanly. `app.ValidateArchitecture()` runs the
+  checks early in tests/CI.
+- **Adaptive execution**: routes marked `.Blocking()` or
+  `.Streaming()` are promoted off the epoll event loop onto their
+  own goroutine; simple handlers stay inline. `.Streaming()`
+  also enables per-route streaming request body without the
+  global `StreamRequestBody` switch.
+- **Ctx composed** of Exchange/Request/Response/Stream/Session/
+  Route sub-interfaces; full method set unchanged.
+- **Lite build actually strips**: `-tags vayu_lite` compiles out
+  HTTP/3+QUIC+QPACK, the MQTT broker and the CoAP server
+  (entry points remain and return `ErrLiteProtocol`).
+- **Protocols bitmask** completed: GRPC/MQTT/CoAP/DoH/
+  WebTransport bits added.
+
+Honest remaining limits (unchanged from v6.x unless noted):
+root package still contains most adapters (kernel/codecs/stores/
+middlewares/json are extracted; a full physical split of every
+adapter into subpackages would break the public API further and
+is not claimed), H3 early dispatch, CoAP DTLS plugin-only,
+io_uring multishot + external H3 interop need real hardware,
+MQTT persistent sessions/MQTT5 not included, WebTransport
+in-memory only.
+
+## 20. v7.1.0 limits pass (implemented)
+
+- **Adapters extracted further**: MQTT and CoAP moved to
+  `protocols/mqtt` and `protocols/coap` subpackages, DTLS to
+  `protocols/dtls`; root aliases keep the public surface. HTTP
+  adapters remain in the root package because they dispatch
+  through the pooled `ctx` internals — that last split is still
+  not claimed.
+- **MQTT 5 + persistent sessions**: properties parsed/skipped,
+  reason codes, assigned client ID; clean-session=false keeps
+  subscriptions and queues offline QoS 1/2 (cap 1000/session).
+- **CoAP DTLS**: DTLS 1.2 PSK (AES-128-GCM-SHA256 /
+  AES-256-GCM) implemented from scratch in `protocols/dtls`,
+  server + client, HelloVerifyRequest cookie, replay window.
+  `ServeCoAPDTLSPSK` / `app.ServeCoAPDTLSAddr`. Certificate DTLS
+  remains plugin-only. Verified with own client/server over an
+  in-memory pipe; OpenSSL interop script in
+  `examples/protocols/interop.sh` (sandbox blocks UDP sendto).
+- **H3 early dispatch**: streaming routes dispatch on HEADERS,
+  DATA frames feed BodyReader as they arrive.
+- **WebTransport wire**: extended CONNECT + QUIC DATAGRAM
+  routing by quarter-stream-id, ENABLE_CONNECT_PROTOCOL /
+  WT_MAX_SESSIONS / H3_DATAGRAM settings advertised. Capsule
+  protocol and WT streams beyond datagrams are not claimed.
+- **io_uring multishot accept**: IORING_ACCEPT_MULTISHOT with
+  F_MORE handling and automatic one-shot fallback on old
+  kernels. Runtime validation needs real Linux hardware
+  (sandbox EPERM); interop script provided.

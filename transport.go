@@ -12,7 +12,7 @@ import (
 // Register custom transports (QUIC variants, in-memory, test,
 // XDP, userspace TCP...) without touching core:
 //
-//	vayu.RegisterTransport("mytcp", func(app *vayu.App, addr string) error {...})
+//	vayu.RegisterTransport(vayu.TransportFunc{"mytcp", func(app *vayu.App, addr string) error {...}})
 //	app := vayu.New(vayu.Config{Transport: "mytcp"})
 type Transport interface {
 	Name() string
@@ -36,8 +36,10 @@ var (
 	transports   = map[string]Transport{}
 )
 
-// RegisterTransport adds/replaces a transport by name.
+// RegisterTransport adds/replaces a transport by name. Panics
+// while serving (registries frozen); register before Listen.
 func RegisterTransport(t Transport) {
+	panicIfFrozen("transport")
 	transportsMu.Lock()
 	defer transportsMu.Unlock()
 	transports[t.Name()] = t

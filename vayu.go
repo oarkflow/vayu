@@ -25,49 +25,59 @@ type Protocols uint32
 const (
 	HTTP1 Protocols = 1 << iota
 	HTTP2
-	HTTP3 // reserved: QUIC transport is on the roadmap, see ARCHITECTURE.md
+	HTTP3 // QUIC/UDP: StartHTTP3TLS/ListenHTTP3, in addition to Listen for TCP
 	WebSocketProto
 	SSEProto
 	RawTCP
 	RawUDP
+	GRPCProto
+	MQTTProto
+	CoAPProto
+	DoHProto
+	WebTransportProto
 )
 
 // Version is the Vayu release version (single source of truth:
 // SBOM, MCP manifest, CLI and banner all read it).
-const Version = "5.8.0"
+const Version = "7.1.0"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
-	AppName               string
-	Protocols             Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
-	MaxHeaderBytes        int       // default 64 KiB
-	MaxBodyBytes          int64     // default 10 MiB
-	ReadTimeout           time.Duration
-	WriteTimeout          time.Duration
-	IdleTimeout           time.Duration
-	ShutdownGrace         time.Duration
-	ServerHeader          string // default "Vayu"; set "-" to omit
-	AltSvc                string // optional Alt-Svc header value
-	QUICRetry             bool   // require Retry address validation for HTTP/3
-	QUICMaxEarlyData      int    // >0 enables 0-RTT session tickets
-	QPACKCapacity         int    // QPACK dynamic table capacity (0 = static only)
-	MaxConns              int    // max concurrent TCP connections (0 = unlimited)
-	Cells                 int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
-	Transport             string // extensible transport name (RegisterTransport); empty = platform default
-	Reactor               string // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
-	ReactorInline         bool   // run handlers on reactor goroutine (fast, handlers must not block)
-	CaseSensitive         bool   // routing case sensitivity (default true paths, methods always)
-	StrictRouting         bool   // trailing slash strict (default: /a == /a/)
-	ErrorHandler          func(c Ctx, err error) error
-	DisableDate           bool
-	Banner                string // custom startup banner (empty = default)
-	DisableStartupMessage bool   // silence banner on Listen
-	DisableSignals        bool   // don't trap SIGINT/SIGTERM in Listen
-	Hardened              bool   // one-flag hardened security (default-deny auth etc.)
-	AuthSecret            string // secret for hardened sessions/JWT
-	EnvFile               string // .env path loaded at startup (e.g. ".env")
-	EnvReload             bool   // reload entire app when .env changes
-	Defaults              Map    // config tree defaults (dot notation, FromEnv leaves)
+	AppName                   string
+	Protocols                 Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
+	MaxHeaderBytes            int       // default 64 KiB
+	MaxBodyBytes              int64     // default 10 MiB
+	ReadTimeout               time.Duration
+	WriteTimeout              time.Duration
+	IdleTimeout               time.Duration
+	ShutdownGrace             time.Duration
+	ServerHeader              string // default "Vayu"; set "-" to omit
+	AltSvc                    string // optional Alt-Svc header value
+	QUICRetry                 bool   // require Retry address validation for HTTP/3
+	QUICMaxEarlyData          int    // >0 enables 0-RTT session tickets
+	QPACKCapacity             int    // QPACK dynamic table capacity (0 = static only)
+	MaxConns                  int    // max concurrent TCP connections (0 = unlimited)
+	HTTP2MaxConcurrentStreams int    // max concurrent HTTP/2 streams per connection (default 250)
+	StreamRequestBody         bool   // dispatch after headers; handler streams via BodyReader()
+	OCSPStaple                []byte // DER OCSP response stapled to TLS cert
+	ECHKeys                   []byte // ECH config list
+	ECHPrivateKey             []byte // ECH private key (DER)
+	Cells                     int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Transport                 string // extensible transport name (RegisterTransport); empty = platform default
+	Reactor                   string // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
+	ReactorInline             bool   // run handlers on reactor goroutine (fast, handlers must not block)
+	CaseSensitive             bool   // routing case sensitivity (default true paths, methods always)
+	StrictRouting             bool   // trailing slash strict (default: /a == /a/)
+	ErrorHandler              func(c Ctx, err error) error
+	DisableDate               bool
+	Banner                    string // custom startup banner (empty = default)
+	DisableStartupMessage     bool   // silence banner on Listen
+	DisableSignals            bool   // don't trap SIGINT/SIGTERM in Listen
+	Hardened                  bool   // one-flag hardened security (default-deny auth etc.)
+	AuthSecret                string // secret for hardened sessions/JWT
+	EnvFile                   string // .env path loaded at startup (e.g. ".env")
+	EnvReload                 bool   // reload entire app when .env changes
+	Defaults                  Map    // config tree defaults (dot notation, FromEnv leaves)
 }
 
 func (cfg *Config) defaults() {
@@ -107,95 +117,6 @@ func (cfg *Config) defaults() {
 // Ctx is an interface; the concrete implementation is pooled internally.
 type Handler func(c Ctx) error
 
-// Ctx is the request/workflow context passed to handlers.
-type Ctx interface {
-	Method() string
-	Path() string
-	Host() string
-	Protocol() string
-	Authority() string
-	RemoteIP() string
-	App() *App
-	Context() context.Context
-	SetContext(ctx context.Context)
-	RouteName() string
-	Clone() Ctx
-	Params(key string) string
-	ParamsInt(key string) int
-	AllParams() map[string]string
-	Query(key string) string
-	QueryInt(key string, def int) int
-	Get(key string) string
-	Headers() map[string][]string
-	Cookie(name string) string
-	SetCookie(name, value string, maxAge int)
-	Body() []byte
-	JSONData() any
-	BindJSON(v any) error
-	FormValue(key string) string
-	FormFile(name string) (*UploadedFile, error)
-	FormFiles(name string) ([]*UploadedFile, error)
-	Bind(v any) error
-	BindQuery(v any) error
-	BindHeaders(v any) error
-	SetCookieOpts(name, value string, o CookieOptions)
-	SetSignedCookie(name, value, secret string, o CookieOptions)
-	SignedCookie(name, secret string) (string, bool)
-	Session() map[string]any
-	Cookies() map[string]string
-	ClearCookie(name string)
-	SetEncryptedCookie(name, value, secret string, o CookieOptions)
-	EncryptedCookie(name, secret string) (string, bool)
-	Sess() *Session
-	SetPath(p string)
-	SetMethod(m string)
-	ContentType() string
-	SetContentType(ct string)
-	IsStreaming() bool
-	HasResponseHeader(k string) bool
-	MaterializeBody()
-	SetRequestContext(ctx context.Context)
-	RouteSkipsAuth() bool
-	Negotiate(offers ...string) string
-	CheckETag() bool
-	Stream(contentType string, r io.Reader) error
-	IP(trustedProxies ...string) string
-	Problem(status int, title, detail string) error
-	Locals(key string, v ...any) any
-	Var(key string, v ...any) any
-	Output(key string, v ...any) any
-	Status(code int) Ctx
-	StatusCode() int
-	Set(key, value string) Ctx
-	Append(key, value string) Ctx
-	SetTrailer(key, value string)
-	SendString(s string) error
-	SendBytes(b []byte) error
-	JSON(v any) error
-	JSONMap(m Map) error
-	JSONString(s string) error
-	JSONBuilder() *JSONBuilder
-	HTML(s string) error
-	NoContent() error
-	Redirect(location string, status ...int) error
-	Render(name string, data any) error
-	RenderCached(name string, data any, ttl time.Duration) error
-	RenderWithoutLayout(name string, data any) error
-	SendFile(path string) error
-	Download(path, filename string) error
-	ResponseBody() []byte
-	SetResponseBody(b []byte)
-	WebSocket() (*WSConn, error)
-	StartSSE() error
-	SSEvent(event string, data any) error
-	SSEComment(s string) error
-	LastEventID() string
-	Tunnel(addr string) error
-	ReadGRPCMessage() ([]byte, error)
-	SendGRPCMessage(payload []byte) error
-	GRPCError(code int, message string) error
-}
-
 // Middleware wraps a Handler (onion model).
 type Middleware func(next Handler) Handler
 
@@ -218,6 +139,10 @@ type App struct {
 	cfg              Config
 	router           *router
 	middleware       []Middleware
+	middlewareNames  []string
+	started          bool
+	mqttRoutes       []mqttRoute
+	mqttBroker       *MQTTBroker
 	methods          *methodRegistry
 	templates        *pageEngine
 	flows            map[string]*Flow
@@ -466,6 +391,7 @@ func (a *App) Addr() string { return a.addr }
 
 // Shutdown gracefully stops listeners and drains connections.
 func (a *App) Shutdown(ctx context.Context) error {
+	defer a.shutdownExtensions()
 	for _, fn := range a.hooks.OnShutdownStart {
 		fn(a)
 	}
@@ -526,7 +452,11 @@ type ctx struct {
 	method    string
 	path      string
 	host      string
-	protocol  string // "http1" | "http2" | "http3"
+	protocol  string // "http1" | "http2" | "http3" | "mqtt" | "coap" | ...
+	operation string // canonical operation override (non-HTTP adapters)
+	target    string // canonical target override (e.g. MQTT topic)
+	principal Principal
+	ext       map[string]any
 	authority string // CONNECT target
 	remoteIP  string
 
@@ -555,9 +485,12 @@ type ctx struct {
 	headOnly    bool
 
 	// transport hooks
-	conn      net.Conn
-	bufReader io.Reader // buffered reader over conn (H1)
-	flushFn   func([]byte) error
+	conn          net.Conn
+	bufReader     io.Reader // buffered reader over conn (H1)
+	flushFn       func([]byte) error
+	bodyReader    io.Reader
+	streamStarted bool
+	streamEnded   bool
 
 	vars     map[string]any
 	outputs  map[string]any
@@ -783,7 +716,13 @@ func (c *ctx) Headers() map[string][]string {
 }
 
 // Body returns the raw request body.
-func (c *ctx) Body() []byte { return c.body }
+func (c *ctx) Body() []byte {
+	if c.body == nil && c.bodyReader != nil {
+		c.body, _ = io.ReadAll(c.bodyReader)
+		c.bodyReader = nil
+	}
+	return c.body
+}
 
 // BindJSON decodes the JSON body into v.
 func (c *ctx) BindJSON(v any) error {
