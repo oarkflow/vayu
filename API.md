@@ -71,10 +71,32 @@ Node `join: "all"` waits for all incoming edges.
 Expressions: `{{ $json.total > 0 && $vars.isAdmin }}`, `$item`
 inside filter/map.
 
-## Middleware
+## Middleware (v4.6.0)
 
-Logger, Recover, CORS, RequestID, SecureHeaders, Compress,
-RateLimit, AuthBearer, AuthAPIKey, AuthFunc, Timeout, CacheControl.
+All in `github.com/sujit/vayu/middlewares` unless noted. Every
+middleware takes a config struct and/or functional options and honors
+Skip / Enabled(false) / ErrorHandler:
+
+Logger, Recover, CORS(+WithConfig), RequestID, SecureHeaders,
+SecurityHeaders, Helmet, Compress, RateLimit, PerIPRateLimit,
+AuthBearer(+WithConfig), AuthAPIKey(+WithConfig), AuthFunc(+WithConfig),
+BasicAuth, JWTAuth, APIKeyAuth, RequireAuth, RequirePermission, CSRF
+(+WithConfig), Timeout, CacheControl, NoCache, ResponseCache,
+IPAllow/IPDeny(+WithConfig), Maintenance(+WithConfig), APIVersion,
+VersionMiddleware, AuditLog, ConcurrencyLimit, AdaptiveConcurrency,
+CircuitBreaker.Middleware, Chaos, Coalesce, Rewrite, HTTPSRedirect,
+WWWRedirect, TrailingSlashRedirect, MethodOverride, BodyLimit,
+ResponseTime, RealIP(+WithConfig), BotGuard, I18n.Middleware,
+MeteringMiddleware, SkipAuthMiddleware, StaticPrecompressed.
+Core: `vayu.Idempotency`, `vayu.WasmTransform`,
+`app.Sessions/MetricsMiddleware/TracingMiddleware/RequestLogger/
+PrometheusMiddleware/SpanTracingMiddleware` (all options-configurable).
+
+Config tree: `mw := middlewares.Configure(app)` then `mw.Logger()`,
+`mw.Compress()`, `mw.AuthBearer(tokens...)`, `mw.Idempotency()`, ...
+reading `middlewares.<snake_name>.<field>` from config/middlewares.go
++ .env (incl. `.enabled`); call-site options override.
+`vayu.Version` is the release version string.
 
 ## CLI
 

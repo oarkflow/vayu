@@ -23,6 +23,8 @@ import (
 // for the next keep-alive request. Enable with Config{Reactor: "epoll"}
 // (plaintext HTTP/1.1; TLS listeners keep the goroutine engine).
 
+var reactorDebug = os.Getenv("VAYU_DEBUG") != ""
+
 type epollConn struct {
 	fd   int
 	conn net.Conn
@@ -139,12 +141,12 @@ func (r *reactor) loop() {
 			}
 			return
 		}
-		if os.Getenv("VAYU_DEBUG") != "" {
+		if reactorDebug {
 			log.Printf("epoll wait n=%d err=%v", n, err)
 		}
 		for i := 0; i < n; i++ {
 			fd := int(events[i].Fd)
-			if os.Getenv("VAYU_DEBUG") != "" {
+			if reactorDebug {
 				log.Printf("event fd=%d events=%d lfd=%d", fd, events[i].Events, r.lfd)
 			}
 			if fd == r.lfd {
@@ -167,7 +169,7 @@ func (r *reactor) acceptAll() {
 		// Raw accept4: net.Listener.Accept would park in Go's netpoller
 		// and stall the reactor loop.
 		nfd, _, err := syscall.Accept4(r.lfd, syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC)
-		if os.Getenv("VAYU_DEBUG") != "" {
+		if reactorDebug {
 			log.Printf("accept4 fd=%d err=%v", nfd, err)
 		}
 		if err != nil {
@@ -220,53 +222,71 @@ func (r *reactor) closeConn(ec *epollConn) {
 func (r *reactor) onReadable(ec *epollConn) {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
-	tmp := ec.tmp
 	for {
-		n, err := syscall.Read(ec.fd, tmp)
+		// Read directly into buffer spare capacity (no tmp copy).
+		if cap(ec.buf)-len(ec.buf) < 4096 {
+			nb := make([]byte, len(ec.buf), max(16384, cap(ec.buf)*2))
+			copy(nb, ec.buf)
+			ec.buf = nb
+		}
+		space := ec.buf[len(ec.buf):cap(ec.buf)]
+		n, err := syscall.Read(ec.fd, space)
 		if n > 0 {
-			ec.buf = append(ec.buf, tmp[:n]...)
+			ec.buf = ec.buf[:len(ec.buf)+n]
 			if len(ec.buf) > int(r.app.cfg.MaxBodyBytes)+r.app.cfg.MaxHeaderBytes {
 				r.closeConn(ec)
 				return
 			}
 		}
 		if err == syscall.EAGAIN {
-			break
+			return
 		}
 		if err != nil || n == 0 {
 			if len(ec.buf) == 0 {
 				r.closeConn(ec)
 				return
 			}
-			break
+			r.tryDispatch(ec)
+			return
+		}
+		// Complete request? Dispatch without an extra EAGAIN read.
+		if r.tryDispatch(ec) {
+			return
+		}
+		// Incomplete: only read more if buffer was filled.
+		if n < len(space) {
+			return
 		}
 	}
-	r.tryDispatch(ec)
 }
 
 // tryDispatch parses one complete request from the buffer, if present.
-func (r *reactor) tryDispatch(ec *epollConn) {
+func (r *reactor) tryDispatch(ec *epollConn) bool {
 	c, consumed, keepAlive, complete, err := r.app.parseBuffered(ec.conn, ec.buf)
 	if err != nil {
 		bw := bufio.NewWriter(ec.conn)
 		writeSimpleError(bw, err)
 		r.closeConn(ec)
-		return
+		return true
 	}
 	if !complete {
-		return // wait for more bytes
+		return false // wait for more bytes
 	}
-	leftover := append([]byte{}, ec.buf[consumed:]...)
-	ec.buf = nil
+	var leftover []byte
+	if consumed < len(ec.buf) {
+		leftover = append([]byte{}, ec.buf[consumed:]...)
+	}
+	ec.buf = ec.buf[:0]
 	if r.app.cfg.ReactorInline {
 		r.serve(ec, c, leftover, keepAlive)
-		return
+		return true
 	}
 	// Stop read events while a worker owns the connection.
 	ev := syscall.EpollEvent{Events: 0, Fd: int32(ec.fd)}
 	_ = syscall.EpollCtl(r.epfd, syscall.EPOLL_CTL_MOD, ec.fd, &ev)
 	r.app.conns.Add(1)
 	go r.serve(ec, c, leftover, keepAlive)
+	return true
 }
 
 func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) {
@@ -279,7 +299,11 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) 
 		_ = syscall.SetNonblock(ec.fd, false)
 		_ = ec.conn.SetDeadline(time.Time{})
 	}
-	c.bufReader = io.MultiReader(bytes.NewReader(leftover), ec.conn)
+	if len(leftover) > 0 {
+		c.bufReader = io.MultiReader(bytes.NewReader(leftover), ec.conn)
+	} else {
+		c.bufReader = ec.conn
+	}
 	c.flushFn = func(b []byte) error {
 		_, err := fdWriter{ec.fd}.Write(b)
 		return err
@@ -289,16 +313,7 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool) 
 		r.closeConn(ec)
 		return
 	}
-	if ec.bw == nil {
-		ec.bw = bufio.NewWriterSize(fdWriter{ec.fd}, 8192)
-	}
-	bw := ec.bw
-	bw.Reset(fdWriter{ec.fd})
-	if err := r.app.writeResponse(bw, c, keepAlive); err != nil {
-		r.closeConn(ec)
-		return
-	}
-	if err := bw.Flush(); err != nil || !keepAlive {
+	if err := r.app.writeResponse(fdWriter{ec.fd}, c, keepAlive); err != nil || !keepAlive {
 		r.closeConn(ec)
 		return
 	}

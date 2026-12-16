@@ -143,7 +143,7 @@ func (a *App) Banner(addr string) string {
 	b.WriteString("\n")
 	b.WriteString("  ╦  ╦┌─┐┬ ┬┬ ┬\n")
 	b.WriteString("  ╚╗╔╝├─┤└┬┘│ │\n")
-	b.WriteString("   ╚╝ ┴ ┴ ┴ └─┘  " + name + "\n")
+	b.WriteString("   ╚╝ ┴ ┴ ┴ └─┘  " + name + " v" + Version + "\n")
 	b.WriteString(fmt.Sprintf("  ➜  Listening on %s\n", addr))
 	b.WriteString(fmt.Sprintf("  ➜  Routes: %d  Plugins: %d  Go: %s  CPUs: %d\n",
 		len(a.Routes()), len(a.Plugins()), runtime.Version(), runtime.NumCPU()))

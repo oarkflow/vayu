@@ -386,33 +386,6 @@ func (c *ctx) Session() map[string]any {
 // SetSessionStore replaces the session backend (Redis etc. via plugin).
 func (a *App) SetSessionStore(s SessionStore) { a.sessionStore = s }
 
-// CSRF middleware: double-submit cookie token.
-func CSRF() Middleware {
-	return func(next Handler) Handler {
-		return func(c Ctx) error {
-			cc := c.(*ctx)
-			token := c.Cookie("vayu_csrf")
-			if token == "" {
-				token = randomToken()
-				cc.SetCookieOpts("vayu_csrf", token, CookieOptions{SameSite: "Lax"})
-			}
-			cc.Locals("csrf", token)
-			switch c.Method() {
-			case "GET", "HEAD", "OPTIONS":
-				return next(c)
-			}
-			sent := c.Get("X-CSRF-Token")
-			if sent == "" {
-				sent = cc.FormValue("_csrf")
-			}
-			if !hmac.Equal([]byte(sent), []byte(token)) {
-				return Err(403, "CSRF token mismatch")
-			}
-			return next(c)
-		}
-	}
-}
-
 // ---- Negotiation / ETag / Range / Stream / Proxy / IP ----
 
 // Negotiate picks the best offered content type from Accept.
@@ -523,23 +496,58 @@ func (c *ctx) IP(trustedProxies ...string) string {
 }
 
 // Idempotency middleware: replays stored response for Idempotency-Key.
-func Idempotency() Middleware {
+// Header, exempt methods, replay header, key fn, Skip/Enabled/ErrorHandler
+// configurable via options (or IdempotencyWithConfig).
+func Idempotency(opts ...IdempotencyOption) Middleware {
+	cfg := IdempotencyConfig{Header: "Idempotency-Key", ExemptMethods: []string{"GET"}}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	return IdempotencyWithConfig(cfg)
+}
+
+// IdempotencyWithConfig is the config-struct form.
+func IdempotencyWithConfig(cfg IdempotencyConfig, opts ...IdempotencyOption) Middleware {
+	for _, o := range opts {
+		o(&cfg)
+	}
+	if cfg.Header == "" {
+		cfg.Header = "Idempotency-Key"
+	}
+	if len(cfg.ExemptMethods) == 0 {
+		cfg.ExemptMethods = []string{"GET"}
+	}
 	var mu sync.Mutex
 	store := map[string][]byte{}
 	return func(next Handler) Handler {
 		return func(c Ctx) error {
-			key := c.Get("Idempotency-Key")
-			if key == "" || c.Method() == "GET" {
+			if cfg.skipped(c) {
+				return next(c)
+			}
+			key := c.Get(cfg.Header)
+			if cfg.KeyFn != nil {
+				key = cfg.KeyFn(c)
+			}
+			exempt := false
+			for _, m := range cfg.ExemptMethods {
+				if c.Method() == m {
+					exempt = true
+				}
+			}
+			if key == "" || exempt {
 				return next(c)
 			}
 			mu.Lock()
 			if prev, ok := store[key]; ok {
 				mu.Unlock()
+				if cfg.ReplayHeader != "" && cfg.ReplayHeader != "-" {
+					c.Set(cfg.ReplayHeader, "true")
+				}
 				return c.JSONString(string(prev))
 			}
 			mu.Unlock()
 			if err := next(c); err != nil {
-				return err
+				return cfg.fail(c, err)
 			}
 			mu.Lock()
 			store[key] = append([]byte{}, c.ResponseBody()...)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
@@ -22,12 +23,12 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 		AltSvc:       `h3=":8443"; ma=86400`,
 	})
-	app.Use(vayu.Logger(), vayu.Recover(), vayu.RequestID(), vayu.SecureHeaders())
+	app.Use(middlewares.Logger(), middlewares.Recover(), middlewares.RequestID(), middlewares.SecureHeaders())
 	app.Get("/", func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{"status": "ok", "protocol": c.Protocol()})
 	})
 	app.Health("/healthz")
-	app.MountAdmin("/admin", vayu.AuthBearer(os.Getenv("ADMIN_TOKEN")))
+	app.MountAdmin("/admin", middlewares.AuthBearer(os.Getenv("ADMIN_TOKEN")))
 
 	if err := app.StartHTTP3(":8443", "cert.pem", "key.pem"); err != nil {
 		log.Printf("http3 disabled: %v", err)

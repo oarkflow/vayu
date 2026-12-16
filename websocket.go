@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -72,30 +71,6 @@ func (c *ctx) WebSocket() (*WSConn, error) {
 		if _, err := io.WriteString(c.conn, resp); err != nil {
 			return nil, err
 		}
-	} else if hj, ok := c.stdResp.(http.Hijacker); ok {
-		conn, brw, err := hj.Hijack()
-		if err != nil {
-			return nil, err
-		}
-		ws.conn = conn
-		ws.w = conn
-		ws.r = brw.Reader
-		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
-		if err := brw.Flush(); err != nil {
-			return nil, err
-		}
-	} else if c.stdResp != nil && c.protocol == "http2" {
-		// WebSocket over HTTP/2 Extended CONNECT (RFC 8441): the
-		// request body is the client->server frame stream, the
-		// response writer (flushed per frame) is server->client.
-		h := c.stdResp.Header()
-		h.Set("Content-Type", "application/octet-stream")
-		c.stdResp.WriteHeader(200)
-		if f, ok := c.stdResp.(http.Flusher); ok {
-			f.Flush()
-		}
-		ws.r = c.stdReq.Body
-		ws.w = &flushWriter{w: c.stdResp}
 	} else if c.h3wsR != nil {
 		// WebSocket over HTTP/3 Extended CONNECT (RFC 9220): frames
 		// travel in DATA frames on the request stream.
@@ -121,16 +96,6 @@ func (ws *WSConn) SetReadDeadline(t time.Time) {
 	if ws.conn != nil {
 		_ = ws.conn.SetReadDeadline(t)
 	}
-}
-
-type flushWriter struct{ w http.ResponseWriter }
-
-func (f *flushWriter) Write(p []byte) (int, error) {
-	n, err := f.w.Write(p)
-	if fl, ok := f.w.(http.Flusher); ok {
-		fl.Flush()
-	}
-	return n, err
 }
 
 // ReadMessage reads one complete message (fragmentation reassembled,
@@ -307,18 +272,6 @@ func (c *ctx) StartSSE() error {
 		b.WriteString("Transfer-Encoding: chunked\r\n\r\n")
 		if err := c.flushFn([]byte(b.String())); err != nil {
 			return err
-		}
-	} else if c.stdResp != nil {
-		h := c.stdResp.Header()
-		if c.contentType != "" {
-			h.Set("Content-Type", c.contentType)
-		}
-		for k, vs := range c.respHeader {
-			h[k] = append([]string{}, vs...)
-		}
-		c.stdResp.WriteHeader(200)
-		if f, ok := c.stdResp.(http.Flusher); ok {
-			f.Flush()
 		}
 	}
 	c.streaming = true

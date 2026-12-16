@@ -6,13 +6,13 @@ package vayu
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"github.com/sujit/vayu/json"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +32,10 @@ const (
 	RawUDP
 )
 
+// Version is the Vayu release version (single source of truth:
+// SBOM, MCP manifest, CLI and banner all read it).
+const Version = "5.8.0"
+
 // Config configures an App. Zero values get production defaults.
 type Config struct {
 	AppName               string
@@ -49,7 +53,8 @@ type Config struct {
 	QPACKCapacity         int    // QPACK dynamic table capacity (0 = static only)
 	MaxConns              int    // max concurrent TCP connections (0 = unlimited)
 	Cells                 int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
-	Reactor               string // "" (goroutine) or "epoll" (Linux reactor, plaintext H1)
+	Transport             string // extensible transport name (RegisterTransport); empty = platform default
+	Reactor               string // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
 	ReactorInline         bool   // run handlers on reactor goroutine (fast, handlers must not block)
 	CaseSensitive         bool   // routing case sensitivity (default true paths, methods always)
 	StrictRouting         bool   // trailing slash strict (default: /a == /a/)
@@ -58,6 +63,11 @@ type Config struct {
 	Banner                string // custom startup banner (empty = default)
 	DisableStartupMessage bool   // silence banner on Listen
 	DisableSignals        bool   // don't trap SIGINT/SIGTERM in Listen
+	Hardened              bool   // one-flag hardened security (default-deny auth etc.)
+	AuthSecret            string // secret for hardened sessions/JWT
+	EnvFile               string // .env path loaded at startup (e.g. ".env")
+	EnvReload             bool   // reload entire app when .env changes
+	Defaults              Map    // config tree defaults (dot notation, FromEnv leaves)
 }
 
 func (cfg *Config) defaults() {
@@ -84,6 +94,12 @@ func (cfg *Config) defaults() {
 	}
 	if cfg.ServerHeader == "" {
 		cfg.ServerHeader = "Vayu"
+	}
+	// Fast by default, no profiles: Linux epoll reactor, inline
+	// handlers, reuseport cells. Opt out with Reactor: "goroutine".
+	if cfg.Reactor == "" && runtime.GOOS == "linux" {
+		cfg.Reactor = "epoll"
+		cfg.ReactorInline = true
 	}
 }
 
@@ -126,6 +142,20 @@ type Ctx interface {
 	SetSignedCookie(name, value, secret string, o CookieOptions)
 	SignedCookie(name, secret string) (string, bool)
 	Session() map[string]any
+	Cookies() map[string]string
+	ClearCookie(name string)
+	SetEncryptedCookie(name, value, secret string, o CookieOptions)
+	EncryptedCookie(name, secret string) (string, bool)
+	Sess() *Session
+	SetPath(p string)
+	SetMethod(m string)
+	ContentType() string
+	SetContentType(ct string)
+	IsStreaming() bool
+	HasResponseHeader(k string) bool
+	MaterializeBody()
+	SetRequestContext(ctx context.Context)
+	RouteSkipsAuth() bool
 	Negotiate(offers ...string) string
 	CheckETag() bool
 	Stream(contentType string, r io.Reader) error
@@ -161,7 +191,6 @@ type Ctx interface {
 	SSEComment(s string) error
 	LastEventID() string
 	Tunnel(addr string) error
-	StdRequest() *http.Request
 	ReadGRPCMessage() ([]byte, error)
 	SendGRPCMessage(payload []byte) error
 	GRPCError(code int, message string) error
@@ -186,42 +215,55 @@ func Err(status int, msg string) error { return &HTTPError{Status: status, Messa
 
 // App is the server application.
 type App struct {
-	cfg          Config
-	router       *router
-	middleware   []Middleware
-	methods      *methodRegistry
-	templates    *pageEngine
-	flows        map[string]*Flow
-	plugins      map[string]Plugin
-	hooks        Hooks
-	cleanups     []cleanupEntry
-	preHandlers  []hookEntry
-	postHandlers []hookEntry
-	phaseSeq     int
-	sessionStore SessionStore
-	container    *Container
-	logger       *SLogger
-	healthChecks map[string]HealthCheck
-	jobsQueue    *jobQueue
-	cache        Cache
-	storage      Storage
-	pubsub       PubSub
-	mailer       Mailer
-	routes       []*Route
-	workflows    map[string]*WorkflowDef
-	nodes        map[string]Handler
-	executions   []*Execution
-	execMu       sync.Mutex
-	execSeq      int64
+	cfg              Config
+	router           *router
+	middleware       []Middleware
+	methods          *methodRegistry
+	templates        *pageEngine
+	flows            map[string]*Flow
+	plugins          map[string]Plugin
+	hooks            Hooks
+	cleanups         []cleanupEntry
+	preHandlers      []hookEntry
+	postHandlers     []hookEntry
+	phaseSeq         int
+	sessionStore     SessionStore
+	container        *Container
+	logger           *SimpleLogger
+	healthChecks     map[string]HealthCheck
+	jobsQueue        *jobQueue
+	cache            Cache
+	storage          Storage
+	pubsub           PubSub
+	mailer           Mailer
+	errorHandlers    []ErrorHandlerFunc
+	structuredLogger *StructuredLogger
+	metricsReg       *Metrics
+	spanTracer       *SpanTracer
+	schemas          map[string]routeSchema
+	llm              LLMProvider
+	vectors          *VectorIndex
+	rooms            map[string]*Room
+	tableDB          *TableDB
+	graphql          map[string]GraphQLResolver
+	store            Store
+	routes           []*Route
+	workflows        map[string]*WorkflowDef
+	nodes            map[string]Handler
+	executions       []*Execution
+	execMu           sync.Mutex
+	execSeq          int64
 
 	mu              sync.Mutex
 	listeners       []net.Listener
-	servers         []*http.Server
 	conns           sync.WaitGroup
 	active          map[net.Conn]bool
 	closing         bool
 	addr            string
 	done            chan struct{}
+	env             *envStore
+	reloadRequested bool
+	configTree      *configTree
 	tcpApps         []tcpService
 	udpApps         []udpService
 	schedMu         sync.Mutex
@@ -263,6 +305,13 @@ func New(cfg ...Config) *App {
 		flows:     map[string]*Flow{},
 		workflows: map[string]*WorkflowDef{},
 		nodes:     map[string]Handler{},
+	}
+	if c.Hardened && hardenerFn != nil {
+		hardenerFn(a, c.AuthSecret)
+	}
+	merged := mergeConfig(RegisteredConfig(), c.Defaults)
+	if len(merged) > 0 {
+		a.SetDefaults(merged)
 	}
 	return a
 }
@@ -399,21 +448,17 @@ func (a *App) fail(c *ctx, err error) {
 	if c.written || c.streaming {
 		return
 	}
+	for _, fn := range a.errorHandlers {
+		if fn(c, err) {
+			return
+		}
+	}
 	if a.cfg.ErrorHandler != nil {
 		if e := a.cfg.ErrorHandler(c, err); e == nil {
 			return
 		}
 	}
-	status := 500
-	msg := "Internal Server Error"
-	var he *HTTPError
-	if errors.As(err, &he) {
-		status, msg = he.Status, he.Message
-	}
-	c.status = status
-	c.respBody = nil
-	_ = c.JSON(Map{"error": msg, "status": status})
-	c.status = status
+	a.renderError(c, err)
 }
 
 // Addr returns the address the main listener is bound to (after Start).
@@ -437,13 +482,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	a.closing = true
 	lns := a.listeners
-	srvs := a.servers
 	a.mu.Unlock()
 	for _, ln := range lns {
 		_ = ln.Close()
-	}
-	for _, s := range srvs {
-		_ = s.Shutdown(ctx)
 	}
 	done := make(chan struct{})
 	go func() { a.conns.Wait(); close(done) }()
@@ -480,6 +521,7 @@ type param struct{ key, val string }
 // use Clone to retain data in goroutines.
 type ctx struct {
 	app       *App
+	session   *Session
 	reqCtx    context.Context
 	method    string
 	path      string
@@ -516,8 +558,6 @@ type ctx struct {
 	conn      net.Conn
 	bufReader io.Reader // buffered reader over conn (H1)
 	flushFn   func([]byte) error
-	stdReq    *http.Request
-	stdResp   http.ResponseWriter
 
 	vars     map[string]any
 	outputs  map[string]any
@@ -589,7 +629,14 @@ func (c *ctx) Path() string      { return c.path }
 func (c *ctx) Host() string      { return c.host }
 func (c *ctx) Protocol() string  { return c.protocol }
 func (c *ctx) Authority() string { return c.authority }
-func (c *ctx) RemoteIP() string  { return c.remoteIP }
+func (c *ctx) RemoteIP() string {
+	if c.remoteIP == "" && c.conn != nil {
+		if ra, ok := c.conn.RemoteAddr().(*net.TCPAddr); ok {
+			c.remoteIP = ra.IP.String()
+		}
+	}
+	return c.remoteIP
+}
 
 // App returns the owning App.
 func (c *ctx) App() *App { return c.app }
@@ -601,7 +648,7 @@ func (c *ctx) RouteName() string { return c.routeName }
 // (streaming/websocket hooks are dropped).
 func (c *ctx) Clone() Ctx {
 	cp := *c
-	cp.conn, cp.flushFn, cp.stdResp, cp.ws = nil, nil, nil, nil
+	cp.conn, cp.flushFn, cp.ws = nil, nil, nil
 	cp.streaming, cp.written = false, true
 	return &cp
 }
@@ -855,13 +902,13 @@ func (c *ctx) Set(key, value string) Ctx {
 		c.contentType = value
 		return c
 	}
-	c.respHeader[http.CanonicalHeaderKey(key)] = []string{value}
+	c.respHeader[canonicalHeaderKey(key)] = []string{value}
 	return c
 }
 
 // Append appends a response header value.
 func (c *ctx) Append(key, value string) Ctx {
-	k := http.CanonicalHeaderKey(key)
+	k := canonicalHeaderKey(key)
 	c.respHeader[k] = append(c.respHeader[k], value)
 	return c
 }
@@ -1048,3 +1095,49 @@ func (a *App) HandleDatagram(h func(remote string, data []byte, send func([]byte
 	a.datagramHandler = h
 	return a
 }
+
+// ---- Exported helpers for the middlewares subpackage ----
+
+func (c *ctx) SetPath(p string)         { c.path = p }
+func (c *ctx) SetMethod(m string)       { c.method = m }
+func (c *ctx) ContentType() string      { return c.contentType }
+func (c *ctx) SetContentType(ct string) { c.contentType = ct }
+func (c *ctx) IsStreaming() bool        { return c.streaming }
+func (c *ctx) HasResponseHeader(k string) bool {
+	return len(c.respHeader[k]) > 0
+}
+func (c *ctx) MaterializeBody()                      { c.materializeBody() }
+func (c *ctx) SetRequestContext(ctx context.Context) { c.reqCtx = ctx }
+func (c *ctx) RouteSkipsAuth() bool {
+	return c.route != nil && c.route.skipAuth
+}
+
+// SetServerHeader sets/removes Server header ("-" removes).
+func (a *App) SetServerHeader(v string) { a.cfg.ServerHeader = v }
+
+// RegisterSkipHandler marks a handler pointer as auth-skipped.
+var skipHandlerRegistry sync.Map
+
+func RegisterSkipHandler(ptr uintptr) { skipHandlerRegistry.Store(ptr, true) }
+func isSkipHandler(h Handler) bool {
+	_, ok := skipHandlerRegistry.Load(reflect.ValueOf(h).Pointer())
+	return ok
+}
+
+// Hardener hook: middlewares package registers hardened-mode setup
+// so Config{Hardened:true} works when middlewares is imported.
+var hardenerFn func(a *App, secret string)
+
+func RegisterHardener(fn func(a *App, secret string)) { hardenerFn = fn }
+
+// RandomToken returns a random hex token (used by middlewares).
+func RandomToken() string { return randomToken() }
+
+// SkipAuth marks this route public (auth skipped in hardened mode).
+func (r *Route) SkipAuth() *Route {
+	r.skipAuth = true
+	return r
+}
+
+// AppName returns configured app name.
+func (a *App) AppName() string { return a.cfg.AppName }

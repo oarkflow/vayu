@@ -108,6 +108,12 @@ func toNamed(f *Flow, v any) namedHandler {
 		return namedHandler{f.stepName(t), t}
 	case func(c Ctx) error:
 		return namedHandler{f.stepName(t), t}
+	case string:
+		// registered node by name, e.g. Then("llm.chat")
+		if h, ok := f.app.nodes[t]; ok {
+			return namedHandler{t, h}
+		}
+		panic(fmt.Sprintf("vayu: unknown node %q (RegisterNode first)", t))
 	default:
 		panic(fmt.Sprintf("vayu: flow step must be Handler or Named(...), got %T", v))
 	}

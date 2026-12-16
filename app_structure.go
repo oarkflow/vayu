@@ -132,15 +132,17 @@ const (
 )
 
 // Logger is a structured JSON logger.
-type SLogger struct {
+type SimpleLogger struct {
 	Level LogLevel
 	Out   io.Writer
 	mu    sync.Mutex
 }
 
-func NewSLogger(level LogLevel) *SLogger { return &SLogger{Level: level, Out: os.Stdout} }
+func NewSimpleLogger(level LogLevel) *SimpleLogger {
+	return &SimpleLogger{Level: level, Out: os.Stdout}
+}
 
-func (l *SLogger) log(level LogLevel, name, msg string, fields Map) {
+func (l *SimpleLogger) log(level LogLevel, name, msg string, fields Map) {
 	if level < l.Level {
 		return
 	}
@@ -157,10 +159,14 @@ func (l *SLogger) log(level LogLevel, name, msg string, fields Map) {
 	}
 	out.Write(append(b, '\n'))
 }
-func (l *SLogger) Debug(msg string, fields ...Map) { l.log(LogDebug, "debug", msg, firstMap(fields)) }
-func (l *SLogger) Info(msg string, fields ...Map)  { l.log(LogInfo, "info", msg, firstMap(fields)) }
-func (l *SLogger) Warn(msg string, fields ...Map)  { l.log(LogWarn, "warn", msg, firstMap(fields)) }
-func (l *SLogger) Error(msg string, fields ...Map) { l.log(LogError, "error", msg, firstMap(fields)) }
+func (l *SimpleLogger) Debug(msg string, fields ...Map) {
+	l.log(LogDebug, "debug", msg, firstMap(fields))
+}
+func (l *SimpleLogger) Info(msg string, fields ...Map) { l.log(LogInfo, "info", msg, firstMap(fields)) }
+func (l *SimpleLogger) Warn(msg string, fields ...Map) { l.log(LogWarn, "warn", msg, firstMap(fields)) }
+func (l *SimpleLogger) Error(msg string, fields ...Map) {
+	l.log(LogError, "error", msg, firstMap(fields))
+}
 func firstMap(m []Map) Map {
 	if len(m) > 0 {
 		return m[0]
@@ -169,10 +175,10 @@ func firstMap(m []Map) Map {
 }
 
 // SetLogger / Log on App.
-func (a *App) SetLogger(l *SLogger) *App { a.logger = l; return a }
-func (a *App) Log() *SLogger {
+func (a *App) SetLogger(l *SimpleLogger) *App { a.logger = l; return a }
+func (a *App) Log() *SimpleLogger {
 	if a.logger == nil {
-		a.logger = NewSLogger(LogInfo)
+		a.logger = NewSimpleLogger(LogInfo)
 	}
 	return a.logger
 }

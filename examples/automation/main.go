@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
 	app := vayu.New(vayu.Config{AppName: "automation", Cells: -1})
-	app.Use(vayu.Logger(), vayu.Recover())
+	app.Use(middlewares.Logger(), middlewares.Recover())
 
 	if err := app.EnableJournal("./data"); err != nil {
 		log.Fatal(err)

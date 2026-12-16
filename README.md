@@ -5,7 +5,7 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v2.9.0. See [STATUS.md](STATUS.md) for exactly what
+> Status: v5.8.0. See [STATUS.md](STATUS.md) for exactly what
 > is implemented and tested vs. what is on the roadmap (HTTP/3/QUIC,
 > io_uring cell reactor, visual workflow editor). The full target
 > architecture is in [ARCHITECTURE.md](ARCHITECTURE.md).
@@ -96,13 +96,344 @@ redirects, cookies/sessions via middleware.
 API (`app.MountAdmin`: workflows, executions, routes, methods, health),
 outbound `vayu.HTTPCall` for api.httpCall nodes.
 
-**Middleware** — Logger, Recover, CORS, RequestID, SecureHeaders,
-Compress (gzip), RateLimit, AuthBearer/AuthAPIKey/AuthFunc, Timeout,
-CacheControl.
+**Middleware** — all under `middlewares/` (core-hosted sessions/
+observability/idempotency/wasm also wrapped there): Logger, Recover,
+CORS, RequestID, SecureHeaders/SecurityHeaders/Helmet, Compress,
+RateLimit/PerIPRateLimit, AuthBearer/AuthAPIKey/AuthFunc/BasicAuth/
+JWTAuth/APIKeyAuth/RequireAuth/RequirePermission, CSRF, Timeout,
+CacheControl/NoCache/ResponseCache, IPAllow/IPDeny, Maintenance,
+APIVersion/VersionMiddleware, AuditLog, ConcurrencyLimit/
+AdaptiveConcurrency/CircuitBreaker/Chaos/Coalesce, Rewrite, redirects,
+MethodOverride, BodyLimit, ResponseTime, RealIP, BotGuard, I18n,
+Metering, SkipAuth, Sessions, Idempotency, WasmTransform, metrics/
+tracing/request-logger. Every one: config struct + functional options
++ honored Skip/Enabled/ErrorHandler (see v4.6 notes).
 
 **Production basics** — graceful shutdown, read/write/idle timeouts,
 header/body limits, panic recovery, TLS (SNI/mTLS via
 `StartTLSConfig`), structured errors, health endpoint.
+
+## What's new in v5.8 (completely custom server)
+
+- NO net/http stdlib server anywhere: HTTP/2 implemented from
+  scratch (frames, HPACK static+dynamic+Huffman, streams, flow
+  control, SETTINGS/PING/GOAWAY/RST, trailers), verified with
+  curl nghttp2 h2c + POST echo. Removed http.Server, ServeHTTP,
+  FetchHandler, StdRequest; Fetch() is socket-free custom dispatch.
+  Own status-text/canonical-header/date-format tables.
+  Remaining net/http: outbound client calls + app.Test input only.
+
+## What's new in v5.7 (P2, single ZIP all changes)
+
+- HNSW-lite vector index, secret store with rotation,
+  conformance tests incl extensible transport registry.
+
+## What's new in v5.7 (P2, single ZIP all changes)
+
+- HNSW-lite vector index, secret store with rotation,
+  conformance tests incl extensible transport registry.
+  All P0+P1+P2 future-proof items implemented or plugin-pointed
+  with honest limits in STATUS.md.
+
+## What's new in v5.6 (P1)
+
+- ORM migrations + DDL generation, admin dashboard, passkey
+  credential store + ES256 assertion verification.
+
+## What's new in v5.5 (extensible transport + P0)
+
+- Extensible transport: Transport interface + RegisterTransport;
+  built-ins epoll/io_uring/goroutine/cells/memory, custom via
+  Config.Transport. Fallback chain preserved.
+- PluginInfo compat check, typed extension registry with lifecycle,
+  middleware ordering metadata + validation, typed event bus + DLQ,
+  config schema validation, PBKDF2-HMAC-SHA256 passwords,
+  STABILITY.md semver/ABI policy.
+
+## What's new in v5.4 (client audit fix)
+
+Post-v5.3 audit of the robust client found real gaps; fixed
+principle-wide, API compatible (exported fields still work):
+- Every client parameter configurable: `ClientConfig` + functional
+  options (`ClientMaxConcurrent`, `ClientCBThreshold`, ...),
+  incl. transport pool/dial/TLS timeouts.
+- Retries/hedging/failover never duplicate non-idempotent requests
+  (POST/PATCH) unless `IdempotencyKey` is set or
+  `RetryNonIdempotent` is enabled.
+- Circuit breaker half-open admits exactly one probe (no thundering
+  herd after cooldown); `CircuitState` reports half-open.
+- `DoBalanced` fails over to the next endpoint on error/open
+  circuit/5xx; bulkhead has FIFO queue + `QueueTimeout`;
+  `DoAll` uses a bounded worker pool.
+- SSRF guard covers resolved DNS and redirect targets, scheme
+  allowlist, `MaxResponseBytes` cap (default 32 MiB), Retry-After
+  honored, hedged loser cancelled. Race-tested client tests.
+
+## What's new in v5.3 (robust client + perf)
+
+- Robust client: parallel DoAll, per-host circuit breaker,
+  retries+jitter, bulkhead MaxConcurrent, hedging, round-robin
+  DoBalanced, connection pooling, SSRF guard, stats.
+  examples/client with README + test.sh, client tests.
+- Response fast path for 200 keep-alive no-extra-headers.
+
+## What's new in v5.2 (performance)
+
+- Profiled hot path (73% syscall): single-read dispatch (no extra
+  EAGAIN read), read directly into buffer (no tmp copy), atomic
+  Date cache (no mutex per request), lazy RemoteIP, direct fd
+  write, single reactor cell default. No profiles, vayu.New()
+  fast by default. Micro: router 43ns, static text 124ns,
+  JSONBuilder 156ns, full cycle 842ns, all 0 B/op 0 allocs.
+
+## What's new in v5.1
+
+- No profiles. Single vayu.New() is fast by default: Linux epoll
+  reactor + inline handlers + reuseport cells (opt out with
+  Reactor: "goroutine"). All fh-parity features included.
+  Single ZIP with all changes.
+
+## What's new in v5.0 (fh parity + performance)
+
+- All fh-parity phases A-C (profiles, prefork, budgets, SLO,
+  audit ledger, compliance, codecs, client, middleware pack,
+  OpenAPI 3.1/Swagger, ClusterKV, durable queue/DLQ, resumable
+  uploads, REF, FHX) + reactor hot-path optimizations
+  (cached debug flag, buffer reuse, lazy RemoteIP, direct fd write).
+- Benchmark vs fh v0.0.39 (shared VM): gap narrowed from
+  ~49% to ~5-8%; fh still ahead on this VM. Dedicated-hardware
+  external-load test required for definitive claim.
+
+## What's new in v4.9 (fh parity phase C)
+
+- ClusterKV with CAS/Mutate/TTL; durable queue + inbox dedup + DLQ;
+  resumable uploads (offset protocol); REF typed-fact DAG;
+  FHX replayable exchange frames.
+
+## What's new in v4.8 (fh parity phase B)
+
+- Middlewares: Bulkhead, Backpressure, Slowloris, FetchMetadata,
+  HostGuard, HTTPSignature (RFC 9421-style), ContentDigest,
+  TenantLimit, SlidingWindowLimit, Favicon, ServerTiming, DeviceAuth.
+- OpenAPI 3.1 generation + Swagger UI mount (/openapi.json, /docs).
+
+## What's new in v4.7 (fh parity phase A)
+
+- Prefork +
+  SIGHUP zero-downtime rolling restart; hierarchical request
+  budgets; SLO tracker with burn rate; Merkle audit ledger;
+  compliance profiles + evidence endpoints; XML/CSV/NDJSON
+  codecs; outbound HTTP client (retries/jitter/SSRF guard).
+
+## What's new in v4.6 (middleware configurability audit fix)
+
+A post-v4.5 audit found the "every middleware configurable" claim was
+not fully true; v4.6 fixes it principle-wide and proves it with tests:
+
+- **Skip/Enabled now actually honored everywhere.** Previously defined
+  but ignored in Recover, Compress, RateLimit, Timeout, BasicAuth,
+  IPAllow/IPDeny, Maintenance, APIVersion, AuditLog, ConcurrencyLimit,
+  PerIPRateLimit, BotGuard, Chaos, AdaptiveConcurrency, Rewrite,
+  WWW/TrailingSlash redirects, MethodOverride, NoCache (dropped its
+  base config), ResponseTime, RealIP, VersionMiddleware. Table-driven
+  tests prove Skip + Enabled(false) bypass for 40 middlewares.
+  ErrorHandler now used via `cfg.fail` wherever a middleware produces
+  its own error (incl. PerIPRateLimit message, BasicAuth); Compress
+  honors `Types` content-type filter.
+- **Previously bare middlewares now configurable:** AuthBearer /
+  AuthAPIKey / AuthFunc (`AuthBearerWithConfig` etc.: header, scheme,
+  message, status, challenge, locals key; original signatures kept),
+  RequirePermission (locals key/message/status), CircuitBreaker
+  (`Middleware(opts...)`/`MiddlewareWithConfig`), I18n (header/query/
+  cookie, locals keys), MeteringMiddleware (metric names),
+  SecurityHeaders (options + Skip/Enabled + nosniff/XSS values),
+  SkipAuthMiddleware (locals key), StaticPrecompressed (encodings).
+  Plus status/message/header fields added across existing configs
+  (Helmet/SecureHeaders header values, CSRF safe-methods/auth-headers,
+  adaptive thresholds, redirect scheme/prefix, version headers...).
+- **Core middlewares configurable:** `vayu.Idempotency(opts...)`
+  (header, exempt methods, replay header, key fn), `WasmTransform`
+  (memory offset, messages, statuses), `MetricsMiddleware` /
+  `TracingMiddleware` / `RequestLogger` / `PrometheusMiddleware` /
+  `SpanTracingMiddleware` (headers, metric names, skip paths),
+  `Sessions(cfg, opts...)` (all fields + Skip/Enabled).
+- **Config tree expanded:** `middlewares.Configure(app)` now covers
+  every middleware with scalar parameters (logger format, recover
+  message, secure/security headers, compress, timeout, cache control,
+  basic-auth realm, JWT header/scheme, response cache, helmet, IP
+  allow/deny, maintenance, API version, concurrency, per-IP limit,
+  bot guard, API-key/auth-bearer/auth-api-key headers, require-auth/
+  permission, chaos, adaptive, coalesce, rewrite/redirect statuses,
+  method override, body limit, no-cache, response time, real IP,
+  version, idempotency, sessions, i18n, metering, skip-auth, circuit
+  breaker, audit log) under `middlewares.<snake_name>.<field>`, each
+  honoring `.enabled`; call-site options override. Non-scalar params
+  (users, rules, functions, stores, token lists) stay at call site.
+- **Version single source of truth:** `vayu.Version` = "5.8.0" (SBOM
+  previously hardcoded 3.4.0, MCP 3.1.0; CLI/banner/docs now agree).
+- Bug fix found by new tests: `Ctx.HasResponseHeader` stayed true on
+  pooled contexts after first use (broke repeat Compress).
+
+## What's new in v4.5 (middleware config phase 3)
+
+- Configurable: Rewrite, HTTPS/WWW/TrailingSlash redirects (status),
+  MethodOverride (header/form), BodyLimit, NoCache, ResponseTime,
+  RealIP (+WithConfig), VersionMiddleware, Chaos, AdaptiveConcurrency,
+  Coalesce (key fn/methods), BotGuard (blocklist), APIKeyAuth (header),
+  RequireAuth (message/redirect). ALL middlewares now configurable.
+- Config-tree layer: `middlewares.Configure(app)` reads
+  middlewares.* from config/middlewares.go + .env (CSRF, RequestID,
+  RateLimit, CORS); call-site options override. Option tests included.
+
+## What's new in v4.4 (middleware config phase 2)
+
+- Configurable: BasicAuth (realm/users/locals), JWTAuth
+  (header/scheme/locals), ResponseCache (key fn/methods/header),
+  Helmet, IPAllow/IPDeny (+WithConfig), Maintenance (+WithConfig,
+  status/message), APIVersion, AuditLog, ConcurrencyLimit,
+  PerIPRateLimit — all with Skip/ErrorHandler/Enabled.
+
+## What's new in v4.3 (middleware config phase 1)
+
+- Every middleware configurable: Config struct + functional options
+  + shared Skip/ErrorHandler/Enabled. Phase 1: Logger, Recover,
+  CORS (+CORSWithConfig), RequestID, SecureHeaders, Compress,
+  RateLimit, Timeout, CacheControl, CSRF (+CSRFWithConfig) —
+  every parameter (cookie/header/form names, sameSite, secure,
+  generator, trust-incoming, level, key fn, message...).
+
+## What's new in v4.2 (config/ files)
+
+- Configuration split across files: `config/app.go`, `server.go`,
+  `database.go`, `cache.go`, `auth.go` — each registers its section
+  via `vayu.RegisterConfig("app", ...)` in init(); blank-import
+  `_ "myapp/config"`. Template shown in examples/env/config/. Explicit Config.Defaults override registered keys.
+
+## What's new in v4.1 (config tree, dot notation)
+
+- Defaults tree with env-bound leaves + dot-notation access:
+  `Defaults: vayu.Map{"app": vayu.Map{"debug": vayu.FromEnv("APP_DEBUG", false)}}`,
+  `app.ConfigBool("app.debug")`, ConfigString/Int/Float/Duration,
+  ConfigGet/Has/All/Set. Missing .env keys use defaults; env values
+  parsed to the default's type; re-resolves on .env reload.
+
+## What's new in v4.0 (.env config + reload)
+
+- `Config{EnvFile: ".env", EnvReload: true}`: loads .env initially,
+  watches it, and reloads the ENTIRE application on change (env,
+  config, rendering/views, OnConfigReload hooks, listener restart).
+- Robust parser (export/quotes/escapes/comments/${VAR}), typed
+  getters Env/EnvInt/EnvBool/EnvDuration, RequireEnv validation.
+- Robust rendering config via VAYU_VIEWS_DIR/VAYU_LAYOUT with atomic
+  template swap; invalid .env/templates keep previous config, app
+  stays up. Example in examples/env, verified live.
+
+## What's new in v3.9 (middlewares folder + naming cleanup)
+
+- ALL middlewares moved to `middlewares/` package
+  (`github.com/sujit/vayu/middlewares`): core, security, harden,
+  resilience, rewrite/versioning, CSRF + wrappers for
+  sessions/observability. Importing it enables Config{Hardened:true}.
+  Usage: `app.Use(middlewares.CORS())`,
+  `app.Get("/login", middlewares.Skip(h))`.
+- Naming cleanup everywhere: v2-v13 test files renamed by feature
+  (quic/http3/qpack/nodes/observability/...), Logger2->StructuredLogger,
+  Tracer2->SpanTracer, Metrics2->PrometheusMiddleware, SLogger->SimpleLogger.
+
+## What's new in v3.8 (Skip, WASM runtime, versioning, cleanup)
+
+- No PublicPaths: public routes use Skip middleware —
+  `app.Get("/login", vayu.Skip(handler))` or `route.SkipAuth()`.
+- Secured WASM plugin runtime: zero-dep interpreter, capability
+  allowlist for host imports, fuel limit, memory cap + bounds checks;
+  `WasmTransform` for secured request/response transformation.
+- API versioning lifecycle: VersionGroup, Deprecate/Sunset headers
+  (RFC 8594), 410 after sunset, header version negotiation.
+- Middleware pack: Rewrite (exact+regex), HTTPS/WWW/trailing-slash
+  redirects, MethodOverride, BodyLimit, NoCache, ResponseTime, RealIP.
+- File cleanup: wave1-4/core2/middleware2/nodes2/observability2/
+  perf2 merged/renamed to mcp_typed_sdk, ai_realtime, platform,
+  resilience, request_core, middleware, nodes, observability.
+
+## What's new in v3.7 (hardened flag + auth example)
+
+- `Config{Hardened: true, AuthSecret: "..."}`:
+  one flag secures the ENTIRE app — security headers, bot guard,
+  per-IP rate limit, signed HttpOnly session cookies, CSRF, and
+  default-deny authentication (session OR API key OR JWT) on every
+  page + API endpoint except Skip() routes. Audit logging +
+  auth_denied metric. Or `app.Harden(HardenConfig{...})`.
+- Helpers: `LoginUser`, `LogoutUser`, `CurrentUser`, `RequireAuth`.
+- `examples/auth`: proper session+cookie auth (register/login/
+  lockout/CSRF/remember-me/protected API/logout) with README+test.sh,
+  verified live end-to-end.
+
+## What's new in v3.6 (cookies/session/store)
+
+- `Store` interface (Get/Set/Delete/Has/Keys/Clear + TTL):
+  MemoryStore (default, janitor, eviction), FileStore (atomic JSON
+  files), NullStore; plugins add Redis/SQL/S3. `app.Store()`.
+- Cookies complete: `c.Cookies()`, `ClearCookie`, signed cookies,
+  AES-256-GCM encrypted cookies.
+- Sessions complete: `app.Sessions(SessionConfig{...})` middleware,
+  `c.Sess()` rich object (Get/Set/Delete/Flash/Regenerate/Destroy),
+  TTL + idle timeout + rolling expiry, signed session cookie,
+  memory/file/any-Store backends.
+
+## What's new in v3.5 (security + examples)
+
+- Security framework: SecurityHeaders (CSP/HSTS/COOP/COEP/CORP),
+  API keys (hashed, revocable), RBAC with wildcards, brute-force
+  lockout, TOTP 2FA, password policy, XSS sanitize, path-traversal
+  SafePath, SSRF guard, upload magic-byte guard, webhook HMAC
+  signing, token blacklist, bot guard, OAuth2+PKCE helpers, OIDC
+  discovery, security.txt.
+- Every example now has README.md + test.sh (curl checks);
+  new examples/all-features covering security/errors/logging/
+  observability/MCP/typed routes/workflow/rooms/vector/GraphQL/flags.
+- Workflow Then("node-name") resolves registered nodes.
+
+## What's new in v3.4 (Wave 4: zero-maintenance)
+
+- SBOM generation, chaos fault injection, circuit breaker, adaptive
+  concurrency (auto-tuned), request coalescing, feature flags with
+  percentage rollout, per-tenant usage metering, PII redaction.
+
+## What's new in v3.3 (Wave 3: platform)
+
+- External plugin protocol (any language/WASI executable, JSON-lines,
+  capability manifest), edge FetchHandler adapter, embedded TableDB,
+  GraphQL endpoint with resolvers, CRDT LWW sync map.
+
+## What's new in v3.2 (Wave 2: AI/realtime)
+
+- LLM provider interface + OpenAI-compatible + mock; llm.chat /
+  llm.embed workflow nodes with metrics.
+- Embedded vector search (cosine top-k), realtime rooms/presence,
+  QUIC datagram room routing (WebTransport-style).
+
+## What's new in v3.1 (Wave 1: unique)
+
+- MCP server built-in (`app.MountMCP("/mcp")`): routes as AI tools.
+- Typed routes `vayu.GetT[Req,Res]` / `PostT` with schema registry.
+- TypeScript SDK generation, `/.well-known/vayu` manifest,
+  OTLP trace exporter.
+
+## What's new in v3.0 (single ZIP: everything)
+
+- **Error framework**: `AppError` (code/category/status/cause/fields/
+  stack/retryable), error-code registry for plugins, `NewError/Wrap`,
+  `ErrorCode/ErrorStatus/IsRetryable/IsClientError`, error-handler
+  chain `app.OnErrorHandler`, problem+json rendering.
+- **Logging framework**: `Logger2` levels/structured fields/sampling/
+  child loggers, sinks: console, rotating file, ring buffer;
+  `LogSink` plugin point; `app.RequestLogger()` access logs.
+- **Monitoring/observability**: `Metrics` counters/gauges/histograms
+  with labels, Prometheus exposition `app.MountPrometheus("/metrics")`,
+  runtime collector, `Collector` plugin point; `Tracer2` spans with
+  `SpanExporter` plugin point (OTLP via plugin), tracing middleware;
+  alert rules. All zero-dependency, all plugin-extensible.
+- Everything from v2.4-v2.9 phases included in this single ZIP.
 
 ## What's new in v2.9 (Phase 6: perf/workflow + CLI)
 

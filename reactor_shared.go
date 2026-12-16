@@ -74,11 +74,6 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 	c.method = method
 	c.protocol = "http1"
 	c.conn = conn
-	if conn != nil {
-		if ra, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-			c.remoteIP = ra.IP.String()
-		}
-	}
 	if method == "CONNECT" {
 		c.authority = target
 		c.path = "/" + target

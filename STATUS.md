@@ -1,4 +1,4 @@
-# Vayu v2.9.0 — Implementation Status
+# Vayu v5.8.0 — Implementation Status
 
 Honest status against ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.
@@ -32,8 +32,20 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   components via named templates, static files with ETag + traversal
   protection, forms, redirects, cookies.
 - **API**: OpenAPI generation, management/admin API, outbound HTTPCall.
-- **Middleware**: Logger, Recover, CORS, RequestID, SecureHeaders,
-  Compress, RateLimit, Auth (bearer/API-key/custom), Timeout.
+- **Middleware**: full pack under `middlewares/` + core sessions/
+  observability/idempotency/wasm. Every middleware: config struct +
+  functional options + honored Skip/Enabled/ErrorHandler, and
+  `middlewares.Configure(app)` config-tree defaults
+  (`middlewares.<name>.<field>`, call-site options override).
+  Skip/Enabled bypass proven by table-driven tests (40 middlewares);
+  config-tree application + override tested. See README v4.6 notes
+  for the audit that found and fixed earlier gaps.
+- **Robust client** (v5.3, audit-fixed v5.4): parallel DoAll
+  (bounded workers), per-host circuit breaker with half-open single
+  probe, retries+jitter+Retry-After (idempotent-only by default),
+  bulkhead with queue timeout, hedging with loser cancellation,
+  failover load balancing, SSRF guard (IP/DNS/redirect), response
+  size cap, config struct + functional options for every parameter.
 - **Examples**: api, pages, chat (WS+SSE), workflow, all-methods, tcp-udp.
 
 ## Added in v2.0.0 (implemented + tested)

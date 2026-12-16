@@ -5,11 +5,12 @@ import (
 	"log"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
 	app := vayu.New()
-	app.Use(vayu.Logger(), vayu.Recover())
+	app.Use(middlewares.Logger(), middlewares.Recover())
 
 	echo := func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{"method": c.Method(), "path": c.Path(),

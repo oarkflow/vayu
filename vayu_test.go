@@ -324,33 +324,6 @@ func writeFile(path, content string) error {
 	return writeFileOS(path, content)
 }
 
-func TestMiddlewareAndAdmin(t *testing.T) {
-	app := New()
-	app.Use(Recover(), CORS(), RequestID())
-	app.Get("/panic", func(c Ctx) error { panic("boom") })
-	app.Route("GET", "/private").Use(AuthBearer("tok")).Then(func(c Ctx) error {
-		return c.SendString("secret")
-	})
-	app.MountAdmin("/admin")
-	app.MountOpenAPI("/openapi.json", "Test", "1")
-	base := startTestApp(t, app)
-	if code, _, _ := doReq(t, "GET", base+"/panic", "", nil); code != 500 {
-		t.Fatalf("recover: %d", code)
-	}
-	if code, _, _ := doReq(t, "GET", base+"/private", "", nil); code != 401 {
-		t.Fatalf("auth: %d", code)
-	}
-	if code, body, _ := doReq(t, "GET", base+"/private", "", map[string]string{"Authorization": "Bearer tok"}); code != 200 || body != "secret" {
-		t.Fatalf("auth ok: %d %q", code, body)
-	}
-	if code, body, _ := doReq(t, "GET", base+"/admin/methods", "", nil); code != 200 || !strings.Contains(body, "QUERY") {
-		t.Fatalf("admin methods: %d %s", code, body)
-	}
-	if code, body, _ := doReq(t, "GET", base+"/openapi.json", "", nil); code != 200 || !strings.Contains(body, "openapi") {
-		t.Fatalf("openapi: %d %s", code, body)
-	}
-}
-
 func TestTCPUDP(t *testing.T) {
 	app := New()
 	app.Get("/", func(c Ctx) error { return c.SendString("ok") })

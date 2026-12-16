@@ -5,11 +5,12 @@ import (
 	"log"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
 	app := vayu.New(vayu.Config{AppName: "api-example"})
-	app.Use(vayu.Logger(), vayu.Recover(), vayu.CORS(), vayu.RequestID())
+	app.Use(middlewares.Logger(), middlewares.Recover(), middlewares.CORS(), middlewares.RequestID())
 
 	app.Get("/", func(c vayu.Ctx) error { return c.SendString("Hello, Vayu!") })
 	app.Health("/healthz")
@@ -43,7 +44,7 @@ func main() {
 	})
 	// Pipeline route with auth.
 	app.Route("DELETE", "/api/v1/users/:id").
-		Use(vayu.AuthBearer("secret-token")).
+		Use(middlewares.AuthBearer("secret-token")).
 		Then(func(c vayu.Ctx) error { return c.NoContent() })
 
 	app.MountOpenAPI("/openapi.json", "API Example", "1.0.0")

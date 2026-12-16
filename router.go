@@ -10,11 +10,12 @@ import (
 
 // Route is a registered route.
 type Route struct {
-	Method  string
-	Pattern string
-	Name    string
-	Host    string
-	handler Handler
+	Method   string
+	Pattern  string
+	Name     string
+	Host     string
+	handler  Handler
+	skipAuth bool
 }
 
 // RouteBuilder builds a route with pipeline middleware.
@@ -439,7 +440,7 @@ func (a *App) addRoute(method, host, pattern, name string, mw []Middleware, h Ha
 		pattern = "/" + pattern
 	}
 	rt := &Route{Method: method, Pattern: pattern, Name: name, Host: host,
-		handler: a.chain(h, mw)}
+		handler: a.chain(h, mw), skipAuth: isSkipHandler(h)}
 	a.router.add(rt)
 	a.mu.Lock()
 	a.routes = append(a.routes, rt)

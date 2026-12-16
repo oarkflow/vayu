@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
@@ -25,19 +24,49 @@ func (a *App) Listen(addr string) error {
 	if err := a.checkProtocols(); err != nil {
 		return err
 	}
-	if err := a.Start(addr); err != nil {
-		return err
+	// .env: load initially
+	if a.cfg.EnvFile != "" {
+		if err := a.LoadEnvFile(a.cfg.EnvFile); err != nil {
+			a.Logger().Warn("env: initial load failed", Map{"error": err.Error()})
+		}
+		if v := a.Env("VAYU_ADDR"); v != "" && addr == "" {
+			addr = v
+		}
+		if a.cfg.EnvReload {
+			stop := a.watchEnv(a.cfg.EnvFile, time.Second)
+			defer stop()
+		}
 	}
-	a.fireStartup()
-	for _, fn := range a.hooks.OnListen {
-		fn(a, a.Addr())
+	for {
+		if err := a.Start(addr); err != nil {
+			return err
+		}
+		a.fireStartup()
+		for _, fn := range a.hooks.OnListen {
+			fn(a, a.Addr())
+		}
+		for _, fn := range a.hooks.OnReady {
+			fn(a)
+		}
+		a.printBanner(a.Addr())
+		a.waitShutdown()
+		a.mu.Lock()
+		reload := a.reloadRequested
+		a.mu.Unlock()
+		if !reload {
+			return nil
+		}
+		// Entire application reload on .env change
+		_ = a.Shutdown(context.Background())
+		if err := a.LoadEnvFile(a.cfg.EnvFile); err != nil {
+			a.Logger().Error("env: reload failed, restarting with previous config", Map{"error": err.Error()})
+		}
+		for _, fn := range a.hooks.OnConfigReload {
+			fn(a)
+		}
+		a.resetForReload()
+		a.Logger().Info("env: application reloaded", Map{"addr": addr})
 	}
-	for _, fn := range a.hooks.OnReady {
-		fn(a)
-	}
-	a.printBanner(a.Addr())
-	a.waitShutdown()
-	return nil
 }
 
 // waitShutdown blocks until Shutdown or SIGINT/SIGTERM (graceful).
@@ -85,29 +114,21 @@ func (a *App) checkProtocols() error {
 
 // Start starts listening without blocking (tests, embedding).
 func (a *App) Start(addr string) error {
-	if a.cfg.Reactor == "io_uring" {
-		if err := a.startIOUring(addr); err == nil {
-			return nil
+	// Extensible transport selection with fallback chain.
+	name := a.cfg.Transport
+	if name == "" {
+		name = a.cfg.Reactor
+	}
+	if name != "" && name != "goroutine" {
+		if t, ok := lookupTransport(name); ok {
+			if err := t.Serve(a, addr); err == nil {
+				return nil
+			}
+			// fall through to goroutine engine
 		}
-		// Fall back to epoll (sandbox/old kernel blocks io_uring).
-		return a.startEpoll(addr)
 	}
-	if a.cfg.Reactor == "epoll" {
-		return a.startEpoll(addr)
-	}
-	if n := a.cellCount(); n > 1 {
-		if err := a.startCells(addr, n); err == nil {
-			return nil
-		}
-		// fall through to single listener if reuseport unavailable
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	a.registerListener(ln)
-	go a.acceptLoop(ln, nil)
-	return nil
+	t, _ := lookupTransport("goroutine")
+	return t.Serve(a, addr)
 }
 
 // StartTLS starts a TLS listener without blocking.
@@ -201,7 +222,7 @@ func (a *App) serveConn(conn net.Conn, isTLS bool) {
 			_ = conn.SetDeadline(time.Time{})
 			if tlsConn.ConnectionState().NegotiatedProtocol == "h2" &&
 				a.cfg.Protocols&HTTP2 != 0 {
-				a.serveHTTP2(conn)
+				a.serveHTTP2Custom(conn)
 				return
 			}
 		}
@@ -209,49 +230,15 @@ func (a *App) serveConn(conn net.Conn, isTLS bool) {
 	a.serveHTTP1(conn)
 }
 
-// serveHTTP2 hands one TLS connection to the stdlib HTTP/2 server, which
-// dispatches into the same router/handlers via the adapter.
-func (a *App) serveHTTP2(conn net.Conn) {
-	protos := new(http.Protocols)
-	protos.SetHTTP1(true)
-	protos.SetHTTP2(true)
-	srv := &http.Server{
-		Handler:           http.HandlerFunc(a.stdHandler),
-		ReadHeaderTimeout: a.cfg.ReadTimeout,
-		IdleTimeout:       a.cfg.IdleTimeout,
-		Protocols:         protos,
-	}
-	a.mu.Lock()
-	a.servers = append(a.servers, srv)
-	a.mu.Unlock()
-	_ = srv.Serve(&oneConnListener{conn: conn, closed: make(chan struct{})})
-}
-
-type oneConnListener struct {
-	conn   net.Conn
-	served bool
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (l *oneConnListener) Accept() (net.Conn, error) {
-	if l.served {
-		<-l.closed
-		return nil, net.ErrClosed
-	}
-	l.served = true
-	return l.conn, nil
-}
-func (l *oneConnListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return l.conn.Close()
-}
-func (l *oneConnListener) Addr() net.Addr { return l.conn.LocalAddr() }
-
 // ---- HTTP/1.1 fast path ----
 
 func (a *App) serveHTTP1(conn net.Conn) {
 	br := bufio.NewReaderSize(conn, 8192)
+	// h2c prior-knowledge detection
+	if peek, err := br.Peek(3); err == nil && string(peek) == "PRI" && a.cfg.Protocols&HTTP2 != 0 {
+		a.serveHTTP2Custom(&peekConn{Conn: conn, r: br})
+		return
+	}
 	bw := bufio.NewWriterSize(conn, 8192)
 	var deadlineSet time.Time
 	for {
@@ -305,7 +292,7 @@ func writeSimpleError(bw *bufio.Writer, err error) {
 		status = he.Status
 	}
 	fmt.Fprintf(bw, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-		status, http.StatusText(status))
+		status, statusText(status))
 	_ = bw.Flush()
 }
 
@@ -532,7 +519,7 @@ var respBufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-func (a *App) writeResponse(bw *bufio.Writer, c *ctx, keepAlive bool) error {
+func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 	if c.written {
 		return nil
 	}
@@ -540,6 +527,41 @@ func (a *App) writeResponse(bw *bufio.Writer, c *ctx, keepAlive bool) error {
 	status := c.status
 	if status == 0 {
 		status = 200
+	}
+	// Fast path: 200, keep-alive, no extra headers/trailers.
+	if status == 200 && keepAlive && len(c.respHeader) == 0 && len(c.trailers) == 0 && a.cfg.AltSvc == "" && !c.headOnly {
+		bufPtr := respBufPool.Get().(*[]byte)
+		buf := (*bufPtr)[:0]
+		buf = append(buf, "HTTP/1.1 200 OK\r\n"...)
+		if a.cfg.ServerHeader != "-" {
+			buf = append(buf, "Server: "...)
+			buf = append(buf, a.cfg.ServerHeader...)
+			buf = append(buf, "\r\n"...)
+		}
+		if !a.cfg.DisableDate {
+			buf = append(buf, "Date: "...)
+			buf = append(buf, cachedDate()...)
+			buf = append(buf, "\r\n"...)
+		}
+		ct := c.contentType
+		if ct == "" && c.respLen() > 0 {
+			ct = "text/plain; charset=utf-8"
+		}
+		if ct != "" {
+			buf = append(buf, "Content-Type: "...)
+			buf = append(buf, ct...)
+			buf = append(buf, "\r\n"...)
+		}
+		buf = append(buf, "Content-Length: "...)
+		buf = strconv.AppendInt(buf, int64(c.respLen()), 10)
+		buf = append(buf, "\r\n\r\n"...)
+		buf = c.appendRespBody(buf)
+		_, err := bw.Write(buf)
+		if cap(buf) <= 64<<10 {
+			*bufPtr = buf
+			respBufPool.Put(bufPtr)
+		}
+		return err
 	}
 	bufPtr := respBufPool.Get().(*[]byte)
 	buf := (*bufPtr)[:0]
@@ -552,7 +574,7 @@ func (a *App) writeResponse(bw *bufio.Writer, c *ctx, keepAlive bool) error {
 	buf = append(buf, "HTTP/1.1 "...)
 	buf = strconv.AppendInt(buf, int64(status), 10)
 	buf = append(buf, ' ')
-	buf = append(buf, http.StatusText(status)...)
+	buf = append(buf, statusText(status)...)
 	buf = append(buf, "\r\n"...)
 	if a.cfg.ServerHeader != "-" {
 		buf = append(buf, "Server: "...)
@@ -638,107 +660,6 @@ func (a *App) writeResponse(bw *bufio.Writer, c *ctx, keepAlive bool) error {
 	return err
 }
 
-// ---- stdlib adapter (HTTP/2 and embedding) ----
-
-// ServeHTTP implements http.Handler, so an App can be mounted in any
-// stdlib server (this is also the HTTP/2 path).
-func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.stdHandler(w, r) }
-
-func (a *App) stdHandler(w http.ResponseWriter, r *http.Request) {
-	c := getCtx(a)
-	c.method = internMethod(r.Method)
-	c.path = r.URL.Path
-	if c.path == "" {
-		c.path = "/"
-	}
-	c.rawQuery = r.URL.RawQuery
-	c.host = r.Host
-	c.authority = r.Host
-	c.protocol = "http1"
-	if r.ProtoMajor == 2 {
-		c.protocol = "http2"
-	}
-	c.reqCtx = r.Context()
-	c.stdReq = r
-	c.stdResp = w
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		c.remoteIP = host
-	}
-	for k, vs := range r.Header {
-		c.headers[internHeaderKey(k)] = append([]string{}, vs...)
-	}
-	if r.Body != nil {
-		body, err := io.ReadAll(io.LimitReader(r.Body, a.cfg.MaxBodyBytes+1))
-		if err == nil {
-			if int64(len(body)) > a.cfg.MaxBodyBytes {
-				http.Error(w, "body too large", 413)
-				return
-			}
-			c.body = body
-		}
-	}
-	if c.method == "HEAD" {
-		c.headOnly = true
-	}
-	c.flushFn = func(b []byte) error {
-		if _, err := w.Write(b); err != nil {
-			return err
-		}
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		return nil
-	}
-	a.dispatch(c)
-	if c.streaming || c.ws != nil || c.written {
-		return
-	}
-	h := w.Header()
-	if c.contentType != "" {
-		h.Set("Content-Type", c.contentType)
-	}
-	for k, vs := range c.respHeader {
-		h[k] = append([]string{}, vs...)
-	}
-	if a.cfg.ServerHeader != "-" {
-		h.Set("Server", a.cfg.ServerHeader)
-	}
-	if a.cfg.AltSvc != "" {
-		h.Set("Alt-Svc", a.cfg.AltSvc)
-	}
-	status := c.status
-	if status == 0 {
-		status = 200
-	}
-	if status != 204 && status != 304 {
-		h.Set("Content-Length", strconv.Itoa(c.respLen()))
-	}
-	if len(c.trailers) > 0 {
-		keys := make([]string, 0, len(c.trailers))
-		for k := range c.trailers {
-			keys = append(keys, k)
-		}
-		h.Set("Trailer", strings.Join(keys, ", "))
-	}
-	w.WriteHeader(status)
-	if !c.headOnly && c.respLen() > 0 {
-		if c.bodyStr != "" {
-			_, _ = io.WriteString(w, c.bodyStr)
-		} else {
-			_, _ = w.Write(c.respBody)
-		}
-	}
-	for k, vs := range c.trailers {
-		for _, v := range vs {
-			h.Add(http.TrailerPrefix+k, v)
-		}
-	}
-	putCtx(c)
-}
-
-// StdRequest returns the underlying *http.Request on the stdlib/H2 path.
-func (c *ctx) StdRequest() *http.Request { return c.stdReq }
-
 // Tunnel dials addr and proxies bytes both ways (CONNECT handler helper).
 // It hijacks the connection; the handler should return afterwards.
 func (c *ctx) Tunnel(addr string) error {
@@ -751,14 +672,6 @@ func (c *ctx) Tunnel(addr string) error {
 	if c.conn != nil {
 		client = c.conn
 		_, _ = io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n")
-	} else if hj, ok := c.stdResp.(http.Hijacker); ok {
-		conn, brw, err := hj.Hijack()
-		if err != nil {
-			return err
-		}
-		client = conn
-		_, _ = brw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
-		_ = brw.Flush()
 	} else {
 		return Err(501, "tunnel not supported on this transport")
 	}

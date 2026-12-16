@@ -19,7 +19,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("vayu v2.9.0 (zero-dependency Go server)")
+		fmt.Println("vayu v" + vayu.Version + " (zero-dependency Go server)")
 	case "new":
 		name := "myapp"
 		if len(os.Args) > 2 {
@@ -31,7 +31,7 @@ func main() {
 		}
 		main := "package main\n\nimport (\n\t\"github.com/sujit/vayu\"\n)\n\nfunc main() {\n\tapp := vayu.New(vayu.Config{AppName: \"" + name + "\"})\n\tapp.Get(\"/\", func(c vayu.Ctx) error {\n\t\treturn c.JSONBuilder().Str(\"hello\", \"world\").Send()\n\t})\n\t_ = app.Listen(\":8080\")\n}\n"
 		os.WriteFile(name+"/main.go", []byte(main), 0644)
-		os.WriteFile(name+"/go.mod", []byte("module "+name+"\n\ngo 1.24\n\nrequire github.com/sujit/vayu v2.9.0\n"), 0644)
+		os.WriteFile(name+"/go.mod", []byte("module "+name+"\n\ngo 1.24\n\nrequire github.com/sujit/vayu v"+vayu.Version+"\n"), 0644)
 		fmt.Println("created", name+"/ (main.go, go.mod) — cd", name, "&& go mod tidy && go run .")
 	case "routes":
 		fmt.Println("routes are listed at runtime via app.Routes() and the banner;")

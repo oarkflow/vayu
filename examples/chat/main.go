@@ -8,11 +8,12 @@ import (
 	"time"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
 	app := vayu.New()
-	app.Use(vayu.Logger(), vayu.Recover())
+	app.Use(middlewares.Logger(), middlewares.Recover())
 
 	var mu sync.Mutex
 	clients := map[*vayu.WSConn]bool{}

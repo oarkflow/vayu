@@ -1,13 +1,13 @@
 package vayu
 
 import (
+	"bytes"
 	"context"
 	"fmt"
-	"net/http"
-	"net/http/pprof"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"strings"
 	"sync"
 	"time"
@@ -74,14 +74,11 @@ func (a *App) MountStats(prefix string) *App {
 			"plugins":     a.Plugins(),
 		})
 	})
-	a.Get(prefix+"/pprof/*wildcard", func(c Ctx) error {
-		cc := c.(*ctx)
-		if cc.stdResp == nil {
-			return Err(501, "pprof needs stdlib transport")
-		}
-		pprof.Index(cc.stdResp, cc.stdReq)
-		cc.written = true
-		return nil
+	a.Get(prefix+"/pprof/heap", func(c Ctx) error {
+		var buf bytes.Buffer
+		_ = pprof.WriteHeapProfile(&buf)
+		c.Set("Content-Type", "application/octet-stream")
+		return c.SendBytes(buf.Bytes())
 	})
 	return a
 }
@@ -314,7 +311,7 @@ type Mailer interface {
 }
 
 // LogMailer logs mail instead of sending (dev default).
-type LogMailer struct{ Logger *SLogger }
+type LogMailer struct{ Logger *SimpleLogger }
 
 func (m LogMailer) Send(mail Mail) error {
 	if m.Logger != nil {
@@ -332,5 +329,3 @@ func (a *App) Mailer() Mailer {
 	}
 	return a.mailer
 }
-
-var _ = http.MethodGet

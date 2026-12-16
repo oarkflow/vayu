@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/sujit/vayu"
+	"github.com/sujit/vayu/middlewares"
 )
 
 func main() {
@@ -16,7 +17,7 @@ func main() {
 		[]byte(`{{define "home"}}<!doctype html><html><head><title>{{.Title}}</title></head><body><h1>{{.Title}}</h1><p>Hello {{.Name}} — rendered by Vayu page engine.</p><ul>{{range .Items}}<li>{{.}}</li>{{end}}</ul></body></html>{{end}}`), 0o644)
 
 	app := vayu.New()
-	app.Use(vayu.Logger(), vayu.Recover())
+	app.Use(middlewares.Logger(), middlewares.Recover())
 	if err := app.Templates("views/*.html"); err != nil {
 		log.Fatal(err)
 	}
