@@ -13,6 +13,7 @@ import (
 // Enhanced HTTP request node: auth types + pagination.
 // Config:
 //   url, method, headers {k:v}, body (template), to
+//   allowPrivateAddresses: true (explicit opt-in for trusted internal targets)
 //   auth: {type: "bearer"|"basic"|"apiKey"|"digest", token, username,
 //          password, header, value}
 //   pagination: {nextField: "next", itemsField: "items", maxPages: 10}
@@ -138,12 +139,14 @@ func (a *App) httpRequestNode(n NodeDef) Handler {
 
 // httpCallWithDigest handles HTTP Digest auth challenge-response.
 func (a *App) httpCallWithDigest(c *ctx, cfg map[string]any, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
+	opts := HTTPCallOptions{}
+	opts.AllowPrivateAddresses, _ = cfg["allowPrivateAddresses"].(bool)
 	auth, _ := cfg["auth"].(map[string]any)
 	if auth == nil || auth["type"] != "digest" {
-		return HTTPCall(c.Context(), method, url, headers, body)
+		return HTTPCallWithOptions(c.Context(), method, url, headers, body, opts)
 	}
 	// First request to get challenge (need response headers: use raw client).
-	status, respBody, respHeaders, err := httpCallFull(c.Context(), method, url, headers, body)
+	status, respBody, respHeaders, err := httpCallFullWithOptions(c.Context(), method, url, headers, body, opts)
 	if err != nil || status != 401 {
 		return status, respBody, err
 	}
@@ -192,7 +195,7 @@ func (a *App) httpCallWithDigest(c *ctx, cfg map[string]any, method, url string,
 		headers2[k] = v
 	}
 	headers2["Authorization"] = authHeader
-	return HTTPCall(c.Context(), method, url, headers2, body)
+	return HTTPCallWithOptions(c.Context(), method, url, headers2, body, opts)
 }
 
 func parseDigestChallenge(s string) map[string]string {

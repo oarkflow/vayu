@@ -14,6 +14,7 @@ import (
 	"html"
 	"net"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -428,15 +429,82 @@ func (p PasswordPolicy) Validate(pw string) error {
 // SanitizeHTML escapes HTML (XSS defense for user content).
 func SanitizeHTML(s string) string { return html.EscapeString(s) }
 
-// SafePath joins base+user path, rejecting traversal outside base.
+// SafePath joins base+user path and rejects traversal and resolved symlink
+// escapes. Since it returns a path string, a caller that needs race-free
+// access should open the file through OpenSafeFile instead.
 func SafePath(base, userPath string) (string, error) {
-	joined := filepath.Join(base, filepath.Clean("/"+userPath))
-	absBase, _ := filepath.Abs(base)
-	absJoined, _ := filepath.Abs(joined)
-	if absJoined != absBase && !strings.HasPrefix(absJoined, absBase+string(filepath.Separator)) {
+	clean, err := safeLocalPath(userPath)
+	if err != nil {
+		return "", err
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", err
+	}
+	joined := filepath.Join(absBase, clean)
+	resolved := joined
+	var suffix []string
+	for {
+		if _, err := os.Lstat(resolved); err == nil {
+			resolved, err = filepath.EvalSymlinks(resolved)
+			if err != nil {
+				return "", err
+			}
+			break
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(resolved)
+		if parent == resolved {
+			return "", vayu.Err(403, "path traversal blocked")
+		}
+		suffix = append(suffix, filepath.Base(resolved))
+		resolved = parent
+	}
+	for i := len(suffix) - 1; i >= 0; i-- {
+		resolved = filepath.Join(resolved, suffix[i])
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || (rel != "." && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
 		return "", vayu.Err(403, "path traversal blocked")
 	}
-	return joined, nil
+	return resolved, nil
+}
+
+// OpenSafeFile opens a path relative to base while keeping resolution rooted
+// at base, including symlink handling. It supports normal OpenFile flags such
+// as os.O_RDONLY, os.O_CREATE, and os.O_TRUNC.
+func OpenSafeFile(base, userPath string, flags int, perm os.FileMode) (*os.File, error) {
+	local, err := safeLocalPath(userPath)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	f, openErr := root.OpenFile(local, flags, perm)
+	closeErr := root.Close()
+	if openErr != nil {
+		return nil, openErr
+	}
+	if closeErr != nil {
+		_ = f.Close()
+		return nil, closeErr
+	}
+	return f, nil
+}
+
+func safeLocalPath(userPath string) (string, error) {
+	clean := filepath.Clean(strings.TrimLeft(filepath.FromSlash(userPath), string(filepath.Separator)))
+	if !filepath.IsLocal(clean) {
+		return "", vayu.Err(403, "path traversal blocked")
+	}
+	return clean, nil
 }
 
 // SSRFGuard validates outbound URL: blocks private/loopback/link-local.

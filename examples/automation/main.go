@@ -20,7 +20,7 @@ func main() {
 	}
 	pass := os.Getenv("VAYU_CRED_PASSPHRASE")
 	if pass == "" {
-		pass = "dev-only-change-me"
+		log.Fatal("VAYU_CRED_PASSPHRASE must be set")
 	}
 	if err := app.OpenCredentialStore("./data/credentials.json", pass); err != nil {
 		log.Fatal(err)

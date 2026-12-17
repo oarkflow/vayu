@@ -31,8 +31,21 @@ import (
 // TLS termination: wrap the listener with tls.NewListener.
 
 type Broker struct {
+	// MaxClients caps accepted and handshaking client connections (default 1024).
+	MaxClients int
 	// MaxPacketBytes caps one MQTT packet (default 1 MiB).
 	MaxPacketBytes int
+	// MaxSessions and MaxSubscriptionsPerClient bound persistent broker state.
+	// Defaults are 10000 sessions and 4096 subscriptions per client.
+	MaxSessions               int
+	MaxSubscriptionsPerClient int
+	// MaxQueuedBytes bounds offline persistent-session deliveries (default 64 MiB).
+	MaxQueuedBytes int64
+	// Retained-state limits (defaults: 100000 messages and 64 MiB).
+	MaxRetainedMessages int
+	MaxRetainedBytes    int64
+	// Anonymous clients are rejected unless explicitly enabled or Auth is set.
+	AllowAnonymous bool
 	// Auth, when set, must return true for the CONNECT to be accepted.
 	// username is "" and password nil when the client sent neither.
 	Auth func(clientID, username string, password []byte) bool
@@ -40,10 +53,13 @@ type Broker struct {
 	// OnPublish, when set, is called for every publish (app pipeline hook).
 	OnPublish func(msg Message, retain bool, src ClientInfo)
 
-	mu       sync.Mutex
-	clients  map[*client]bool
-	retained map[string]Message
-	sessions map[string]*session // persistent (clean-session=false)
+	mu            sync.Mutex
+	clients       map[*client]bool
+	active        int
+	retained      map[string]Message
+	retainedBytes int64
+	queuedBytes   int64
+	sessions      map[string]*session // persistent (clean-session=false)
 }
 
 // session is a persistent session: subscriptions plus offline
@@ -104,6 +120,18 @@ func (b *Broker) Serve(ln net.Listener) error {
 		if err != nil {
 			return err
 		}
+		limit := b.MaxClients
+		if limit <= 0 {
+			limit = 1024
+		}
+		b.mu.Lock()
+		if b.active >= limit {
+			b.mu.Unlock()
+			_ = conn.Close()
+			continue
+		}
+		b.active++
+		b.mu.Unlock()
 		c := &client{broker: b, conn: conn, subs: map[string]byte{},
 			qos2In: map[uint16]Message{}, qos2Out: map[uint16]bool{}}
 		go c.serve()
@@ -247,6 +275,7 @@ func (c *client) serve() {
 	b := c.broker
 	defer func() {
 		b.mu.Lock()
+		b.active--
 		delete(b.clients, c)
 		if !c.clean && c.id != "" {
 			// Persistent session: keep subscriptions for reconnect.
@@ -255,15 +284,19 @@ func (c *client) serve() {
 			}
 			sess := b.sessions[c.id]
 			if sess == nil {
-				sess = &session{}
-				b.sessions[c.id] = sess
+				if len(b.sessions) < b.maxSessions() {
+					sess = &session{}
+					b.sessions[c.id] = sess
+				}
 			}
-			c.subsMu.RLock()
-			sess.subs = map[string]byte{}
-			for f, q := range c.subs {
-				sess.subs[f] = q
+			if sess != nil {
+				c.subsMu.RLock()
+				sess.subs = map[string]byte{}
+				for f, q := range c.subs {
+					sess.subs[f] = q
+				}
+				c.subsMu.RUnlock()
 			}
-			c.subsMu.RUnlock()
 		}
 		b.mu.Unlock()
 		_ = c.conn.Close()
@@ -446,6 +479,14 @@ func (c *client) handleConnect(p []byte) bool {
 		}
 		password = []byte(pw)
 	}
+	if c.broker.Auth == nil && !c.broker.AllowAnonymous {
+		if level == 5 {
+			_ = c.write(0x20, []byte{0, 0x87, 0}) // not authorized
+		} else {
+			_ = c.write(0x20, []byte{0, 5})
+		}
+		return false
+	}
 	if c.broker.Auth != nil && !c.broker.Auth(clientID, username, password) {
 		if level == 5 {
 			_ = c.write(0x20, []byte{0, 0x86, 0}) // bad user name or password
@@ -462,6 +503,9 @@ func (c *client) handleConnect(p []byte) bool {
 		c.broker.sessions = map[string]*session{}
 	}
 	if c.clean {
+		if sess := c.broker.sessions[clientID]; sess != nil {
+			c.broker.queuedBytes -= queuedMessagesBytes(sess.queue)
+		}
 		delete(c.broker.sessions, clientID)
 	} else if sess, exists := c.broker.sessions[clientID]; exists {
 		sessionPresent = 1
@@ -471,8 +515,9 @@ func (c *client) handleConnect(p []byte) bool {
 		}
 		c.subsMu.Unlock()
 		queued = sess.queue
+		c.broker.queuedBytes -= queuedMessagesBytes(queued)
 		sess.queue = nil
-	} else {
+	} else if len(c.broker.sessions) < c.broker.maxSessions() {
 		c.broker.sessions[clientID] = &session{subs: map[string]byte{}}
 	}
 	// Take over any existing connection with the same client ID.
@@ -504,6 +549,35 @@ func (c *client) handleConnect(p []byte) bool {
 	return true
 }
 
+func (b *Broker) maxSessions() int {
+	if b.MaxSessions > 0 {
+		return b.MaxSessions
+	}
+	return 10000
+}
+
+func (b *Broker) maxSubscriptionsPerClient() int {
+	if b.MaxSubscriptionsPerClient > 0 {
+		return b.MaxSubscriptionsPerClient
+	}
+	return 4096
+}
+
+func (b *Broker) maxQueuedBytes() int64 {
+	if b.MaxQueuedBytes > 0 {
+		return b.MaxQueuedBytes
+	}
+	return 64 << 20
+}
+
+func queuedMessagesBytes(messages []Message) int64 {
+	var total int64
+	for _, msg := range messages {
+		total += int64(len(msg.Topic) + len(msg.Payload))
+	}
+	return total
+}
+
 func (c *client) handlePublish(flags byte, p []byte) bool {
 	qos := (flags >> 1) & 0x3
 	retain := flags&0x1 != 0
@@ -532,9 +606,13 @@ func (c *client) handlePublish(flags byte, p []byte) bool {
 	msg := Message{Topic: topic, Payload: append([]byte{}, p[pos:]...), QoS: qos}
 	switch qos {
 	case 0:
-		c.broker.publishFrom(msg, retain, c)
+		if !c.broker.publishFrom(msg, retain, c) {
+			return false
+		}
 	case 1:
-		c.broker.publishFrom(msg, retain, c)
+		if !c.broker.publishFrom(msg, retain, c) {
+			return false
+		}
 		if c.version == 5 {
 			_ = c.write(0x40, []byte{byte(id >> 8), byte(id), 0, 0})
 		} else {
@@ -543,7 +621,9 @@ func (c *client) handlePublish(flags byte, p []byte) bool {
 	case 2:
 		if _, dup := c.qos2In[id]; !dup {
 			if retain {
-				c.broker.storeRetained(msg)
+				if !c.broker.storeRetained(msg) {
+					return false
+				}
 			}
 			c.qos2In[id] = msg
 		}
@@ -556,14 +636,37 @@ func (c *client) handlePublish(flags byte, p []byte) bool {
 	return true
 }
 
-func (b *Broker) storeRetained(msg Message) {
+func (b *Broker) storeRetained(msg Message) bool {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	old, exists := b.retained[msg.Topic]
 	if len(msg.Payload) == 0 {
-		delete(b.retained, msg.Topic)
-	} else {
-		b.retained[msg.Topic] = msg
+		if exists {
+			delete(b.retained, msg.Topic)
+			b.retainedBytes -= int64(len(old.Topic) + len(old.Payload))
+		}
+		return true
 	}
-	b.mu.Unlock()
+	maxMessages := b.MaxRetainedMessages
+	if maxMessages <= 0 {
+		maxMessages = 100000
+	}
+	maxBytes := b.MaxRetainedBytes
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20
+	}
+	newBytes := b.retainedBytes
+	if exists {
+		newBytes -= int64(len(old.Topic) + len(old.Payload))
+	}
+	newBytes += int64(len(msg.Topic) + len(msg.Payload))
+	if (!exists && len(b.retained) >= maxMessages) || newBytes > maxBytes {
+		return false
+	}
+	msg.Payload = append([]byte(nil), msg.Payload...)
+	b.retained[msg.Topic] = msg
+	b.retainedBytes = newBytes
+	return true
 }
 
 // publish stores retained state (when asked) and fans out to every
@@ -572,9 +675,11 @@ func (b *Broker) publish(msg Message, retain bool) {
 	b.publishFrom(msg, retain, nil)
 }
 
-func (b *Broker) publishFrom(msg Message, retain bool, src *client) {
+func (b *Broker) publishFrom(msg Message, retain bool, src *client) bool {
 	if retain {
-		b.storeRetained(msg)
+		if !b.storeRetained(msg) {
+			return false
+		}
 	}
 	b.mu.Lock()
 	targets := make([]*client, 0, len(b.clients))
@@ -597,8 +702,11 @@ func (b *Broker) publishFrom(msg Message, retain bool, src *client) {
 				continue
 			}
 			for filter, q := range sess.subs {
-				if q >= 1 && TopicMatch(filter, msg.Topic) && len(sess.queue) < 1000 {
+				messageBytes := int64(len(msg.Topic) + len(msg.Payload))
+				if q >= 1 && TopicMatch(filter, msg.Topic) && len(sess.queue) < 1000 &&
+					b.queuedBytes+messageBytes <= b.maxQueuedBytes() {
 					sess.queue = append(sess.queue, msg)
+					b.queuedBytes += messageBytes
 					break
 				}
 			}
@@ -615,6 +723,7 @@ func (b *Broker) publishFrom(msg Message, retain bool, src *client) {
 		}
 		b.OnPublish(msg, retain, info)
 	}
+	return true
 }
 
 func (c *client) deliver(msg Message, retained bool) {
@@ -690,6 +799,12 @@ func (c *client) handleSubscribe(p []byte) bool {
 			continue
 		}
 		c.subsMu.Lock()
+		_, exists := c.subs[filter]
+		if !exists && len(c.subs) >= c.broker.maxSubscriptionsPerClient() {
+			c.subsMu.Unlock()
+			granted = append(granted, 0x80)
+			continue
+		}
 		c.subs[filter] = reqQoS
 		c.subsMu.Unlock()
 		granted = append(granted, reqQoS)

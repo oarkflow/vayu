@@ -28,7 +28,7 @@ func main() {
 		return c.JSON(vayu.Map{"status": "ok", "protocol": c.Protocol()})
 	})
 	app.Health("/healthz")
-	app.MountAdmin("/admin", middlewares.AuthBearer(os.Getenv("ADMIN_TOKEN")))
+	app.MountAdminWithAuth("/admin", middlewares.AuthBearer(os.Getenv("ADMIN_TOKEN")))
 
 	if err := app.StartHTTP3(":8443", "cert.pem", "key.pem"); err != nil {
 		log.Printf("http3 disabled: %v", err)

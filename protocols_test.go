@@ -55,7 +55,9 @@ func TestMQTTWildcardQoSRetained(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go NewMQTTBroker().Serve(ln)
+	broker := NewMQTTBroker()
+	broker.AllowAnonymous = true // protocol behavior test; production must configure Auth.
+	go broker.Serve(ln)
 	addr := ln.Addr().String()
 
 	sub, sr := mqttClientConn(t, addr, "sub")
@@ -118,6 +120,7 @@ func TestMQTTQoS2ExactlyOnceAndOversize(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	defer ln.Close()
 	broker := NewMQTTBroker()
+	broker.AllowAnonymous = true // protocol behavior test; production must configure Auth.
 	broker.MaxPacketBytes = 1024
 	go broker.Serve(ln)
 	addr := ln.Addr().String()
@@ -293,6 +296,7 @@ func mqttReadRaw(t *testing.T, r *bufio.Reader) (byte, []byte) {
 
 func TestMQTT5AndPersistentSession(t *testing.T) {
 	broker := NewMQTTBroker()
+	broker.AllowAnonymous = true // protocol behavior test; production must configure Auth.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

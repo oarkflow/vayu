@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sujit/vayu/json"
 )
 
 // pageEngine renders html/templates (auto-escaping on).
@@ -137,16 +139,25 @@ func (a *App) Static(prefix, dir string) {
 			rel = strings.TrimPrefix(cc.path, prefix)
 		}
 		rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
-		full := filepath.Join(dir, rel)
-		if !strings.HasPrefix(full, filepath.Clean(dir)+string(os.PathSeparator)) &&
-			full != filepath.Clean(dir) {
+		local := filepath.FromSlash(rel)
+		if !filepath.IsLocal(local) || local == "." {
 			return Err(403, "forbidden")
 		}
-		info, err := os.Stat(full)
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return Err(404, "not found")
+		}
+		defer root.Close()
+		f, err := root.Open(local)
+		if err != nil {
+			return Err(404, "not found")
+		}
+		defer f.Close()
+		info, err := f.Stat()
 		if err != nil || info.IsDir() {
 			return Err(404, "not found")
 		}
-		data, err := os.ReadFile(full)
+		data, err := io.ReadAll(f)
 		if err != nil {
 			return Err(500, "read file")
 		}
@@ -158,7 +169,7 @@ func (a *App) Static(prefix, dir string) {
 			c.Status(304)
 			return nil
 		}
-		ct := mime.TypeByExtension(filepath.Ext(full))
+		ct := mime.TypeByExtension(filepath.Ext(local))
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
@@ -228,12 +239,24 @@ type fragEntry struct {
 
 // RenderCached renders a template fragment with TTL caching.
 func (c *ctx) RenderCached(name string, data any, ttl time.Duration) error {
-	key := name
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("vayu: cache template data: %w", err)
+	}
+	keyInput := name + "\x00" + c.app.templates.layout + "\x00" + string(encoded)
+	sum := sha256.Sum256([]byte(keyInput))
+	key := name + ":" + hex.EncodeToString(sum[:])
 	c.app.fragMu.Lock()
 	if c.app.fragCache == nil {
 		c.app.fragCache = map[string]fragEntry{}
 	}
-	if e, ok := c.app.fragCache[key]; ok && time.Now().Before(e.expires) {
+	now := time.Now()
+	for cachedKey, cached := range c.app.fragCache {
+		if !now.Before(cached.expires) {
+			delete(c.app.fragCache, cachedKey)
+		}
+	}
+	if e, ok := c.app.fragCache[key]; ok && now.Before(e.expires) {
 		body := e.body
 		c.app.fragMu.Unlock()
 		c.Set("Content-Type", "text/html; charset=utf-8")
@@ -246,6 +269,13 @@ func (c *ctx) RenderCached(name string, data any, ttl time.Duration) error {
 		return err
 	}
 	c.app.fragMu.Lock()
+	const maxFragmentEntries = 1024
+	if _, exists := c.app.fragCache[key]; !exists && len(c.app.fragCache) >= maxFragmentEntries {
+		for cachedKey := range c.app.fragCache {
+			delete(c.app.fragCache, cachedKey)
+			break
+		}
+	}
 	c.app.fragCache[key] = fragEntry{body: append([]byte{}, c.respBody...),
 		expires: time.Now().Add(ttl)}
 	c.app.fragMu.Unlock()
@@ -258,4 +288,9 @@ func (a *App) InvalidateFragment(name string) {
 	a.fragMu.Lock()
 	defer a.fragMu.Unlock()
 	delete(a.fragCache, name)
+	for key := range a.fragCache {
+		if strings.HasPrefix(key, name+":") {
+			delete(a.fragCache, key)
+		}
+	}
 }

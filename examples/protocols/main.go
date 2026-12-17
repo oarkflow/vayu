@@ -34,9 +34,11 @@ func main() {
 	app.Get("/dns-query", doh)
 	app.Post("/dns-query", doh)
 
-	// MQTT 3.1.1 broker on :1883 (wildcards, retained, QoS 0/1/2).
+	// Local MQTT demo on 127.0.0.1:1883. Anonymous access is explicit and
+	// must not be copied to a publicly reachable listener.
 	broker := vayu.NewMQTTBroker()
-	mqttLn, err := net.Listen("tcp", ":1883")
+	broker.AllowAnonymous = true
+	mqttLn, err := net.Listen("tcp", "127.0.0.1:1883")
 	if err != nil {
 		log.Fatal(err)
 	}

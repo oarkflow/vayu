@@ -53,8 +53,10 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   protocols (MQTT/CoAP/DoH/stream), and the rest under examples/.
 - **MQTT/CoAP/DoH/streaming** (v6.1, audit-fixed v6.5): see README
   v6.5 notes; raw-wire tests in protocols_test.go. MQTT persistent
-  sessions and MQTT 5 not included; CoAP DTLS is a plugin hook only;
-  WebTransport session object is in-memory only (no wire protocol).
+  sessions and MQTT 5 are implemented with bounded state and anonymous
+  access disabled by default; CoAP DTLS 1.2 PSK is implemented.
+  Certificate DTLS and DTLS 1.3 remain unsupported. WebTransport
+  streams/capsules beyond CONNECT and datagrams are not claimed.
 
 ## Added in v2.0.0 (implemented + tested)
 

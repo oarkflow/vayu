@@ -43,7 +43,8 @@ app.LoadWorkflowJSON(bytes)             // JSON DAG definitions
 app.RegisterNode("my.node", handler)
 app.EnableJournal(dir); app.ResumeWorkflow(ctx, def, execID)
 app.Cron(spec, flow); app.Every(d, flow); app.OnEvent(name, flow)
-app.MountAdmin("/admin", authMW)        // API + visual editor at /admin/ui
+app.MountAdmin("/admin")                // loopback only by default
+app.MountAdminWithAuth("/admin", authMW) // remote API + editor behind auth
 ```
 
 Built-in JSON nodes: `logic.if`, `logic.switch`, `data.set`,

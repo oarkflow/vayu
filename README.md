@@ -93,8 +93,13 @@ with ETag/cache headers and traversal protection, form handling,
 redirects, cookies/sessions via middleware.
 
 **API tooling** — OpenAPI generation (`app.MountOpenAPI`), management
-API (`app.MountAdmin`: workflows, executions, routes, methods, health),
+API (`app.MountAdmin`: loopback-only by default; use
+`app.MountAdminWithAuth` for remote workflows, executions, routes, methods,
+and health),
 outbound `vayu.HTTPCall` for api.httpCall nodes.
+Outbound requests block private and local network addresses by default; trusted
+workflow nodes can explicitly set `allowPrivateAddresses: true` when internal
+targets are required.
 
 **Middleware** — all under `middlewares/` (core-hosted sessions/
 observability/idempotency/wasm also wrapped there): Logger, Recover,

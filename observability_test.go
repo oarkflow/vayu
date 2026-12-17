@@ -48,10 +48,11 @@ func TestHTTPNodePaginationAndAuth(t *testing.T) {
 	def := &WorkflowDef{
 		Name: "fetch-all",
 		Nodes: []NodeDef{{Name: "fetch", Type: "http.request", Config: map[string]any{
-			"url":        srv.URL + "/items",
-			"auth":       map[string]any{"type": "apiKey", "header": "X-API-Key", "value": "secret-key"},
-			"pagination": map[string]any{"nextField": "next", "itemsField": "items", "maxPages": float64(5)},
-			"to":         "all",
+			"url":                   srv.URL + "/items",
+			"allowPrivateAddresses": true,
+			"auth":                  map[string]any{"type": "apiKey", "header": "X-API-Key", "value": "secret-key"},
+			"pagination":            map[string]any{"nextField": "next", "itemsField": "items", "maxPages": float64(5)},
+			"to":                    "all",
 		}}},
 	}
 	c := newCtx(app)

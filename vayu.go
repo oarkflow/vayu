@@ -136,48 +136,51 @@ func Err(status int, msg string) error { return &HTTPError{Status: status, Messa
 
 // App is the server application.
 type App struct {
-	cfg              Config
-	router           *router
-	middleware       []Middleware
-	middlewareNames  []string
-	started          bool
-	mqttRoutes       []mqttRoute
-	mqttBroker       *MQTTBroker
-	methods          *methodRegistry
-	templates        *pageEngine
-	flows            map[string]*Flow
-	plugins          map[string]Plugin
-	hooks            Hooks
-	cleanups         []cleanupEntry
-	preHandlers      []hookEntry
-	postHandlers     []hookEntry
-	phaseSeq         int
-	sessionStore     SessionStore
-	container        *Container
-	logger           *SimpleLogger
-	healthChecks     map[string]HealthCheck
-	jobsQueue        *jobQueue
-	cache            Cache
-	storage          Storage
-	pubsub           PubSub
-	mailer           Mailer
-	errorHandlers    []ErrorHandlerFunc
-	structuredLogger *StructuredLogger
-	metricsReg       *Metrics
-	spanTracer       *SpanTracer
-	schemas          map[string]routeSchema
-	llm              LLMProvider
-	vectors          *VectorIndex
-	rooms            map[string]*Room
-	tableDB          *TableDB
-	graphql          map[string]GraphQLResolver
-	store            Store
-	routes           []*Route
-	workflows        map[string]*WorkflowDef
-	nodes            map[string]Handler
-	executions       []*Execution
-	execMu           sync.Mutex
-	execSeq          int64
+	cfg                Config
+	router             *router
+	middleware         []Middleware
+	middlewareNames    []string
+	started            bool
+	mqttRoutes         []mqttRoute
+	mqttBroker         *MQTTBroker
+	methods            *methodRegistry
+	templates          *pageEngine
+	flows              map[string]*Flow
+	plugins            map[string]Plugin
+	extensionMu        sync.Mutex
+	activeExtensionIDs []uint64
+	extensionsStarted  bool
+	hooks              Hooks
+	cleanups           []cleanupEntry
+	preHandlers        []hookEntry
+	postHandlers       []hookEntry
+	phaseSeq           int
+	sessionStore       SessionStore
+	container          *Container
+	logger             *SimpleLogger
+	healthChecks       map[string]HealthCheck
+	jobsQueue          *jobQueue
+	cache              Cache
+	storage            Storage
+	pubsub             PubSub
+	mailer             Mailer
+	errorHandlers      []ErrorHandlerFunc
+	structuredLogger   *StructuredLogger
+	metricsReg         *Metrics
+	spanTracer         *SpanTracer
+	schemas            map[string]routeSchema
+	llm                LLMProvider
+	vectors            *VectorIndex
+	rooms              map[string]*Room
+	tableDB            *TableDB
+	graphql            map[string]GraphQLResolver
+	store              Store
+	routes             []*Route
+	workflows          map[string]*WorkflowDef
+	nodes              map[string]Handler
+	executions         []*Execution
+	execMu             sync.Mutex
+	execSeq            int64
 
 	mu              sync.Mutex
 	listeners       []net.Listener
@@ -557,8 +560,12 @@ func (c *ctx) Context() context.Context { return c.reqCtx }
 // SetContext replaces the request context.
 func (c *ctx) SetContext(ctx context.Context) { c.reqCtx = ctx }
 
-func (c *ctx) Method() string    { return c.method }
-func (c *ctx) Path() string      { return c.path }
+func (c *ctx) Method() string { return c.method }
+func (c *ctx) Path() string   { return c.path }
+
+// RawQuery returns the encoded query string as received by the server.
+// Middleware may use it through an optional interface without changing Ctx.
+func (c *ctx) RawQuery() string  { return c.rawQuery }
 func (c *ctx) Host() string      { return c.host }
 func (c *ctx) Protocol() string  { return c.protocol }
 func (c *ctx) Authority() string { return c.authority }
@@ -1044,6 +1051,12 @@ func (c *ctx) SetContentType(ct string) { c.contentType = ct }
 func (c *ctx) IsStreaming() bool        { return c.streaming }
 func (c *ctx) HasResponseHeader(k string) bool {
 	return len(c.respHeader[k]) > 0
+}
+
+// CacheableResponse reports whether middleware may safely cache this response
+// using only its body and content type.
+func (c *ctx) CacheableResponse() bool {
+	return c.status == http.StatusOK && !c.streaming && len(c.respHeader) == 0
 }
 func (c *ctx) MaterializeBody()                      { c.materializeBody() }
 func (c *ctx) SetRequestContext(ctx context.Context) { c.reqCtx = ctx }

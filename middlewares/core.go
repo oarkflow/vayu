@@ -14,7 +14,9 @@ import (
 	"github.com/sujit/vayu"
 	"github.com/sujit/vayu/json"
 	"log"
+	"math"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -376,6 +378,9 @@ func AuthBearerWithConfig(cfg AuthBearerConfig, opts ...AuthBearerOption) vayu.M
 				got = strings.TrimPrefix(got, scheme+" ")
 			}
 			for _, t := range cfg.Tokens {
+				if t == "" {
+					continue
+				}
 				if subtle.ConstantTimeCompare([]byte(got), []byte(t)) == 1 {
 					if cfg.LocalsKey != "" {
 						c.Locals(cfg.LocalsKey, got)
@@ -422,6 +427,9 @@ func AuthAPIKeyWithConfig(cfg AuthAPIKeyConfig, opts ...AuthAPIKeyOption) vayu.M
 			}
 			got := c.Get(cfg.Header)
 			for _, k := range cfg.Keys {
+				if k == "" {
+					continue
+				}
 				if subtle.ConstantTimeCompare([]byte(got), []byte(k)) == 1 {
 					if cfg.LocalsKey != "" {
 						c.Locals(cfg.LocalsKey, got)
@@ -569,6 +577,9 @@ func BasicAuth(users map[string]string, opts ...BasicAuthOption) vayu.Middleware
 
 // JWT HS256 sign/verify (zero-dep).
 func JWTSign(secret string, claims vayu.Map, ttl time.Duration) (string, error) {
+	if secret == "" {
+		return "", fmt.Errorf("jwt: signing secret must not be empty")
+	}
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
 	payload := vayu.Map{}
 	for k, v := range claims {
@@ -588,9 +599,24 @@ func JWTSign(secret string, claims vayu.Map, ttl time.Duration) (string, error) 
 }
 
 func JWTVerify(secret, token string) (vayu.Map, error) {
+	if secret == "" {
+		return nil, vayu.Err(401, "JWT secret is not configured")
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return nil, vayu.Err(401, "invalid token")
+	}
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, vayu.Err(401, "invalid token header")
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil || header.Alg != "HS256" ||
+		(header.Typ != "" && header.Typ != "JWT") {
+		return nil, vayu.Err(401, "unsupported token header")
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(parts[0] + "." + parts[1]))
@@ -606,8 +632,18 @@ func JWTVerify(secret, token string) (vayu.Map, error) {
 	if err := json.Unmarshal(raw, &claims); err != nil {
 		return nil, vayu.Err(401, "invalid claims")
 	}
-	if exp, ok := claims["exp"].(float64); ok && time.Now().Unix() > int64(exp) {
-		return nil, vayu.Err(401, "token expired")
+	now := float64(time.Now().Unix())
+	if exp, exists := claims["exp"]; exists {
+		value, ok := exp.(float64)
+		if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value <= now {
+			return nil, vayu.Err(401, "invalid or expired token")
+		}
+	}
+	if nbf, exists := claims["nbf"]; exists {
+		value, ok := nbf.(float64)
+		if !ok || math.IsNaN(value) || math.IsInf(value, 0) || value > now {
+			return nil, vayu.Err(401, "token not yet valid")
+		}
 	}
 	return claims, nil
 }
@@ -660,6 +696,7 @@ func ResponseCache(ttl time.Duration, opts ...ResponseCacheOption) vayu.Middlewa
 	}
 	var mu sync.Mutex
 	store := map[string]entry{}
+	const maxEntries = 4096
 	return func(next vayu.Handler) vayu.Handler {
 		return func(c vayu.Ctx) error {
 			methodOK := false
@@ -674,6 +711,38 @@ func ResponseCache(ttl time.Duration, opts ...ResponseCacheOption) vayu.Middlewa
 			key := c.Path()
 			if cfg.KeyFn != nil {
 				key = cfg.KeyFn(c)
+			} else {
+				// Vary by request target, authority, and headers so query- or
+				// identity-dependent responses cannot cross callers. Hash the
+				// key so credentials are not retained in the cache map.
+				var vary strings.Builder
+				vary.WriteString(c.Method())
+				vary.WriteByte('\n')
+				vary.WriteString(c.Host())
+				vary.WriteByte('\n')
+				vary.WriteString(c.Path())
+				vary.WriteByte('\n')
+				vary.Write(c.Body())
+				if q, ok := c.(interface{ RawQuery() string }); ok {
+					vary.WriteByte('?')
+					vary.WriteString(q.RawQuery())
+				}
+				headers := c.Headers()
+				names := make([]string, 0, len(headers))
+				for name := range headers {
+					names = append(names, strings.ToLower(name))
+				}
+				sort.Strings(names)
+				for _, name := range names {
+					vary.WriteByte('\n')
+					vary.WriteString(name)
+					for _, value := range headers[name] {
+						vary.WriteByte(':')
+						vary.WriteString(value)
+					}
+				}
+				sum := sha256.Sum256([]byte(vary.String()))
+				key = hex.EncodeToString(sum[:])
 			}
 			mu.Lock()
 			if e, ok := store[key]; ok && time.Now().Before(e.exp) {
@@ -688,8 +757,23 @@ func ResponseCache(ttl time.Duration, opts ...ResponseCacheOption) vayu.Middlewa
 			if err := next(c); err != nil {
 				return err
 			}
+			if cacheable, ok := c.(interface{ CacheableResponse() bool }); ok && !cacheable.CacheableResponse() {
+				c.Set(cfg.HeaderName, cfg.MissValue)
+				return nil
+			}
 			cc := c
 			mu.Lock()
+			for k, e := range store {
+				if !time.Now().Before(e.exp) {
+					delete(store, k)
+				}
+			}
+			if _, exists := store[key]; !exists && len(store) >= maxEntries {
+				for k := range store {
+					delete(store, k)
+					break
+				}
+			}
 			store[key] = entry{append([]byte{}, c.ResponseBody()...), cc.ContentType(), time.Now().Add(ttl)}
 			mu.Unlock()
 			c.Set(cfg.HeaderName, cfg.MissValue)

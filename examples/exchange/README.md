@@ -7,4 +7,4 @@ streaming upload, capability requirements checked at startup,
 and the `DispatchExchange` custom-adapter SDK.
 
 Run: `go run .` then `./test.sh`
-Ports: HTTP :8080, MQTT :1883, CoAP :5683/udp.
+Ports: HTTP :8080, local demo MQTT 127.0.0.1:1883, CoAP :5683/udp.

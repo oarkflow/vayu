@@ -57,8 +57,9 @@ func main() {
 		log.Fatal(err)
 	}
 
-	// MQTT + CoAP listeners dispatch into the same app.
-	mqttLn, err := net.Listen("tcp", ":1883")
+	// Local anonymous MQTT demo; use Auth plus TLS before exposing a listener.
+	app.MQTTBroker().AllowAnonymous = true
+	mqttLn, err := net.Listen("tcp", "127.0.0.1:1883")
 	if err != nil {
 		log.Fatal(err)
 	}

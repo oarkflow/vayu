@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Marshaler is implemented by types that marshal themselves.
@@ -112,35 +113,41 @@ var bufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
+const maxPooledBufferSize = 64 << 10
+
 // Marshal returns the JSON encoding of v.
 func Marshal(v any) ([]byte, error) {
 	bp := bufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
-	buf, err := appendAny(buf, v)
+	buf, err := appendAny(buf, v, true)
 	if err != nil {
-		*bp = buf
-		bufPool.Put(bp)
+		if cap(buf) <= maxPooledBufferSize {
+			*bp = buf
+			bufPool.Put(bp)
+		}
 		return nil, err
 	}
 	out := make([]byte, len(buf))
 	copy(out, buf)
-	*bp = buf
-	bufPool.Put(bp)
+	if cap(buf) <= maxPooledBufferSize {
+		*bp = buf
+		bufPool.Put(bp)
+	}
 	return out, nil
 }
 
 // MarshalAppend appends the JSON encoding of v to buf (zero alloc
 // when buf has capacity). Not in stdlib; the fast path.
 func MarshalAppend(buf []byte, v any) ([]byte, error) {
-	return appendAny(buf, v)
+	return appendAny(buf, v, true)
 }
 
-func appendAny(buf []byte, v any) ([]byte, error) {
+func appendAny(buf []byte, v any, escapeHTML bool) ([]byte, error) {
 	switch t := v.(type) {
 	case nil:
 		return append(buf, "null"...), nil
 	case string:
-		return appendString(buf, t), nil
+		return appendString(buf, t, escapeHTML), nil
 	case bool:
 		return strconv.AppendBool(buf, t), nil
 	case int:
@@ -153,31 +160,40 @@ func appendAny(buf []byte, v any) ([]byte, error) {
 		}
 		return appendFloat(buf, t), nil
 	case float32:
-		return appendFloat(buf, float64(t)), nil
+		if math.IsInf(float64(t), 0) || math.IsNaN(float64(t)) {
+			return buf, errors.New("json: unsupported value")
+		}
+		return strconv.AppendFloat(buf, float64(t), 'g', -1, 32), nil
 	case uint64:
 		return strconv.AppendUint(buf, t, 10), nil
 	case uint:
 		return strconv.AppendUint(buf, uint64(t), 10), nil
 	case Number:
 		if t == "" {
-			return append(buf, '0'), nil
+			return buf, errors.New("json: invalid number literal")
+		}
+		if scanJSONNumberString(string(t), 0) != len(t) {
+			return buf, errors.New("json: invalid number literal " + strconv.Quote(string(t)))
 		}
 		return append(buf, string(t)...), nil
 	case RawMessage:
 		if t == nil {
 			return append(buf, "null"...), nil
 		}
+		if !Valid(t) {
+			return buf, errors.New("json: invalid RawMessage")
+		}
 		return append(buf, t...), nil
 	case []byte:
 		if t == nil {
 			return append(buf, "null"...), nil
 		}
-		return appendString(buf, base64Encode(t)), nil
+		return appendBase64(buf, t), nil
 	case map[string]any:
 		if t == nil {
 			return append(buf, "null"...), nil
 		}
-		return appendMapAny(buf, t)
+		return appendMapAny(buf, t, escapeHTML)
 	case []any:
 		if t == nil {
 			return append(buf, "null"...), nil
@@ -188,7 +204,7 @@ func appendAny(buf []byte, v any) ([]byte, error) {
 				buf = append(buf, ',')
 			}
 			var err error
-			buf, err = appendAny(buf, e)
+			buf, err = appendAny(buf, e, escapeHTML)
 			if err != nil {
 				return buf, err
 			}
@@ -203,71 +219,64 @@ func appendAny(buf []byte, v any) ([]byte, error) {
 			if i > 0 {
 				buf = append(buf, ',')
 			}
-			buf = appendString(buf, e)
+			buf = appendString(buf, e, escapeHTML)
+		}
+		return append(buf, ']'), nil
+	case []int:
+		if t == nil {
+			return append(buf, "null"...), nil
+		}
+		buf = append(buf, '[')
+		for i, e := range t {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendInt(buf, int64(e), 10)
 		}
 		return append(buf, ']'), nil
 	case map[string]string:
 		if t == nil {
 			return append(buf, "null"...), nil
 		}
-		keys := make([]string, 0, len(t))
-		for k := range t {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		buf = append(buf, '{')
-		for i, k := range keys {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendString(buf, k)
-			buf = append(buf, ':')
-			buf = appendString(buf, t[k])
-		}
-		return append(buf, '}'), nil
+		return appendMapString(buf, t, escapeHTML), nil
 	case Marshaler:
+		if m, ok := t.(*RawMessage); ok && (m == nil || *m == nil) {
+			return append(buf, "null"...), nil
+		}
+		if isNilInterface(t) {
+			return append(buf, "null"...), nil
+		}
 		b, err := t.MarshalJSON()
 		if err != nil {
-			return buf, err
+			return buf, &MarshalerError{Type: reflect.TypeOf(t), Err: err}
+		}
+		if !Valid(b) {
+			return buf, &MarshalerError{Type: reflect.TypeOf(t), Err: errors.New("unexpected end of JSON input")}
 		}
 		return append(buf, b...), nil
 	}
-	return appendValue(buf, reflect.ValueOf(v), false)
-}
-
-func appendMapAny(buf []byte, m map[string]any) ([]byte, error) {
-	if len(m) == 1 {
-		for k, v := range m {
-			buf = append(buf, '{')
-			buf = appendString(buf, k)
-			buf = append(buf, ':')
-			var err error
-			buf, err = appendAny(buf, v)
-			if err != nil {
-				return buf, err
+	rt := reflect.TypeOf(v)
+	switch rt.Kind() {
+	case reflect.Struct:
+		if !typeImplementsMarshaler(rt) {
+			cs := getCompiledStruct(rt)
+			rv := reflect.ValueOf(v)
+			ptr := (*[2]unsafe.Pointer)(unsafe.Pointer(&rv))[1]
+			if cs.directIface {
+				ptr = unsafe.Pointer(&(*[2]unsafe.Pointer)(unsafe.Pointer(&rv))[1])
 			}
-			return append(buf, '}'), nil
+			return appendCompiledStruct(buf, cs, ptr, escapeHTML)
+		}
+	case reflect.Pointer:
+		if rt.Elem().Kind() == reflect.Struct && !typeImplementsMarshaler(rt) {
+			rv := reflect.ValueOf(v)
+			if rv.IsNil() {
+				return append(buf, "null"...), nil
+			}
+			return appendCompiledStruct(buf, getCompiledStruct(rt.Elem()), rv.UnsafePointer(), escapeHTML)
 		}
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	buf = append(buf, '{')
-	for i, k := range keys {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		buf = appendString(buf, k)
-		buf = append(buf, ':')
-		var err error
-		buf, err = appendAny(buf, m[k])
-		if err != nil {
-			return buf, err
-		}
-	}
-	return append(buf, '}'), nil
+	return appendValue(buf, reflect.ValueOf(v), escapeHTML)
 }
 
 // MarshalIndent is like Marshal but indents the output.
@@ -296,6 +305,9 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			if err != nil {
 				return buf, &MarshalerError{Type: v.Type(), Err: err}
 			}
+			if !Valid(b) {
+				return buf, &MarshalerError{Type: v.Type(), Err: errors.New("unexpected end of JSON input")}
+			}
 			return append(buf, b...), nil
 		}
 	}
@@ -318,9 +330,12 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			if s == "" {
 				return append(buf, '0'), nil
 			}
+			if scanJSONNumber([]byte(s), 0) != len(s) {
+				return buf, errors.New("json: invalid number literal " + strconv.Quote(s))
+			}
 			return append(buf, s...), nil
 		}
-		return appendString(buf, v.String()), nil
+		return appendString(buf, v.String(), escapeHTML), nil
 	case reflect.Pointer, reflect.Interface:
 		if v.IsNil() {
 			return append(buf, "null"...), nil
@@ -340,12 +355,12 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			if i > 0 {
 				buf = append(buf, ',')
 			}
-			buf = appendString(buf, k.String())
+			buf = appendString(buf, k.String(), escapeHTML)
 			buf = append(buf, ':')
 			var err error
 			mv := v.MapIndex(k)
 			if mv.Kind() == reflect.Interface && !mv.IsNil() {
-				buf, err = appendAny(buf, mv.Elem().Interface())
+				buf, err = appendAny(buf, mv.Elem().Interface(), escapeHTML)
 			} else {
 				buf, err = appendValue(buf, mv, escapeHTML)
 			}
@@ -359,7 +374,7 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			return append(buf, "null"...), nil
 		}
 		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return appendString(buf, base64Encode(v.Bytes())), nil
+			return appendBase64(buf, v.Bytes()), nil
 		}
 		buf = append(buf, '[')
 		for i := 0; i < v.Len(); i++ {
@@ -395,12 +410,12 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 				if err != nil {
 					return buf, err
 				}
-				buf = appendString(buf, string(inner))
+				buf = appendStringBytes(buf, inner, escapeHTML)
 				continue
 			}
 			switch fv.Kind() {
 			case reflect.String:
-				buf = appendString(buf, fv.String())
+				buf = appendString(buf, fv.String(), escapeHTML)
 			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 				buf = strconv.AppendInt(buf, fv.Int(), 10)
 			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
@@ -408,7 +423,15 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			case reflect.Bool:
 				buf = strconv.AppendBool(buf, fv.Bool())
 			case reflect.Float32, reflect.Float64:
-				buf = appendFloat(buf, fv.Float())
+				f := fv.Float()
+				if math.IsInf(f, 0) || math.IsNaN(f) {
+					return buf, errors.New("json: unsupported value: " + strconv.FormatFloat(f, 'g', -1, 64))
+				}
+				bits := 64
+				if fv.Kind() == reflect.Float32 {
+					bits = 32
+				}
+				buf = strconv.AppendFloat(buf, f, 'g', -1, bits)
 			case reflect.Slice:
 				if fv.IsNil() {
 					buf = append(buf, "null"...)
@@ -418,7 +441,7 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 						if i > 0 {
 							buf = append(buf, ',')
 						}
-						buf = appendString(buf, fv.Index(i).String())
+						buf = appendString(buf, fv.Index(i).String(), escapeHTML)
 					}
 					buf = append(buf, ']')
 				} else {
@@ -427,8 +450,6 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 			case reflect.Map:
 				if fv.IsNil() {
 					buf = append(buf, "null"...)
-				} else if mv, ok := fv.Interface().(map[string]any); ok {
-					buf, err = appendMapAny(buf, mv)
 				} else {
 					buf, err = appendValue(buf, fv, escapeHTML)
 				}
@@ -436,7 +457,7 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 				if fv.IsNil() {
 					buf = append(buf, "null"...)
 				} else {
-					buf, err = appendAny(buf, fv.Elem().Interface())
+					buf, err = appendAny(buf, fv.Elem().Interface(), escapeHTML)
 				}
 			default:
 				buf, err = appendValue(buf, fv, escapeHTML)
@@ -492,12 +513,12 @@ func appendFloat(buf []byte, f float64) []byte {
 
 const hexDigits = "0123456789abcdef"
 
-func appendString(buf []byte, s string) []byte {
+func appendString(buf []byte, s string, escapeHTML bool) []byte {
 	buf = append(buf, '"')
 	start := 0
 	for i := 0; i < len(s); {
 		if c := s[i]; c < utf8.RuneSelf {
-			if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+			if c >= 0x20 && c != '"' && c != '\\' && (!escapeHTML || (c != '<' && c != '>' && c != '&')) {
 				i++
 				continue
 			}
@@ -539,6 +560,10 @@ func appendString(buf []byte, s string) []byte {
 	return append(buf, '"')
 }
 
+func appendStringBytes(buf []byte, b []byte, escapeHTML bool) []byte {
+	return appendString(buf, unsafe.String(unsafe.SliceData(b), len(b)), escapeHTML)
+}
+
 func isEmpty(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.Array, reflect.Map, reflect.Slice, reflect.String:
@@ -557,13 +582,20 @@ func isEmpty(v reflect.Value) bool {
 	return false
 }
 
+func isNilInterface(v any) bool {
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 const b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-func base64Encode(src []byte) string {
-	if len(src) == 0 {
-		return ""
-	}
-	out := make([]byte, 0, (len(src)+2)/3*4)
+func appendBase64(buf []byte, src []byte) []byte {
+	buf = append(buf, '"')
 	for i := 0; i < len(src); i += 3 {
 		var v uint32
 		n := 0
@@ -572,19 +604,19 @@ func base64Encode(src []byte) string {
 			n++
 		}
 		v <<= uint(8 * (3 - n))
-		out = append(out, b64chars[v>>18&63], b64chars[v>>12&63])
+		buf = append(buf, b64chars[v>>18&63], b64chars[v>>12&63])
 		if n > 1 {
-			out = append(out, b64chars[v>>6&63])
+			buf = append(buf, b64chars[v>>6&63])
 		} else {
-			out = append(out, '=')
+			buf = append(buf, '=')
 		}
 		if n > 2 {
-			out = append(out, b64chars[v&63])
+			buf = append(buf, b64chars[v&63])
 		} else {
-			out = append(out, '=')
+			buf = append(buf, '=')
 		}
 	}
-	return string(out)
+	return append(buf, '"')
 }
 
 func base64Decode(s string) ([]byte, error) {
@@ -633,15 +665,30 @@ type fieldInfo struct {
 	asString  bool
 }
 
-var fieldCache sync.Map // reflect.Type -> []fieldInfo
+type fieldSet struct {
+	fields []fieldInfo
+	byName map[string]int
+	byFold map[string]int
+}
+
+var fieldCache sync.Map // reflect.Type -> fieldSet
 
 func cachedFields(t reflect.Type) []fieldInfo {
+	return cachedFieldSet(t).fields
+}
+
+func cachedFieldSet(t reflect.Type) fieldSet {
 	if f, ok := fieldCache.Load(t); ok {
-		return f.([]fieldInfo)
+		return f.(fieldSet)
 	}
 	fields := computeFields(t)
-	fieldCache.Store(t, fields)
-	return fields
+	set := fieldSet{fields: fields, byName: make(map[string]int, len(fields)), byFold: make(map[string]int, len(fields))}
+	for i := range fields {
+		set.byName[fields[i].name] = i
+		set.byFold[strings.ToLower(fields[i].name)] = i
+	}
+	actual, _ := fieldCache.LoadOrStore(t, set)
+	return actual.(fieldSet)
 }
 
 func computeFields(t reflect.Type) []fieldInfo {
@@ -672,12 +719,21 @@ func computeFields(t reflect.Type) []fieldInfo {
 			if name == "" {
 				name = f.Name
 			}
+			omitEmpty, asString := false, false
+			for _, opt := range strings.Split(opts, ",") {
+				switch opt {
+				case "omitempty":
+					omitEmpty = true
+				case "string":
+					asString = true
+				}
+			}
 			out = append(out, fieldInfo{
 				name:      name,
-				quoted:    appendString(nil, name),
+				quoted:    appendString(nil, name, true),
 				index:     idx,
-				omitEmpty: strings.Contains(opts, "omitempty"),
-				asString:  strings.Contains(opts, "string"),
+				omitEmpty: omitEmpty,
+				asString:  asString,
 			})
 		}
 	}
@@ -711,19 +767,40 @@ func (e *Encoder) SetIndent(prefix, indent string) {
 }
 
 func (e *Encoder) Encode(v any) error {
-	b, err := Marshal(v)
+	bp := bufPool.Get().(*[]byte)
+	b := (*bp)[:0]
+	var err error
+	b, err = appendAny(b, v, e.escapeHTML)
 	if err != nil {
+		if cap(b) <= maxPooledBufferSize {
+			*bp = b
+			bufPool.Put(bp)
+		}
 		return err
 	}
 	if e.indent != "" || e.indentPfx != "" {
 		var out bytes.Buffer
 		if err := Indent(&out, b, e.indentPfx, e.indent); err != nil {
+			if cap(b) <= maxPooledBufferSize {
+				*bp = b
+				bufPool.Put(bp)
+			}
 			return err
 		}
-		b = out.Bytes()
+		out.WriteByte('\n')
+		_, err = e.w.Write(out.Bytes())
+		if cap(b) <= maxPooledBufferSize {
+			*bp = b
+			bufPool.Put(bp)
+		}
+		return err
 	}
 	b = append(b, '\n')
 	_, err = e.w.Write(b)
+	if cap(b) <= maxPooledBufferSize {
+		*bp = b
+		bufPool.Put(bp)
+	}
 	return err
 }
 
@@ -733,6 +810,7 @@ type Decoder struct {
 	buf       []byte
 	useNumber bool
 	disallow  bool
+	eof       bool
 }
 
 func NewDecoder(r io.Reader) *Decoder     { return &Decoder{r: r} }
@@ -740,21 +818,72 @@ func (d *Decoder) UseNumber()             { d.useNumber = true }
 func (d *Decoder) DisallowUnknownFields() { d.disallow = true }
 
 func (d *Decoder) Decode(v any) error {
-	data, err := io.ReadAll(d.r)
-	if err != nil {
-		return err
+	for {
+		d.trimBuffer()
+		if len(d.buf) > 0 {
+			if end, err := scanValue(d.buf, 0); err == nil {
+				// A primitive ending at the current buffer boundary may be
+				// only a prefix of a token from a chunked reader.
+				if !d.eof && end == len(d.buf) && d.buf[0] != '{' && d.buf[0] != '[' && d.buf[0] != '"' {
+					goto readMore
+				}
+				if err := d.decodeBuffered(d.buf[:end], v); err != nil {
+					return err
+				}
+				d.buf = d.buf[end:]
+				if len(d.buf) == 0 {
+					d.buf = d.buf[:0]
+				} else if cap(d.buf) > 8192 && len(d.buf) < cap(d.buf)/4 {
+					copy(d.buf[:cap(d.buf)], d.buf)
+					d.buf = d.buf[:len(d.buf)]
+				}
+				return nil
+			}
+		}
+	readMore:
+		if d.eof {
+			if len(bytes.TrimSpace(d.buf)) == 0 {
+				return io.EOF
+			}
+			return &SyntaxError{msg: "unexpected end of JSON input", Offset: int64(len(d.buf))}
+		}
+		var chunk [4096]byte
+		n, err := d.r.Read(chunk[:])
+		if n > 0 {
+			d.buf = append(d.buf, chunk[:n]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				d.eof = true
+			} else {
+				return err
+			}
+		}
 	}
-	data = bytes.TrimSpace(data)
-	if len(data) == 0 {
-		return io.EOF
-	}
-	// decode first value only
-	end, err := scanValue(data, 0)
-	if err != nil {
-		return err
-	}
-	return unmarshal(data[:end], v, d.useNumber)
 }
 
-func (d *Decoder) More() bool          { return false }
-func (d *Decoder) Buffered() io.Reader { return bytes.NewReader(nil) }
+func (d *Decoder) decodeBuffered(data []byte, v any) error {
+	return unmarshalOptions(data, v, d.useNumber, d.disallow)
+}
+
+func (d *Decoder) trimBuffer() { d.buf = trimLeftWS(d.buf) }
+func (d *Decoder) More() bool {
+	d.trimBuffer()
+	for len(d.buf) == 0 && !d.eof {
+		var chunk [4096]byte
+		n, err := d.r.Read(chunk[:])
+		if n > 0 {
+			d.buf = append(d.buf, chunk[:n]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				d.eof = true
+			} else {
+				return false
+			}
+		}
+		d.trimBuffer()
+	}
+	return len(d.buf) > 0 && d.buf[0] != ']' && d.buf[0] != '}'
+}
+func (d *Decoder) Buffered() io.Reader { return bytes.NewReader(d.buf) }

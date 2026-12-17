@@ -225,21 +225,15 @@ func (c *Conn) decryptRecord(r record) ([]byte, error) {
 	if r.epoch == 0 {
 		return r.data, nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	// Replay window (64 packets).
 	if r.seq > c.recvMax {
-		shift := r.seq - c.recvMax
-		if shift >= 64 {
-			c.recvWin = 1
-		} else {
-			c.recvWin = c.recvWin<<shift | 1
-		}
-		c.recvMax = r.seq
 	} else {
 		diff := c.recvMax - r.seq
 		if diff >= 64 || c.recvWin&(1<<diff) != 0 {
 			return nil, errors.New("dtls: replayed record")
 		}
-		c.recvWin |= 1 << diff
 	}
 	if len(r.data) < 8+16 {
 		return nil, errors.New("dtls: short encrypted record")
@@ -264,7 +258,24 @@ func (c *Conn) decryptRecord(r record) ([]byte, error) {
 	aad := append(seqNum, r.typ)
 	aad = append(aad, version...)
 	aad = append(aad, byte(plainLen>>8), byte(plainLen))
-	return gcm(key).Open(nil, nonce, ct, aad)
+	plain, err := gcm(key).Open(nil, nonce, ct, aad)
+	if err != nil {
+		return nil, err
+	}
+	// Only authenticated packets may advance the replay window. Otherwise
+	// a forged high sequence number could suppress valid records.
+	if r.seq > c.recvMax {
+		shift := r.seq - c.recvMax
+		if shift >= 64 {
+			c.recvWin = 1
+		} else {
+			c.recvWin = c.recvWin<<shift | 1
+		}
+		c.recvMax = r.seq
+	} else {
+		c.recvWin |= 1 << (c.recvMax - r.seq)
+	}
+	return plain, nil
 }
 
 // Write sends one application-data record (one datagram).

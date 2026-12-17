@@ -56,7 +56,14 @@ type Extension interface {
 type extensionRegistry struct {
 	mu   sync.RWMutex
 	byID map[string]any
-	exts []Extension
+	exts []extensionRegistration
+	next uint64
+}
+
+type extensionRegistration struct {
+	id    uint64
+	ext   Extension
+	owner *App
 }
 
 var globalExtensions = &extensionRegistry{byID: map[string]any{}}
@@ -66,9 +73,16 @@ func RegisterExtension(kind, name string, impl any) {
 	panicIfFrozen("extension")
 	globalExtensions.mu.Lock()
 	defer globalExtensions.mu.Unlock()
-	globalExtensions.byID[kind+"/"+name] = impl
+	id := kind + "/" + name
+	if _, exists := globalExtensions.byID[id]; exists {
+		panic("vayu: duplicate extension registration: " + id)
+	}
+	globalExtensions.byID[id] = impl
 	if e, ok := impl.(Extension); ok {
-		globalExtensions.exts = append(globalExtensions.exts, e)
+		globalExtensions.next++
+		globalExtensions.exts = append(globalExtensions.exts, extensionRegistration{
+			id: globalExtensions.next, ext: e,
+		})
 	}
 }
 func ResolveExtension[T any](kind, name string) (T, bool) {
@@ -78,20 +92,99 @@ func ResolveExtension[T any](kind, name string) (T, bool) {
 	return v, ok
 }
 func (a *App) StartExtensions() error {
-	for _, e := range globalExtensions.exts {
-		if err := e.Init(a); err != nil {
-			return err
-		}
-		if err := e.Start(); err != nil {
-			return err
+	a.extensionMu.Lock()
+	defer a.extensionMu.Unlock()
+	a.mu.Lock()
+	if a.extensionsStarted {
+		a.mu.Unlock()
+		return nil
+	}
+	globalExtensions.mu.Lock()
+	for _, registration := range globalExtensions.exts {
+		if registration.owner != nil && registration.owner != a {
+			globalExtensions.mu.Unlock()
+			a.mu.Unlock()
+			return fmt.Errorf("vayu: extension %s is already owned by another app", registration.ext.Name())
 		}
 	}
+	registrations := append([]extensionRegistration(nil), globalExtensions.exts...)
+	reserved := make([]uint64, 0, len(registrations))
+	for i := range globalExtensions.exts {
+		globalExtensions.exts[i].owner = a
+		reserved = append(reserved, globalExtensions.exts[i].id)
+	}
+	globalExtensions.mu.Unlock()
+	a.extensionsStarted = true
+	a.mu.Unlock()
+	started := make([]uint64, 0, len(registrations))
+	for _, registration := range registrations {
+		if err := registration.ext.Init(a); err != nil {
+			_ = registration.ext.Stop()
+			a.releaseExtensions(started, reserved)
+			return err
+		}
+		if err := registration.ext.Start(); err != nil {
+			_ = registration.ext.Stop()
+			a.releaseExtensions(started, reserved)
+			return err
+		}
+		started = append(started, registration.id)
+	}
+	a.mu.Lock()
+	a.activeExtensionIDs = reserved
+	a.mu.Unlock()
 	return nil
 }
 func (a *App) StopExtensions() {
-	for i := len(globalExtensions.exts) - 1; i >= 0; i-- {
-		_ = globalExtensions.exts[i].Stop()
+	a.extensionMu.Lock()
+	defer a.extensionMu.Unlock()
+	a.mu.Lock()
+	ids := append([]uint64(nil), a.activeExtensionIDs...)
+	a.activeExtensionIDs = nil
+	a.mu.Unlock()
+	a.releaseExtensions(ids, ids)
+}
+
+func (a *App) releaseExtensions(started, reserved []uint64) {
+	if len(reserved) == 0 {
+		a.mu.Lock()
+		a.extensionsStarted = false
+		a.mu.Unlock()
+		return
 	}
+	var stop []Extension
+	startedSet := make(map[uint64]bool, len(started))
+	for _, id := range started {
+		startedSet[id] = true
+	}
+	globalExtensions.mu.RLock()
+	for i := len(reserved) - 1; i >= 0; i-- {
+		for j := range globalExtensions.exts {
+			if globalExtensions.exts[j].id == reserved[i] && globalExtensions.exts[j].owner == a {
+				if startedSet[reserved[i]] {
+					stop = append(stop, globalExtensions.exts[j].ext)
+				}
+				break
+			}
+		}
+	}
+	globalExtensions.mu.RUnlock()
+	for _, ext := range stop {
+		_ = ext.Stop()
+	}
+	globalExtensions.mu.Lock()
+	for i := range globalExtensions.exts {
+		for _, id := range reserved {
+			if globalExtensions.exts[i].id == id && globalExtensions.exts[i].owner == a {
+				globalExtensions.exts[i].owner = nil
+				break
+			}
+		}
+	}
+	globalExtensions.mu.Unlock()
+	a.mu.Lock()
+	a.extensionsStarted = false
+	a.mu.Unlock()
 }
 
 // ---- Middleware ordering metadata ----
