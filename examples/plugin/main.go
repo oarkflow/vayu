@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 type requestLogger struct{}

@@ -4,7 +4,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 // Config structs + functional options for every middleware.

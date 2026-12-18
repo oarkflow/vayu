@@ -308,7 +308,7 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 				pc += 8
 			case 0x20, 0x21, 0x22, 0x23, 0x24, 0x10, 0x0c, 0x0d:
 				readLEB(code, &pc)
-			case 0x28, 0x29, 0x2a, 0x2b, 0x36, 0x37, 0x38, 0x39:
+			case 0x28, 0x29, 0x2a, 0x2b, 0x2d, 0x36, 0x37, 0x38, 0x39, 0x3a:
 				readLEB(code, &pc)
 				readLEB(code, &pc)
 			}
@@ -366,7 +366,7 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 						pc += 4
 					case 0x44:
 						pc += 8
-					case 0x28, 0x29, 0x2a, 0x2b, 0x36, 0x37, 0x38, 0x39:
+					case 0x28, 0x29, 0x2a, 0x2b, 0x2d, 0x36, 0x37, 0x38, 0x39, 0x3a:
 						readLEB(code, &pc)
 						readLEB(code, &pc)
 					}
@@ -391,7 +391,7 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 					pc += 8
 				case 0x20, 0x21, 0x22, 0x23, 0x24, 0x10, 0x0c, 0x0d:
 					readLEB(code, &pc)
-				case 0x28, 0x29, 0x2a, 0x2b, 0x36, 0x37, 0x38, 0x39:
+				case 0x28, 0x29, 0x2a, 0x2b, 0x2d, 0x36, 0x37, 0x38, 0x39, 0x3a:
 					readLEB(code, &pc)
 					readLEB(code, &pc)
 				}
@@ -442,7 +442,7 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 						pc += 8
 					case 0x20, 0x21, 0x22, 0x23, 0x24, 0x10, 0x0c, 0x0d:
 						readLEB(code, &pc)
-					case 0x28, 0x29, 0x2a, 0x2b, 0x36, 0x37, 0x38, 0x39:
+					case 0x28, 0x29, 0x2a, 0x2b, 0x2d, 0x36, 0x37, 0x38, 0x39, 0x3a:
 						readLEB(code, &pc)
 						readLEB(code, &pc)
 					}
@@ -483,11 +483,11 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 			push(vm.m.globals[readLEB(code, &pc)])
 		case 0x24:
 			vm.m.globals[readLEB(code, &pc)] = pop()
-		case 0x28, 0x29, 0x2a, 0x2b: // i32/i64/f32/f64 load
+		case 0x28, 0x29, 0x2a, 0x2b, 0x2d: // i32/i64/f32/f64/u8 load
 			readLEB(code, &pc)
 			offset := int(readLEB(code, &pc))
 			addr := int(uint32(pop())) + offset
-			size := map[byte]int{0x28: 4, 0x29: 8, 0x2a: 4, 0x2b: 8}[op]
+			size := map[byte]int{0x28: 4, 0x29: 8, 0x2a: 4, 0x2b: 8, 0x2d: 1}[op]
 			if addr < 0 || addr+size > len(vm.m.memory) {
 				return nil, fmt.Errorf("wasm: memory access out of bounds")
 			}
@@ -496,12 +496,12 @@ func (vm *wasmVM) call(idx int, args []uint64) ([]uint64, error) {
 				v |= uint64(vm.m.memory[addr+i]) << (8 * i)
 			}
 			push(v)
-		case 0x36, 0x37, 0x38, 0x39: // stores
+		case 0x36, 0x37, 0x38, 0x39, 0x3a: // stores
 			readLEB(code, &pc)
 			offset := int(readLEB(code, &pc))
 			val := pop()
 			addr := int(uint32(pop())) + offset
-			size := map[byte]int{0x36: 4, 0x37: 8, 0x38: 4, 0x39: 8}[op]
+			size := map[byte]int{0x36: 4, 0x37: 8, 0x38: 4, 0x39: 8, 0x3a: 1}[op]
 			if addr < 0 || addr+size > len(vm.m.memory) {
 				return nil, fmt.Errorf("wasm: memory access out of bounds")
 			}

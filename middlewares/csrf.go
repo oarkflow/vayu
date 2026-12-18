@@ -3,7 +3,7 @@ package middlewares
 import (
 	"crypto/hmac"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 // CSRF middleware: double-submit cookie token, fully configurable.

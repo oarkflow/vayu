@@ -160,6 +160,10 @@ type RequestLoggerConfig struct {
 	MiddlewareBaseConfig
 	Message         string // log message; default "request"
 	RequestIDHeader string // default X-Request-Id
+	Format          string // "json" (default), "text", or "logfmt"
+	TimeFormat      string // time layout; default time.RFC3339
+	UTC             bool   // format timestamps in UTC (default true)
+	Logger          Logger // optional custom Logger; defaults to app.ActiveLogger()
 	SkipPaths       []string
 }
 
@@ -170,6 +174,18 @@ func RequestLoggerMessage(v string) RequestLoggerOption {
 }
 func RequestLoggerRequestIDHeader(v string) RequestLoggerOption {
 	return func(c *RequestLoggerConfig) { c.RequestIDHeader = v }
+}
+func RequestLoggerFormat(v string) RequestLoggerOption {
+	return func(c *RequestLoggerConfig) { c.Format = v }
+}
+func RequestLoggerTimeFormat(v string) RequestLoggerOption {
+	return func(c *RequestLoggerConfig) { c.TimeFormat = v }
+}
+func RequestLoggerUTC(v bool) RequestLoggerOption {
+	return func(c *RequestLoggerConfig) { c.UTC = v }
+}
+func RequestLoggerLogger(l Logger) RequestLoggerOption {
+	return func(c *RequestLoggerConfig) { c.Logger = l }
 }
 func RequestLoggerSkipPaths(v []string) RequestLoggerOption {
 	return func(c *RequestLoggerConfig) { c.SkipPaths = v }

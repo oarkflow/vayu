@@ -3,7 +3,7 @@ package config
 import (
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func init() {

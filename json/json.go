@@ -12,6 +12,7 @@ package json
 
 import (
 	"bytes"
+	"encoding"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,17 @@ type Marshaler interface{ MarshalJSON() ([]byte, error) }
 
 // Unmarshaler is implemented by types that unmarshal themselves.
 type Unmarshaler interface{ UnmarshalJSON([]byte) error }
+
+// Appender is implemented by types that append their JSON encoding directly into dst.
+type Appender interface{ AppendJSON([]byte) ([]byte, error) }
+
+// Token holds a value of one of the JSON token types (Delim, bool, float64, Number, string, nil).
+type Token any
+
+// Delim is a JSON delimiter ('[', ']', '{', '}').
+type Delim rune
+
+func (d Delim) String() string { return string(d) }
 
 // RawMessage is a raw encoded JSON value.
 type RawMessage []byte
@@ -239,6 +251,15 @@ func appendAny(buf []byte, v any, escapeHTML bool) ([]byte, error) {
 			return append(buf, "null"...), nil
 		}
 		return appendMapString(buf, t, escapeHTML), nil
+	case Appender:
+		if isNilInterface(t) {
+			return append(buf, "null"...), nil
+		}
+		out, err := t.AppendJSON(buf)
+		if err != nil {
+			return buf, &MarshalerError{Type: reflect.TypeOf(t), Err: err}
+		}
+		return out, nil
 	case Marshaler:
 		if m, ok := t.(*RawMessage); ok && (m == nil || *m == nil) {
 			return append(buf, "null"...), nil
@@ -254,6 +275,15 @@ func appendAny(buf []byte, v any, escapeHTML bool) ([]byte, error) {
 			return buf, &MarshalerError{Type: reflect.TypeOf(t), Err: errors.New("unexpected end of JSON input")}
 		}
 		return append(buf, b...), nil
+	case encoding.TextMarshaler:
+		if isNilInterface(t) {
+			return append(buf, "null"...), nil
+		}
+		b, err := t.MarshalText()
+		if err != nil {
+			return buf, &MarshalerError{Type: reflect.TypeOf(t), Err: err}
+		}
+		return appendStringBytes(buf, b, escapeHTML), nil
 	}
 	rt := reflect.TypeOf(v)
 	switch rt.Kind() {
@@ -309,6 +339,18 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 				return buf, &MarshalerError{Type: v.Type(), Err: errors.New("unexpected end of JSON input")}
 			}
 			return append(buf, b...), nil
+		}
+	}
+	if v.CanInterface() && typeImplementsTextMarshaler(v.Type()) {
+		if tm, ok := v.Interface().(encoding.TextMarshaler); ok {
+			if v.Kind() == reflect.Pointer && v.IsNil() {
+				return append(buf, "null"...), nil
+			}
+			b, err := tm.MarshalText()
+			if err != nil {
+				return buf, &MarshalerError{Type: v.Type(), Err: err}
+			}
+			return appendStringBytes(buf, b, escapeHTML), nil
 		}
 	}
 	switch v.Kind() {
@@ -472,6 +514,18 @@ func appendValue(buf []byte, v reflect.Value, escapeHTML bool) ([]byte, error) {
 }
 
 var numberType = reflect.TypeOf(Number(""))
+
+var textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+var textMarshalerCache sync.Map
+
+func typeImplementsTextMarshaler(t reflect.Type) bool {
+	if v, ok := textMarshalerCache.Load(t); ok {
+		return v.(bool)
+	}
+	ok := t.Implements(textMarshalerType)
+	textMarshalerCache.Store(t, ok)
+	return ok
+}
 
 var marshalerType = reflect.TypeOf((*Marshaler)(nil)).Elem()
 var marshalerCache sync.Map
@@ -808,6 +862,7 @@ func (e *Encoder) Encode(v any) error {
 type Decoder struct {
 	r         io.Reader
 	buf       []byte
+	scanned   int64
 	useNumber bool
 	disallow  bool
 	eof       bool
@@ -816,6 +871,38 @@ type Decoder struct {
 func NewDecoder(r io.Reader) *Decoder     { return &Decoder{r: r} }
 func (d *Decoder) UseNumber()             { d.useNumber = true }
 func (d *Decoder) DisallowUnknownFields() { d.disallow = true }
+func (d *Decoder) InputOffset() int64     { return d.scanned }
+
+func (d *Decoder) readMore() error {
+	if len(d.buf) == 0 {
+		var chunk [512]byte
+		n, err := d.r.Read(chunk[:])
+		if n > 0 {
+			d.buf = append(d.buf, chunk[:n]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				d.eof = true
+			} else {
+				return err
+			}
+		}
+		return nil
+	}
+	var chunk [4096]byte
+	n, err := d.r.Read(chunk[:])
+	if n > 0 {
+		d.buf = append(d.buf, chunk[:n]...)
+	}
+	if err != nil {
+		if err == io.EOF {
+			d.eof = true
+		} else {
+			return err
+		}
+	}
+	return nil
+}
 
 func (d *Decoder) Decode(v any) error {
 	for {
@@ -830,6 +917,7 @@ func (d *Decoder) Decode(v any) error {
 				if err := d.decodeBuffered(d.buf[:end], v); err != nil {
 					return err
 				}
+				d.scanned += int64(end)
 				d.buf = d.buf[end:]
 				if len(d.buf) == 0 {
 					d.buf = d.buf[:0]
@@ -842,23 +930,76 @@ func (d *Decoder) Decode(v any) error {
 		}
 	readMore:
 		if d.eof {
-			if len(bytes.TrimSpace(d.buf)) == 0 {
+			if len(trimLeftWS(d.buf)) == 0 {
 				return io.EOF
 			}
-			return &SyntaxError{msg: "unexpected end of JSON input", Offset: int64(len(d.buf))}
+			return &SyntaxError{msg: "unexpected end of JSON input", Offset: d.scanned + int64(len(d.buf))}
 		}
-		var chunk [4096]byte
-		n, err := d.r.Read(chunk[:])
-		if n > 0 {
-			d.buf = append(d.buf, chunk[:n]...)
+		if err := d.readMore(); err != nil {
+			return err
 		}
-		if err != nil {
-			if err == io.EOF {
-				d.eof = true
-			} else {
-				return err
+	}
+}
+
+// Token returns the next JSON token in the input stream.
+func (d *Decoder) Token() (Token, error) {
+	for {
+		d.trimTokenSep()
+		if len(d.buf) > 0 {
+			c := d.buf[0]
+			switch c {
+			case '{', '}', '[', ']':
+				d.buf = d.buf[1:]
+				d.scanned++
+				return Delim(c), nil
+			case '"':
+				if end, err := scanValue(d.buf, 0); err == nil {
+					dec := decoder{data: d.buf[:end]}
+					s, err := dec.string()
+					if err != nil {
+						return nil, err
+					}
+					d.scanned += int64(end)
+					d.buf = d.buf[end:]
+					return s, nil
+				}
+			default:
+				if end, err := scanValue(d.buf, 0); err == nil {
+					if !d.eof && end == len(d.buf) {
+						goto readMore
+					}
+					dec := decoder{data: d.buf[:end], useNumber: d.useNumber}
+					val, err := dec.parseAny()
+					if err != nil {
+						return nil, err
+					}
+					d.scanned += int64(end)
+					d.buf = d.buf[end:]
+					return val, nil
+				}
 			}
 		}
+	readMore:
+		if d.eof {
+			if len(trimLeftWS(d.buf)) == 0 {
+				return nil, io.EOF
+			}
+			return nil, &SyntaxError{msg: "unexpected end of JSON input", Offset: d.scanned + int64(len(d.buf))}
+		}
+		if err := d.readMore(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (d *Decoder) trimTokenSep() {
+	i := 0
+	for i < len(d.buf) && (isWS(d.buf[i]) || d.buf[i] == ',' || d.buf[i] == ':') {
+		i++
+	}
+	if i > 0 {
+		d.scanned += int64(i)
+		d.buf = d.buf[i:]
 	}
 }
 
@@ -866,7 +1007,11 @@ func (d *Decoder) decodeBuffered(data []byte, v any) error {
 	return unmarshalOptions(data, v, d.useNumber, d.disallow)
 }
 
-func (d *Decoder) trimBuffer() { d.buf = trimLeftWS(d.buf) }
+func (d *Decoder) trimBuffer() {
+	before := len(d.buf)
+	d.buf = trimLeftWS(d.buf)
+	d.scanned += int64(before - len(d.buf))
+}
 func (d *Decoder) More() bool {
 	d.trimBuffer()
 	for len(d.buf) == 0 && !d.eof {

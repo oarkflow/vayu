@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func TestMiddlewareAndAdmin(t *testing.T) {

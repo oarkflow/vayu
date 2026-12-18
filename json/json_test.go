@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type user struct {
@@ -340,6 +341,63 @@ func TestTypedMarshalUnmarshalAndStreaming(t *testing.T) {
 	badDec.DisallowUnknownFields()
 	if err := badDec.Decode(&out1); err == nil {
 		t.Fatal("expected unknown field error")
+	}
+}
+
+type customAppender struct{ val string }
+
+func (a customAppender) AppendJSON(dst []byte) ([]byte, error) {
+	return append(append(append(dst, `{"custom":"`...), a.val...), `"}`...), nil
+}
+
+func TestTextMarshalerAppenderAndToken(t *testing.T) {
+	now := time.Date(2026, 12, 18, 8, 50, 0, 0, time.UTC)
+	type event struct {
+		At   time.Time      `json:"at"`
+		Item customAppender `json:"item"`
+	}
+	ev := event{At: now, Item: customAppender{val: "ok"}}
+	b, err := Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"2026-12-18T08:50:00Z"`) || !strings.Contains(string(b), `{"custom":"ok"}`) {
+		t.Fatalf("unexpected Marshal output: %s", b)
+	}
+	var decEv struct {
+		At time.Time `json:"at"`
+	}
+	if err := Unmarshal(b, &decEv); err != nil {
+		t.Fatal(err)
+	}
+	if !decEv.At.Equal(now) {
+		t.Fatalf("TextUnmarshaler mismatch: got %v want %v", decEv.At, now)
+	}
+
+	// Token() and InputOffset()
+	dec := NewDecoder(strings.NewReader(`[1,"two",true]`))
+	tok, err := dec.Token()
+	if err != nil || tok != Delim('[') {
+		t.Fatalf("expected '[' token, got %v, %v", tok, err)
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != float64(1) {
+		t.Fatalf("expected 1, got %v, %v", tok, err)
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != "two" {
+		t.Fatalf("expected two, got %v, %v", tok, err)
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != true {
+		t.Fatalf("expected true, got %v, %v", tok, err)
+	}
+	tok, err = dec.Token()
+	if err != nil || tok != Delim(']') {
+		t.Fatalf("expected ']' token, got %v, %v", tok, err)
+	}
+	if dec.InputOffset() == 0 {
+		t.Fatal("expected non-zero InputOffset")
 	}
 }
 

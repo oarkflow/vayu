@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"github.com/sujit/vayu/json"
+	"io"
 	"os"
 	"runtime"
 	"sort"
@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Metrics + tracing hooks (Prometheus exposition, zero-dependency).
@@ -236,30 +238,146 @@ type LogSink interface {
 	Write(entry LogEntry)
 }
 
-type consoleSink struct{ mu sync.Mutex }
+type logFormatOpts struct {
+	format       string
+	timeFormat   string
+	utc          bool
+	disableTime  bool
+	disableLevel bool
+}
+
+// LogConfig configures StructuredLogger and stdout/file sinks.
+type LogConfig struct {
+	Level        LogLevel
+	Format       string // "json" (default), "stdout", "text", or "logfmt"
+	TimeFormat   string // Go time layout; default time.RFC3339
+	UTC          bool   // format timestamps in UTC (default true when TimeFormat is empty)
+	Writer       io.Writer
+	DisableTime  bool
+	DisableLevel bool
+}
+
+type LogOption func(*LogConfig)
+
+func WithLogLevel(l LogLevel) LogOption     { return func(c *LogConfig) { c.Level = l } }
+func WithLogFormat(f string) LogOption      { return func(c *LogConfig) { c.Format = f } }
+func WithLogTimeFormat(tf string) LogOption { return func(c *LogConfig) { c.TimeFormat = tf } }
+func WithLogUTC(u bool) LogOption           { return func(c *LogConfig) { c.UTC = u } }
+func WithLogWriter(w io.Writer) LogOption   { return func(c *LogConfig) { c.Writer = w } }
+func WithLogDisableTime(d bool) LogOption   { return func(c *LogConfig) { c.DisableTime = d } }
+func WithLogDisableLevel(d bool) LogOption  { return func(c *LogConfig) { c.DisableLevel = d } }
+
+type consoleSink struct {
+	mu   sync.Mutex
+	w    io.Writer
+	opts logFormatOpts
+}
+
+func formatLogTime(t time.Time, opts logFormatOpts) string {
+	if opts.utc {
+		t = t.UTC()
+	}
+	tf := opts.timeFormat
+	if tf == "" {
+		tf = time.RFC3339
+	}
+	return t.Format(tf)
+}
+
+func formatLogEntry(e LogEntry, format string, extra ...logFormatOpts) []byte {
+	var opts logFormatOpts
+	if len(extra) > 0 {
+		opts = extra[0]
+	} else {
+		opts = logFormatOpts{format: format, utc: true}
+	}
+	if format != "" {
+		opts.format = format
+	}
+	ts := formatLogTime(e.Time, opts)
+	lvl := levelName(e.Level)
+	switch strings.ToLower(opts.format) {
+	case "stdout", "text", "logfmt", "console":
+		var b strings.Builder
+		if !opts.disableTime {
+			b.WriteString("time=")
+			b.WriteString(ts)
+			b.WriteByte(' ')
+		}
+		if !opts.disableLevel {
+			b.WriteString("level=")
+			b.WriteString(lvl)
+			b.WriteByte(' ')
+		}
+		b.WriteString("msg=")
+		b.WriteString(fmt.Sprintf("%q", e.Message))
+		if len(e.Fields) > 0 {
+			keys := make([]string, 0, len(e.Fields))
+			for k := range e.Fields {
+				if k == "time" || k == "level" || k == "msg" {
+					continue
+				}
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				b.WriteByte(' ')
+				b.WriteString(k)
+				b.WriteByte('=')
+				v := e.Fields[k]
+				if s, ok := v.(string); ok {
+					b.WriteString(fmt.Sprintf("%q", s))
+				} else {
+					b.WriteString(fmt.Sprint(v))
+				}
+			}
+		}
+		return []byte(b.String())
+	default:
+		flat := make(Map, 3+len(e.Fields))
+		for k, v := range e.Fields {
+			flat[k] = v
+		}
+		if !opts.disableTime {
+			flat["time"] = ts
+		}
+		if !opts.disableLevel {
+			flat["level"] = lvl
+		}
+		flat["msg"] = e.Message
+		b, _ := json.Marshal(flat)
+		return b
+	}
+}
 
 func (s *consoleSink) Write(e LogEntry) {
-	b, _ := json.Marshal(Map{
-		"time": e.Time.UTC().Format(time.RFC3339), "level": levelName(e.Level),
-		"msg": e.Message, "fields": e.Fields,
-	})
 	s.mu.Lock()
-	os.Stdout.Write(append(b, '\n'))
+	opts := s.opts
+	w := s.w
+	if w == nil {
+		w = os.Stdout
+	}
+	b := formatLogEntry(e, opts.format, opts)
+	_, _ = w.Write(append(b, '\n'))
 	s.mu.Unlock()
 }
 
-// FileSink appends JSON lines with size rotation.
+// FileSink appends flat JSON/text log lines with size rotation.
 type FileSink struct {
-	Path     string
-	MaxBytes int64
-	mu       sync.Mutex
-	size     int64
+	Path       string
+	MaxBytes   int64
+	Format     string
+	TimeFormat string
+	UTC        bool
+	mu         sync.Mutex
+	size       int64
 }
 
 func (s *FileSink) Write(e LogEntry) {
-	b, _ := json.Marshal(Map{
-		"time": e.Time.UTC().Format(time.RFC3339), "level": levelName(e.Level),
-		"msg": e.Message, "fields": e.Fields,
+	b := formatLogEntry(e, s.Format, logFormatOpts{
+		format:     s.Format,
+		timeFormat: s.TimeFormat,
+		utc:        s.UTC || s.TimeFormat == "",
 	})
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,13 +440,93 @@ type StructuredLogger struct {
 
 func NewStructuredLogger(level LogLevel, sinks ...LogSink) *StructuredLogger {
 	if len(sinks) == 0 {
-		sinks = []LogSink{&consoleSink{}}
+		sinks = []LogSink{&consoleSink{w: os.Stdout, opts: logFormatOpts{utc: true}}}
 	}
 	return &StructuredLogger{Level: level, Sinks: sinks}
 }
 
+// NewStructuredLoggerWithConfig creates a StructuredLogger with format, time format, UTC, and writer options.
+func NewStructuredLoggerWithConfig(opts ...LogOption) *StructuredLogger {
+	cfg := LogConfig{Level: LogInfo, Format: "json", TimeFormat: time.RFC3339, UTC: true, Writer: os.Stdout}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	if cfg.Writer == nil {
+		cfg.Writer = os.Stdout
+	}
+	sink := &consoleSink{
+		w: cfg.Writer,
+		opts: logFormatOpts{
+			format:       cfg.Format,
+			timeFormat:   cfg.TimeFormat,
+			utc:          cfg.UTC,
+			disableTime:  cfg.DisableTime,
+			disableLevel: cfg.DisableLevel,
+		},
+	}
+	return &StructuredLogger{Level: cfg.Level, Sinks: []LogSink{sink}}
+}
+
 func (l *StructuredLogger) AddSink(s LogSink) *StructuredLogger {
 	l.Sinks = append(l.Sinks, s)
+	return l
+}
+func (l *StructuredLogger) SetFormat(format string) *StructuredLogger {
+	for _, s := range l.Sinks {
+		switch sk := s.(type) {
+		case *consoleSink:
+			sk.mu.Lock()
+			sk.opts.format = format
+			sk.mu.Unlock()
+		case *FileSink:
+			sk.mu.Lock()
+			sk.Format = format
+			sk.mu.Unlock()
+		}
+	}
+	return l
+}
+func (l *StructuredLogger) SetTimeFormat(layout string) *StructuredLogger {
+	for _, s := range l.Sinks {
+		switch sk := s.(type) {
+		case *consoleSink:
+			sk.mu.Lock()
+			sk.opts.timeFormat = layout
+			sk.mu.Unlock()
+		case *FileSink:
+			sk.mu.Lock()
+			sk.TimeFormat = layout
+			sk.mu.Unlock()
+		}
+	}
+	return l
+}
+func (l *StructuredLogger) SetUTC(utc bool) *StructuredLogger {
+	for _, s := range l.Sinks {
+		switch sk := s.(type) {
+		case *consoleSink:
+			sk.mu.Lock()
+			sk.opts.utc = utc
+			sk.mu.Unlock()
+		case *FileSink:
+			sk.mu.Lock()
+			sk.UTC = utc
+			sk.mu.Unlock()
+		}
+	}
+	return l
+}
+func (l *StructuredLogger) SetWriter(w io.Writer) *StructuredLogger {
+	if w == nil {
+		return l
+	}
+	for _, s := range l.Sinks {
+		if sk, ok := s.(*consoleSink); ok {
+			sk.mu.Lock()
+			sk.w = w
+			sk.mu.Unlock()
+		}
+	}
 	return l
 }
 func (l *StructuredLogger) SetSampling(oneInN uint64) *StructuredLogger { l.sample = oneInN; return l }
@@ -372,7 +570,20 @@ func (l *StructuredLogger) Info(msg string, f ...Map)  { l.log(LogInfo, msg, fir
 func (l *StructuredLogger) Warn(msg string, f ...Map)  { l.log(LogWarn, msg, firstMap(f)) }
 func (l *StructuredLogger) Error(msg string, f ...Map) { l.log(LogError, msg, firstMap(f)) }
 
-// RequestLogger middleware: structured access log via StructuredLogger.
+func formatLogDuration(d time.Duration) string {
+	switch {
+	case d < time.Microsecond:
+		return d.String()
+	case d < time.Millisecond:
+		return strings.ReplaceAll(d.Round(time.Microsecond).String(), "µs", "us")
+	case d < time.Second:
+		return d.Round(10 * time.Microsecond).String()
+	default:
+		return d.Round(time.Millisecond).String()
+	}
+}
+
+// RequestLogger middleware: structured access log via interchangeable Logger.
 // Message/request-id header/skip configurable via options.
 func (a *App) RequestLogger(opts ...RequestLoggerOption) Middleware {
 	cfg := RequestLoggerConfig{Message: "request", RequestIDHeader: "X-Request-Id"}
@@ -385,6 +596,17 @@ func (a *App) RequestLogger(opts ...RequestLoggerOption) Middleware {
 	if cfg.RequestIDHeader == "" {
 		cfg.RequestIDHeader = "X-Request-Id"
 	}
+	if sl, ok := a.ActiveLogger().(*StructuredLogger); ok {
+		if cfg.Format != "" {
+			sl.SetFormat(cfg.Format)
+		}
+		if cfg.TimeFormat != "" {
+			sl.SetTimeFormat(cfg.TimeFormat)
+		}
+		if cfg.UTC {
+			sl.SetUTC(true)
+		}
+	}
 	return func(next Handler) Handler {
 		return func(c Ctx) error {
 			if cfg.skipped(c) || skipPath(cfg.SkipPaths, c.Path()) {
@@ -392,11 +614,25 @@ func (a *App) RequestLogger(opts ...RequestLoggerOption) Middleware {
 			}
 			start := time.Now()
 			err := next(c)
-			a.Logger().Info(cfg.Message, Map{
+			logger := cfg.Logger
+			if logger == nil {
+				logger = a.ActiveLogger()
+			}
+			fields := Map{
 				"method": c.Method(), "path": c.Path(),
-				"status": c.StatusCode(), "dur_ms": time.Since(start).Milliseconds(),
+				"status": c.StatusCode(), "dur": formatLogDuration(time.Since(start)),
 				"ip": c.RemoteIP(), "request_id": c.Get(cfg.RequestIDHeader),
-			})
+			}
+			if tid, ok := c.Locals("trace_id").(string); ok && tid != "" {
+				fields["trace_id"] = tid
+			} else if tp := c.Get("traceparent"); tp != "" {
+				parts := strings.Split(tp, "-")
+				if len(parts) >= 3 && len(parts[1]) == 32 {
+					fields["trace_id"] = parts[1]
+					fields["span_id"] = parts[2]
+				}
+			}
+			logger.Info(cfg.Message, fields)
 			return err
 		}
 	}

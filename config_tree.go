@@ -247,7 +247,7 @@ var _ = fmt.Sprint
 //
 //	// config/app.go
 //	package config
-//	import "github.com/sujit/vayu"
+//	import "github.com/oarkflow/vayu"
 //	func init() {
 //	    vayu.RegisterConfig("app", vayu.Map{
 //	        "name":  vayu.FromEnv("APP_NAME", "vayu-app"),

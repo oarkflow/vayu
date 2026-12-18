@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sujit/vayu/json"
+	"github.com/oarkflow/vayu/json"
 )
 
 // ---- LLM provider + workflow nodes ----

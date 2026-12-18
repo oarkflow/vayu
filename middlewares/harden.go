@@ -1,10 +1,11 @@
 package middlewares
 
 import (
-	"github.com/sujit/vayu"
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/oarkflow/vayu"
 )
 
 // ---- Hardened security mode ----

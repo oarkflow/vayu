@@ -6,8 +6,8 @@ import (
 	"context"
 	"net"
 
-	"github.com/sujit/vayu/protocols/coap"
-	"github.com/sujit/vayu/protocols/mqtt"
+	"github.com/oarkflow/vayu/protocols/coap"
+	"github.com/oarkflow/vayu/protocols/mqtt"
 )
 
 // MQTT and CoAP adapters live in protocols/mqtt and protocols/coap

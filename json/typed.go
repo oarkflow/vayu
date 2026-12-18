@@ -127,7 +127,7 @@ func decodeTyped(d *decoder, t reflect.Type, p unsafe.Pointer) error {
 		*(*any)(p) = val
 		return nil
 	}
-	if t.Kind() == reflect.Struct && !typeImplementsUnmarshaler(reflect.PointerTo(t)) && !typeImplementsUnmarshaler(t) {
+	if t.Kind() == reflect.Struct && !typeImplementsUnmarshaler(reflect.PointerTo(t)) && !typeImplementsUnmarshaler(t) && !typeImplementsTextUnmarshaler(reflect.PointerTo(t)) {
 		if d.pos >= len(d.data) {
 			return d.err("unexpected end of JSON input")
 		}
@@ -271,7 +271,7 @@ func NewTypedDecoder[T any](r io.Reader) *TypedDecoder[T] {
 	d := &TypedDecoder[T]{r: r, t: reflect.TypeFor[T]()}
 	if d.t == nil || (d.t.Kind() == reflect.Interface && d.t.NumMethod() == 0) {
 		d.isAny = true
-	} else if d.t.Kind() == reflect.Struct && !typeImplementsUnmarshaler(reflect.PointerTo(d.t)) && !typeImplementsUnmarshaler(d.t) {
+	} else if d.t.Kind() == reflect.Struct && !typeImplementsUnmarshaler(reflect.PointerTo(d.t)) && !typeImplementsUnmarshaler(d.t) && !typeImplementsTextUnmarshaler(reflect.PointerTo(d.t)) {
 		d.cs = getCompiledDecStruct(d.t)
 		d.isStruct = true
 	} else {
@@ -306,8 +306,23 @@ func (d *TypedDecoder[T]) trimBuffer() {
 }
 
 func (d *TypedDecoder[T]) readChunk() error {
-	if cap(d.buf) > 4096 && len(d.buf) == 0 {
-		d.buf = d.buf[:0]
+	if len(d.buf) == 0 {
+		if cap(d.buf) > 4096 {
+			d.buf = d.buf[:0]
+		}
+		var chunk [512]byte
+		n, err := d.r.Read(chunk[:])
+		if n > 0 {
+			d.buf = append(d.buf, chunk[:n]...)
+		}
+		if err != nil {
+			if err == io.EOF {
+				d.eof = true
+			} else {
+				return err
+			}
+		}
+		return nil
 	}
 	var chunk [4096]byte
 	n, err := d.r.Read(chunk[:])

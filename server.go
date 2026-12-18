@@ -81,7 +81,9 @@ func (a *App) waitShutdown() {
 	select {
 	case <-a.done:
 	case <-sig:
-		_ = a.Shutdown(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
+		_ = a.Shutdown(ctx)
+		cancel()
 	}
 }
 

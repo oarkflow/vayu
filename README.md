@@ -18,7 +18,7 @@ package main
 import (
 	"log"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func main() {
@@ -448,7 +448,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
 ## What's new in v3.9 (middlewares folder + naming cleanup)
 
 - ALL middlewares moved to `middlewares/` package
-  (`github.com/sujit/vayu/middlewares`): core, security, harden,
+  (`github.com/oarkflow/vayu/middlewares`): core, security, harden,
   resilience, rewrite/versioning, CSRF + wrappers for
   sessions/observability. Importing it enables Config{Hardened:true}.
   Usage: `app.Use(middlewares.CORS())`,
@@ -623,7 +623,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
 
 ## What's new in v2.2
 
-- **`github.com/sujit/vayu/json`** — lightweight drop-in replacement
+- **`github.com/oarkflow/vayu/json`** — lightweight drop-in replacement
   for `encoding/json` (Marshal/Unmarshal/MarshalIndent/Valid/Compact/
   Indent/HTMLEscape/Encoder/Decoder/RawMessage/Number/Marshaler/
   Unmarshaler + stdlib error types), ~1,700 lines, zero dependencies.

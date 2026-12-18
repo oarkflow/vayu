@@ -131,7 +131,7 @@ func (cs *compiledDecStruct) find(key string) *decField {
 }
 
 func compileDecoder(t reflect.Type) decFunc {
-	if typeImplementsUnmarshaler(reflect.PointerTo(t)) || typeImplementsUnmarshaler(t) {
+	if typeImplementsUnmarshaler(reflect.PointerTo(t)) || typeImplementsUnmarshaler(t) || typeImplementsTextUnmarshaler(reflect.PointerTo(t)) {
 		return func(d *decoder, p unsafe.Pointer) error {
 			rv := reflect.NewAt(t, p).Elem()
 			return d.value(rv)

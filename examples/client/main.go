@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func main() {

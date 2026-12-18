@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func okHandler(c vayu.Ctx) error { return c.SendString("ok") }

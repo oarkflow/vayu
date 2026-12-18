@@ -2,10 +2,11 @@ package middlewares
 
 import (
 	"fmt"
-	"github.com/sujit/vayu"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/oarkflow/vayu"
 )
 
 // ---- vayu.Route rewrite + important middlewares ----

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vayu WASM Anti-MITM Security Console</title>
+  <style>
+    :root { color-scheme: dark light; font-family: system-ui, -apple-system, sans-serif; }
+    body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    .card { border: 1px solid #4444; border-radius: 10px; padding: 1rem 1.25rem; margin-bottom: 1rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0; }
+    button { padding: 0.5rem 0.9rem; border-radius: 6px; border: 1px solid #6666; cursor: pointer; font-weight: 600; }
+    input { padding: 0.45rem 0.6rem; border-radius: 6px; border: 1px solid #6666; }
+    pre { background: #1113; padding: 0.75rem; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; }
+    .badge { display: inline-block; padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; background: #16a34a33; }
+  </style>
+</head>
+<body>
+  <h1>Vayu WASM Anti-MITM Security <span id="wasm-status" class="badge">Loading WASM...</span></h1>
+  <p>Requests to <code>/api/orders</code> are encrypted and signed inside <code>/security.wasm</code>. The Vayu server verifies the WASM signature, enforces anti-replay nonces, decrypts in its own WASM sandbox, and signs + encrypts the response back.</p>
+
+  <div class="card">
+    <h2>Encrypted &amp; Signed WASM API (POST /api/orders)</h2>
+    <div class="row">
+      <input id="item" value="keyboard" placeholder="Item">
+      <input id="amount" type="number" value="149.5" step="0.5" placeholder="Amount">
+      <button id="btn-api-order">Send WASM Encrypted Order (200)</button>
+      <button id="btn-mitm">Simulate MITM Tamper (401)</button>
+      <button id="btn-replay">Simulate Replay Attack (409)</button>
+      <button id="btn-unauth">Send Raw Unattested Fetch (401)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>WASM Policy &amp; BuiltinWAF Checks</h2>
+    <div class="row">
+      <button id="btn-delete-server">DELETE /orders/1 (Server WASM 403)</button>
+      <button id="btn-leak">GET /leak (Server WASM Response Guard 403)</button>
+      <button id="btn-waf">GET /files/../etc/passwd (BuiltinWAF 403)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Secured Exchange Log</h2>
+    <pre id="output">Ready.</pre>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -2,6 +2,7 @@ package json
 
 import (
 	"bytes"
+	"encoding"
 	"errors"
 	"fmt"
 	"reflect"
@@ -54,7 +55,7 @@ func unmarshalOptions(data []byte, v any, useNumber, disallowUnknown bool) error
 	d := decoder{data: data, useNumber: useNumber, disallowUnknown: disallowUnknown}
 	d.skipWS()
 	elem := rv.Elem()
-	if elem.Kind() == reflect.Struct && !typeImplementsUnmarshaler(rv.Type()) && !typeImplementsUnmarshaler(elem.Type()) {
+	if elem.Kind() == reflect.Struct && !typeImplementsUnmarshaler(rv.Type()) && !typeImplementsUnmarshaler(elem.Type()) && !typeImplementsTextUnmarshaler(rv.Type()) {
 		if d.pos < len(d.data) {
 			if d.data[d.pos] == 'n' {
 				if err := d.literal("null"); err != nil {
@@ -95,6 +96,18 @@ type decoder struct {
 	pos             int
 	useNumber       bool
 	disallowUnknown bool
+}
+
+var textUnmarshalerType = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
+var textUnmarshalerCache sync.Map // reflect.Type -> bool
+
+func typeImplementsTextUnmarshaler(t reflect.Type) bool {
+	if cached, ok := textUnmarshalerCache.Load(t); ok {
+		return cached.(bool)
+	}
+	implements := t.Implements(textUnmarshalerType)
+	actual, _ := textUnmarshalerCache.LoadOrStore(t, implements)
+	return actual.(bool)
 }
 
 var unmarshalerType = reflect.TypeOf((*Unmarshaler)(nil)).Elem()
@@ -140,6 +153,21 @@ func (d *decoder) value(v reflect.Value) error {
 			raw := d.data[start:end]
 			d.pos = end
 			return u.UnmarshalJSON(raw)
+		}
+	}
+	if v.CanAddr() && typeImplementsTextUnmarshaler(v.Addr().Type()) {
+		if tu, ok := v.Addr().Interface().(encoding.TextUnmarshaler); ok {
+			if d.data[d.pos] == 'n' {
+				return d.literal("null")
+			}
+			if d.data[d.pos] != '"' {
+				return &UnmarshalTypeError{Value: valueKindName(d.data[d.pos]), Type: v.Type(), Offset: int64(d.pos)}
+			}
+			s, err := d.string()
+			if err != nil {
+				return err
+			}
+			return tu.UnmarshalText([]byte(s))
 		}
 	}
 	switch c := d.data[d.pos]; c {

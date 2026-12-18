@@ -1,6 +1,6 @@
 package vayu
 
-import "github.com/sujit/vayu/codecs"
+import "github.com/oarkflow/vayu/codecs"
 
 // Codec types live in the codecs subpackage (kernel-adjacent,
 // importable by adapters/plugins without cycles); these aliases

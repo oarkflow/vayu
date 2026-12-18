@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func TestExampleClientSmoke(t *testing.T) {

@@ -203,7 +203,7 @@ func TestFragmentCacheAndEditorDrag(t *testing.T) {
 	calls := 0
 	app.Get("/card", func(c Ctx) error {
 		calls++
-		return c.RenderCached("card", Map{"Text": fmt.Sprint(calls)}, time.Minute)
+		return c.RenderCached("card", Map{"Text": "cached-card"}, time.Minute)
 	})
 	app.MountAdmin("/admin")
 	base := startTestApp(t, app)

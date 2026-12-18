@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 // Configure reads middleware defaults from the app config tree

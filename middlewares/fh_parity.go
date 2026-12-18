@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 // Bulkhead: isolated concurrency pool per route group.

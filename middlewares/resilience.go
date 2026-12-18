@@ -2,13 +2,14 @@ package middlewares
 
 import (
 	"fmt"
-	"github.com/sujit/vayu"
 	"math/rand"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/oarkflow/vayu"
 )
 
 // ---- SBOM ----
@@ -22,7 +23,7 @@ func SBOM(a *vayu.App) vayu.Map {
 			"type": "application", "name": a.AppName(), "version": vayu.Version,
 		}},
 		"components": []vayu.Map{
-			{"type": "library", "name": "github.com/sujit/vayu", "version": vayu.Version},
+			{"type": "library", "name": "github.com/oarkflow/vayu", "version": vayu.Version},
 			{"type": "library", "name": "go", "version": runtime.Version()},
 		},
 		"dependencies": []vayu.Map{},

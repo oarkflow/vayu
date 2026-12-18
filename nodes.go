@@ -7,7 +7,6 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
-	"github.com/sujit/vayu/json"
 	"net/smtp"
 	"net/url"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Extended built-in workflow nodes (n8n-style library). Config keys are

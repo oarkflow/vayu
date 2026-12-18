@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/sujit/vayu"
-	"github.com/sujit/vayu/middlewares"
+	"github.com/oarkflow/vayu"
+	"github.com/oarkflow/vayu/middlewares"
 
-	_ "github.com/sujit/vayu/examples/env/config" // config/app.go, database.go, cache.go, ...
+	_ "github.com/oarkflow/vayu/examples/env/config" // config/app.go, database.go, cache.go, ...
 )
 
 func main() {

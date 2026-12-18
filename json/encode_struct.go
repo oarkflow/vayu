@@ -1,6 +1,7 @@
 package json
 
 import (
+	"encoding"
 	"errors"
 	"math"
 	"reflect"
@@ -217,6 +218,7 @@ func compileIsEmpty(t reflect.Type) isEmptyFunc {
 }
 
 var (
+	appenderType = reflect.TypeOf((*Appender)(nil)).Elem()
 	mapStringAnyType    = reflect.TypeOf((map[string]any)(nil))
 	mapStringStringType = reflect.TypeOf((map[string]string)(nil))
 	sliceStringType     = reflect.TypeOf(([]string)(nil))
@@ -249,6 +251,20 @@ func compileEncoder(t reflect.Type) encFunc {
 			return append(buf, s...), nil
 		}
 	}
+	if t.Implements(appenderType) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			rv := reflect.NewAt(t, p).Elem()
+			if t.Kind() == reflect.Pointer && rv.IsNil() {
+				return append(buf, "null"...), nil
+			}
+			a := rv.Interface().(Appender)
+			out, err := a.AppendJSON(buf)
+			if err != nil {
+				return buf, &MarshalerError{Type: t, Err: err}
+			}
+			return out, nil
+		}
+	}
 	if typeImplementsMarshaler(t) {
 		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
@@ -264,6 +280,20 @@ func compileEncoder(t reflect.Type) encFunc {
 				return buf, &MarshalerError{Type: t, Err: errors.New("unexpected end of JSON input")}
 			}
 			return append(buf, b...), nil
+		}
+	}
+	if typeImplementsTextMarshaler(t) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			rv := reflect.NewAt(t, p).Elem()
+			if t.Kind() == reflect.Pointer && rv.IsNil() {
+				return append(buf, "null"...), nil
+			}
+			tm := rv.Interface().(encoding.TextMarshaler)
+			b, err := tm.MarshalText()
+			if err != nil {
+				return buf, &MarshalerError{Type: t, Err: err}
+			}
+			return appendStringBytes(buf, b, escapeHTML), nil
 		}
 	}
 	switch t.Kind() {

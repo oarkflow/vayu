@@ -1,6 +1,6 @@
 package codecs
 
-import "github.com/sujit/vayu/json"
+import "github.com/oarkflow/vayu/json"
 
 func toAnyViaJSON(v any) (any, error) {
 	b, err := json.Marshal(v)

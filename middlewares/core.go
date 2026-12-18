@@ -11,15 +11,18 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"github.com/sujit/vayu"
-	"github.com/sujit/vayu/json"
+	"io"
 	"log"
 	"math"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/oarkflow/vayu"
+	"github.com/oarkflow/vayu/json"
 )
 
 // Logger logs method, path, status, duration.
@@ -220,6 +223,13 @@ func Compress(opts ...CompressOption) vayu.Middleware {
 	if encoding == "" {
 		encoding = "gzip"
 	}
+	level := cfg.Level
+	gzPool := &sync.Pool{
+		New: func() any {
+			gz, _ := gzip.NewWriterLevel(io.Discard, level)
+			return gz
+		},
+	}
 	return func(next vayu.Handler) vayu.Handler {
 		return func(c vayu.Ctx) error {
 			if cfg.skipped(c) {
@@ -249,9 +259,12 @@ func Compress(opts ...CompressOption) vayu.Middleware {
 				return nil
 			}
 			var buf bytes.Buffer
-			gz, _ := gzip.NewWriterLevel(&buf, cfg.Level)
+			gz := gzPool.Get().(*gzip.Writer)
+			gz.Reset(&buf)
 			_, _ = gz.Write(cc.ResponseBody())
 			_ = gz.Close()
+			gz.Reset(io.Discard)
+			gzPool.Put(gz)
 			cc.SetResponseBody(buf.Bytes())
 			c.Set("Content-Encoding", encoding)
 			c.Append("Vary", acceptHeader)
@@ -482,6 +495,75 @@ func AuthFuncWithConfig(cfg AuthFuncConfig, opts ...AuthFuncOption) vayu.Middlew
 	}
 }
 
+type timeoutCtx struct {
+	vayu.Ctx
+	mu        sync.Mutex
+	committed atomic.Bool
+}
+
+func (tc *timeoutCtx) commit() {
+	tc.mu.Lock()
+	tc.committed.Store(true)
+	tc.mu.Unlock()
+}
+
+func (tc *timeoutCtx) Status(code int) vayu.Ctx {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !tc.committed.Load() {
+		tc.Ctx.Status(code)
+	}
+	return tc
+}
+func (tc *timeoutCtx) Set(k, v string) vayu.Ctx {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !tc.committed.Load() {
+		tc.Ctx.Set(k, v)
+	}
+	return tc
+}
+func (tc *timeoutCtx) Append(k, v string) vayu.Ctx {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !tc.committed.Load() {
+		tc.Ctx.Append(k, v)
+	}
+	return tc
+}
+func (tc *timeoutCtx) SendString(s string) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.committed.Load() {
+		return nil
+	}
+	return tc.Ctx.SendString(s)
+}
+func (tc *timeoutCtx) SendBytes(b []byte) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.committed.Load() {
+		return nil
+	}
+	return tc.Ctx.SendBytes(b)
+}
+func (tc *timeoutCtx) JSON(v any) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.committed.Load() {
+		return nil
+	}
+	return tc.Ctx.JSON(v)
+}
+func (tc *timeoutCtx) JSONMap(m vayu.Map) error {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.committed.Load() {
+		return nil
+	}
+	return tc.Ctx.JSONMap(m)
+}
+
 // Timeout bounds handler execution via context cancellation. Handlers
 // should observe c.Context().Done().
 func Timeout(d time.Duration, opts ...TimeoutOption) vayu.Middleware {
@@ -495,16 +577,17 @@ func Timeout(d time.Duration, opts ...TimeoutOption) vayu.Middleware {
 			if cfg.skipped(c) {
 				return next(c)
 			}
-			cc := c
-			ctx, cancel := context.WithTimeout(cc.Context(), d)
+			ctx, cancel := context.WithTimeout(c.Context(), d)
 			defer cancel()
-			cc.SetRequestContext(ctx)
+			c.SetRequestContext(ctx)
+			tc := &timeoutCtx{Ctx: c}
 			done := make(chan error, 1)
-			go func() { done <- next(c) }()
+			go func() { done <- next(tc) }()
 			select {
 			case err := <-done:
 				return err
 			case <-ctx.Done():
+				tc.commit()
 				status := cfg.Status
 				if status == 0 {
 					status = 504

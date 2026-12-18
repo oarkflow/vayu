@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sujit/vayu/protocols/coap"
-	"github.com/sujit/vayu/protocols/mqtt"
+	"github.com/oarkflow/vayu/protocols/coap"
+	"github.com/oarkflow/vayu/protocols/mqtt"
 )
 
 func mqttClientConn(t *testing.T, addr, id string) (net.Conn, *bufio.Reader) {

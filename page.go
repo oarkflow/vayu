@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sujit/vayu/json"
+	"github.com/oarkflow/vayu/json"
 )
 
 // pageEngine renders html/templates (auto-escaping on).

@@ -38,7 +38,9 @@ type RequestContext interface {
 	QueryInt(key string, def int) int
 	Get(key string) string
 	Headers() map[string][]string
+	SetRequestHeader(k, v string)
 	Body() []byte
+	SetBody(b []byte)
 	JSONData() any
 	BindJSON(v any) error
 	FormValue(key string) string

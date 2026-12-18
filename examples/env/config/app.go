@@ -4,7 +4,7 @@
 //	import _ "myapp/config"
 package config
 
-import "github.com/sujit/vayu"
+import "github.com/oarkflow/vayu"
 
 func init() {
 	vayu.RegisterConfig("app", vayu.Map{

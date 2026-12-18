@@ -15,7 +15,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sujit/vayu/json"
+	"github.com/oarkflow/vayu/json"
 )
 
 // Codec encodes/decodes one content type.

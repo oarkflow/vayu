@@ -2,11 +2,12 @@ package vayu
 
 import (
 	"bufio"
-	"github.com/sujit/vayu/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Durable execution journal: append-only JSONL log of workflow execution

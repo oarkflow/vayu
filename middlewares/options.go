@@ -1,6 +1,6 @@
 package middlewares
 
-import "github.com/sujit/vayu"
+import "github.com/oarkflow/vayu"
 
 // BaseConfig is shared by every middleware config.
 type BaseConfig struct {

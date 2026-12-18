@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sujit/vayu/codecs"
-	"github.com/sujit/vayu/kernel"
+	"github.com/oarkflow/vayu/codecs"
+	"github.com/oarkflow/vayu/kernel"
 )
 
 // ---- Canonical Exchange kernel surface (v7 architecture) ----

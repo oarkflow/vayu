@@ -9,8 +9,8 @@ import (
 	"net"
 	"time"
 
-	"github.com/sujit/vayu/protocols/coap"
-	"github.com/sujit/vayu/protocols/dtls"
+	"github.com/oarkflow/vayu/protocols/coap"
+	"github.com/oarkflow/vayu/protocols/dtls"
 )
 
 // DTLSConfig is the DTLS 1.2 PSK configuration (protocols/dtls).

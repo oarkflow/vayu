@@ -5,7 +5,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 func main() {

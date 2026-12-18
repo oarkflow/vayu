@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sujit/vayu/json"
+	"github.com/oarkflow/vayu/json"
 )
 
 const maxHTTPResponseBytes = 32 << 20

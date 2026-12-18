@@ -6,8 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"github.com/sujit/vayu/json"
 	"strings"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Enhanced HTTP request node: auth types + pagination.

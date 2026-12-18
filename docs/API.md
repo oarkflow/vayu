@@ -1,6 +1,6 @@
 # Vayu API reference (summary)
 
-Full docs: `go doc github.com/sujit/vayu`. Architecture: docs/ARCHITECTURE.md.
+Full docs: `go doc github.com/oarkflow/vayu`. Architecture: docs/ARCHITECTURE.md.
 Status/limits: docs/STATUS.md. Benchmarks: docs/BENCHMARKS.md.
 
 ## App
@@ -74,7 +74,7 @@ inside filter/map.
 
 ## Middleware (v4.6.0)
 
-All in `github.com/sujit/vayu/middlewares` unless noted. Every
+All in `github.com/oarkflow/vayu/middlewares` unless noted. Every
 middleware takes a config struct and/or functional options and honors
 Skip / Enabled(false) / ErrorHandler:
 

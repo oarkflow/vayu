@@ -7,7 +7,7 @@ package middlewares
 import (
 	"sync"
 
-	"github.com/sujit/vayu"
+	"github.com/oarkflow/vayu"
 )
 
 var (

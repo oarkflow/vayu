@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sujit/vayu/json"
+	"github.com/oarkflow/vayu/json"
 )
 
 // ---- Dependency injection ----

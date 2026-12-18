@@ -1,11 +1,12 @@
 package vayu
 
 import (
-	"github.com/sujit/vayu/json"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // File/env configuration for deployments.

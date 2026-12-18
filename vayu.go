@@ -7,7 +7,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"github.com/sujit/vayu/json"
 	"io"
 	"net"
 	"net/url"
@@ -16,7 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Protocols is a bitmask of enabled protocols.
@@ -51,23 +53,27 @@ type Config struct {
 	WriteTimeout              time.Duration
 	IdleTimeout               time.Duration
 	ShutdownGrace             time.Duration
-	ServerHeader              string // default "Vayu"; set "-" to omit
-	AltSvc                    string // optional Alt-Svc header value
-	QUICRetry                 bool   // require Retry address validation for HTTP/3
-	QUICMaxEarlyData          int    // >0 enables 0-RTT session tickets
-	QPACKCapacity             int    // QPACK dynamic table capacity (0 = static only)
-	MaxConns                  int    // max concurrent TCP connections (0 = unlimited)
-	HTTP2MaxConcurrentStreams int    // max concurrent HTTP/2 streams per connection (default 250)
-	StreamRequestBody         bool   // dispatch after headers; handler streams via BodyReader()
-	OCSPStaple                []byte // DER OCSP response stapled to TLS cert
-	ECHKeys                   []byte // ECH config list
-	ECHPrivateKey             []byte // ECH private key (DER)
-	Cells                     int    // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
-	Transport                 string // extensible transport name (RegisterTransport); empty = platform default
-	Reactor                   string // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
-	ReactorInline             bool   // run handlers on reactor goroutine (fast, handlers must not block)
-	CaseSensitive             bool   // routing case sensitivity (default true paths, methods always)
-	StrictRouting             bool   // trailing slash strict (default: /a == /a/)
+	ServerHeader              string        // default "Vayu"; set "-" to omit
+	AltSvc                    string        // optional Alt-Svc header value
+	QUICRetry                 bool          // require Retry address validation for HTTP/3
+	QUICMaxEarlyData          int           // >0 enables 0-RTT session tickets
+	QPACKCapacity             int           // QPACK dynamic table capacity (0 = static only)
+	MaxConns                  int           // max concurrent TCP connections (0 = unlimited)
+	MaxInFlight               int64         // max concurrent in-flight requests (0 = unlimited)
+	MaxGoroutines             int           // max goroutines before 503 load shedding (0 = unlimited)
+	MaxHeapBytes              uint64        // max HeapAlloc bytes before 503 load shedding (0 = unlimited)
+	ResourceCheckInterval     time.Duration // sampling window for goroutines/heap (default 250ms)
+	HTTP2MaxConcurrentStreams int           // max concurrent HTTP/2 streams per connection (default 250)
+	StreamRequestBody         bool          // dispatch after headers; handler streams via BodyReader()
+	OCSPStaple                []byte        // DER OCSP response stapled to TLS cert
+	ECHKeys                   []byte        // ECH config list
+	ECHPrivateKey             []byte        // ECH private key (DER)
+	Cells                     int           // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Transport                 string        // extensible transport name (RegisterTransport); empty = platform default
+	Reactor                   string        // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
+	ReactorInline             bool          // run handlers on reactor goroutine (fast, handlers must not block)
+	CaseSensitive             bool          // routing case sensitivity (default true paths, methods always)
+	StrictRouting             bool          // trailing slash strict (default: /a == /a/)
 	ErrorHandler              func(c Ctx, err error) error
 	DisableDate               bool
 	Banner                    string // custom startup banner (empty = default)
@@ -165,7 +171,13 @@ type App struct {
 	pubsub             PubSub
 	mailer             Mailer
 	errorHandlers      []ErrorHandlerFunc
+	errorOpts          ErrorOptions
+	hasErrorOpts       bool
 	structuredLogger   *StructuredLogger
+	customLogger       Logger
+	inFlightReqs       atomic.Int64
+	lastResSample      atomic.Pointer[resourceSample]
+	resSampleMu        sync.Mutex
 	metricsReg         *Metrics
 	spanTracer         *SpanTracer
 	schemas            map[string]routeSchema
@@ -264,9 +276,67 @@ func (a *App) chain(h Handler, extra []Middleware) Handler {
 	return h
 }
 
+type resourceSample struct {
+	at         time.Time
+	goroutines int
+	heapAlloc  uint64
+}
+
+func (a *App) checkResourceLimits() error {
+	if a.cfg.MaxInFlight > 0 {
+		if a.inFlightReqs.Load() >= a.cfg.MaxInFlight {
+			return Err(503, "server busy: max in-flight requests reached")
+		}
+	}
+	if a.cfg.MaxGoroutines <= 0 && a.cfg.MaxHeapBytes == 0 {
+		return nil
+	}
+	interval := a.cfg.ResourceCheckInterval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	now := time.Now()
+	s := a.lastResSample.Load()
+	if s == nil || now.Sub(s.at) >= interval {
+		if a.resSampleMu.TryLock() {
+			var next resourceSample
+			next.at = time.Now()
+			if a.cfg.MaxGoroutines > 0 {
+				next.goroutines = runtime.NumGoroutine()
+			}
+			if a.cfg.MaxHeapBytes > 0 {
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				next.heapAlloc = ms.HeapAlloc
+			}
+			a.lastResSample.Store(&next)
+			s = &next
+			a.resSampleMu.Unlock()
+		}
+	}
+	if s != nil {
+		if a.cfg.MaxGoroutines > 0 && s.goroutines > a.cfg.MaxGoroutines {
+			return Err(503, "server busy: goroutine limit reached")
+		}
+		if a.cfg.MaxHeapBytes > 0 && s.heapAlloc > a.cfg.MaxHeapBytes {
+			return Err(503, "server busy: heap limit reached")
+		}
+	}
+	return nil
+}
+
 // dispatch routes a context and runs the handler chain. It is the single
 // entry point shared by HTTP/1.1, HTTP/2, and tests.
 func (a *App) dispatch(c *ctx) {
+	if a.cfg.MaxInFlight > 0 || a.cfg.MaxGoroutines > 0 || a.cfg.MaxHeapBytes > 0 {
+		if err := a.checkResourceLimits(); err != nil {
+			c.Set("Retry-After", "1")
+			a.fail(c, err)
+			return
+		}
+	}
+	a.inFlightReqs.Add(1)
+	defer a.inFlightReqs.Add(-1)
 	if len(a.hooks.OnRequest) > 0 || len(a.hooks.OnResponse) > 0 {
 		start := time.Now()
 		for _, fn := range a.hooks.OnRequest {
@@ -392,8 +462,62 @@ func (a *App) fail(c *ctx, err error) {
 // Addr returns the address the main listener is bound to (after Start).
 func (a *App) Addr() string { return a.addr }
 
-// Shutdown gracefully stops listeners and drains connections.
+// InFlight returns the number of currently executing requests.
+func (a *App) InFlight() int64 { return a.inFlightReqs.Load() }
+
+// IsShuttingDown reports whether Shutdown has been initiated.
+func (a *App) IsShuttingDown() bool { return a.isClosing() }
+
+// OnStartup registers a callback invoked before listeners start.
+func (a *App) OnStartup(fn func(*App)) *App {
+	a.mu.Lock()
+	a.hooks.OnStartup = append(a.hooks.OnStartup, fn)
+	a.mu.Unlock()
+	return a
+}
+
+// OnReady registers a callback invoked once listeners are bound and ready.
+func (a *App) OnReady(fn func(*App)) *App {
+	a.mu.Lock()
+	a.hooks.OnReady = append(a.hooks.OnReady, fn)
+	a.mu.Unlock()
+	return a
+}
+
+// OnShutdown registers a callback invoked when Shutdown begins.
+func (a *App) OnShutdown(fn func(*App)) *App {
+	a.mu.Lock()
+	a.hooks.OnShutdownStart = append(a.hooks.OnShutdownStart, fn)
+	a.mu.Unlock()
+	return a
+}
+
+// OnShutdownComplete registers a callback invoked after listeners, connections, and cleanups drain.
+func (a *App) OnShutdownComplete(fn func(*App)) *App {
+	a.mu.Lock()
+	a.hooks.OnShutdownComplete = append(a.hooks.OnShutdownComplete, fn)
+	a.mu.Unlock()
+	return a
+}
+
+// Shutdown gracefully stops listeners, waits for in-flight requests to drain up to ctx (or ShutdownGrace),
+// closes remaining idle keep-alive connections, and runs registered cleanups and lifecycle hooks.
 func (a *App) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
+		defer cancel()
+	}
+	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closing = true
+	close(a.done)
+	lns := append([]net.Listener(nil), a.listeners...)
+	a.mu.Unlock()
+
 	defer a.shutdownExtensions()
 	for _, fn := range a.hooks.OnShutdownStart {
 		fn(a)
@@ -405,29 +529,46 @@ func (a *App) Shutdown(ctx context.Context) error {
 			fn(a)
 		}
 	}()
-	a.mu.Lock()
-	if !a.closing {
-		close(a.done)
-	}
-	a.closing = true
-	lns := a.listeners
-	a.mu.Unlock()
+
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
-	done := make(chan struct{})
-	go func() { a.conns.Wait(); close(done) }()
-	// Brief drain window, then force-close remaining (idle keep-alive) conns.
-	select {
-	case <-done:
-		return nil
-	case <-time.After(150 * time.Millisecond):
+
+	// Wait for active in-flight handlers to finish before closing keep-alive connections.
+	if a.inFlightReqs.Load() > 0 {
+		ticker := time.NewTicker(5 * time.Millisecond)
+		for a.inFlightReqs.Load() > 0 {
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				goto forceClose
+			case <-ticker.C:
+			}
+		}
+		ticker.Stop()
 	}
+
+	// Brief window for idle keep-alive connections to finish naturally.
+	{
+		done := make(chan struct{})
+		go func() { a.conns.Wait(); close(done) }()
+		select {
+		case <-done:
+			return nil
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+
+forceClose:
 	a.mu.Lock()
 	for conn := range a.active {
 		_ = conn.Close()
 	}
 	a.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() { a.conns.Wait(); close(done) }()
 	select {
 	case <-done:
 		return nil
@@ -518,7 +659,7 @@ func getCtx(app *App) *ctx {
 }
 
 func putCtx(c *ctx) {
-	if c.streaming || c.ws != nil {
+	if c.streaming || c.ws != nil || (c.reqCtx != nil && c.reqCtx.Err() == context.DeadlineExceeded) {
 		return
 	}
 	mu := c.stateMu
@@ -729,6 +870,20 @@ func (c *ctx) Body() []byte {
 		c.bodyReader = nil
 	}
 	return c.body
+}
+
+// SetBody replaces the request body.
+func (c *ctx) SetBody(b []byte) {
+	c.body = b
+	c.bodyReader = nil
+}
+
+// SetRequestHeader sets a request header (stored lowercased for Get).
+func (c *ctx) SetRequestHeader(k, v string) {
+	if c.headers == nil {
+		c.headers = map[string][]string{}
+	}
+	c.headers[strings.ToLower(k)] = []string{v}
 }
 
 // BindJSON decodes the JSON body into v.
@@ -1056,7 +1211,7 @@ func (c *ctx) HasResponseHeader(k string) bool {
 // CacheableResponse reports whether middleware may safely cache this response
 // using only its body and content type.
 func (c *ctx) CacheableResponse() bool {
-	return c.status == http.StatusOK && !c.streaming && len(c.respHeader) == 0
+	return c.status == 200 && !c.streaming && len(c.respHeader) == 0
 }
 func (c *ctx) MaterializeBody()                      { c.materializeBody() }
 func (c *ctx) SetRequestContext(ctx context.Context) { c.reqCtx = ctx }

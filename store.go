@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sujit/vayu/stores"
+	"github.com/oarkflow/vayu/stores"
 )
 
 // Store types live in the stores subpackage; aliases keep the

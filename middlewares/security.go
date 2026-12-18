@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
-	"github.com/sujit/vayu"
 	"html"
 	"net"
 	"net/url"
@@ -19,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oarkflow/vayu"
 )
 
 // ---- Security framework (zero-dependency) ----

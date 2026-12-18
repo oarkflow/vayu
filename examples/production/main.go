@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sujit/vayu"
-	"github.com/sujit/vayu/middlewares"
+	"github.com/oarkflow/vayu"
+	"github.com/oarkflow/vayu/middlewares"
 )
 
 func main() {

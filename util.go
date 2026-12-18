@@ -1,11 +1,12 @@
 package vayu
 
 import (
-	"github.com/sujit/vayu/json"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 func sleepMs(ms int) { time.Sleep(time.Duration(ms) * time.Millisecond) }
