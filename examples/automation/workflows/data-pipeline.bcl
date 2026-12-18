@@ -1,0 +1,68 @@
+workflow "data-pipeline" {
+  title "Data pipeline"
+  description "data.range, limit, reverse, zip and data.omit."
+  sample {}
+  expect "\"safeUser\":{\"id\":1,\"name\":\"Ada\"}"
+
+  trigger "http.route" { method "POST" path "/api/wf/data-pipeline" }
+
+  node "r" {
+    type "data.range"
+    config {
+      start 1
+      end 11
+      to "nums"
+    }
+  }
+  node "lim" {
+    type "data.limit"
+    config {
+      from "nums"
+      offset 2
+      count 6
+      to "window"
+    }
+  }
+  node "rev" {
+    type "data.reverse"
+    config {
+      from "window"
+      to "reversed"
+    }
+  }
+  node "zip" {
+    type "data.zip"
+    config {
+      from "window"
+      with "reversed"
+      to "pairs"
+    }
+  }
+  node "obj" {
+    type "data.set"
+    config {
+      user { id 1 name "Ada" password "x" }
+    }
+  }
+  node "safe" {
+    type "data.omit"
+    config {
+      from "user"
+      fields ["password"]
+      to "safeUser"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "r-lim" { from "r" to "lim" }
+  edge "lim-rev" { from "lim" to "rev" }
+  edge "rev-zip" { from "rev" to "zip" }
+  edge "zip-obj" { from "zip" to "obj" }
+  edge "obj-safe" { from "obj" to "safe" }
+  edge "safe-respond" { from "safe" to "respond" }
+}

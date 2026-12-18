@@ -1,0 +1,32 @@
+workflow "continue-on-error" {
+  title "Continue on error"
+  description "on_error=continue keeps the run going after a failing node."
+  sample {}
+  expect "\"continued\":true"
+
+  trigger "http.route" { method "POST" path "/api/wf/continue-on-error" }
+
+  node "boom" {
+    type "logic.error"
+    on_error "continue"
+    config {
+      message "expected failure"
+      status 418
+    }
+  }
+  node "after" {
+    type "data.set"
+    config {
+      continued true
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "boom-after" { from "boom" to "after" }
+  edge "after-respond" { from "after" to "respond" }
+}

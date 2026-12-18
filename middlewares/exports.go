@@ -1091,6 +1091,9 @@ func RequestDedup(ttl time.Duration) vayu.Middleware { return dedup.New(ttl) }
 func Policy(eval func(c vayu.Ctx) (allow bool, reason string)) vayu.Middleware {
 	return policy.New(eval)
 }
+func PolicyRule(rule string, message ...string) vayu.Middleware {
+	return policy.Rule(rule, message...)
+}
 func AcceptQuery(param ...string) vayu.Middleware { return acceptquery.New(param...) }
 func Privacy() vayu.Middleware                    { return privacy.New() }
 

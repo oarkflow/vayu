@@ -220,7 +220,7 @@ func TestFragmentCacheAndEditorDrag(t *testing.T) {
 		t.Fatal("fragment invalidation failed")
 	}
 	_, editor, _ := doReq(t, "GET", base+"/admin/ui", "", nil)
-	for _, want := range []string{"data-node", "addNode", "Save workflow", "drag"} {
+	for _, want := range []string{"data-node", "addNode", "id=\"b-save\"", "dragstart"} {
 		if !strings.Contains(editor, want) {
 			t.Fatalf("editor missing %q", want)
 		}

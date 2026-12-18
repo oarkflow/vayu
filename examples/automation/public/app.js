@@ -36,5 +36,301 @@
 
   document.getElementById("emit-report-btn").addEventListener("click", () => post("/api/events/report"));
   document.getElementById("refresh-btn").addEventListener("click", refresh);
+
+  if (typeof EventSource !== "undefined") {
+    const es = new EventSource("/events/stream");
+    ["order.completed", "report.ready"].forEach((ev) => {
+      es.addEventListener(ev, () => refresh());
+    });
+  }
+
   refresh();
+})();
+
+// ---- Graph workflows panel ----
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const list = $("wf-list");
+  if (!list) return;
+  const state = { catalog: [], current: null, lastBody: {}, results: {} };
+  const NS = "http://www.w3.org/2000/svg";
+
+  async function api(url, opts) {
+    const res = await fetch(url, opts);
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+    return { status: res.status, data, text };
+  }
+
+  function el(name, attrs, text) {
+    const n = document.createElementNS(NS, name);
+    for (const k in attrs || {}) n.setAttribute(k, attrs[k]);
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  // Layered left-to-right layout: column = longest path from a source.
+  function layout(wf) {
+    const level = {};
+    const incoming = {};
+    wf.nodes.forEach((n) => { level[n.name] = 0; incoming[n.name] = []; });
+    (wf.edges || []).forEach((e) => incoming[e.to].push(e.from));
+    for (let i = 0; i < wf.nodes.length; i++) {
+      (wf.edges || []).forEach((e) => { level[e.to] = Math.max(level[e.to], level[e.from] + 1); });
+    }
+    const cols = {};
+    wf.nodes.forEach((n) => { (cols[level[n.name]] = cols[level[n.name]] || []).push(n); });
+    const W = 150, H = 40, GX = 60, GY = 22, pos = {};
+    let maxRows = 0;
+    Object.keys(cols).forEach((c) => {
+      maxRows = Math.max(maxRows, cols[c].length);
+      cols[c].forEach((n, r) => { pos[n.name] = { x: 16 + c * (W + GX), y: 16 + r * (H + GY) }; });
+    });
+    const width = 32 + (Object.keys(cols).length) * (W + GX) - GX;
+    const height = 32 + maxRows * (H + GY) - GY;
+    return { pos, W, H, width, height };
+  }
+
+  function drawGraph(wf, steps) {
+    const svg = $("wf-graph");
+    svg.replaceChildren();
+    const L = layout(wf);
+    svg.setAttribute("viewBox", `0 0 ${L.width} ${L.height}`);
+    svg.setAttribute("width", L.width);
+    svg.setAttribute("height", L.height);
+    const defs = el("defs");
+    const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto" });
+    marker.appendChild(el("path", { d: "M0,0 L10,5 L0,10 z", fill: "#5b6b99" }));
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+    (wf.edges || []).forEach((e) => {
+      const a = L.pos[e.from], b = L.pos[e.to];
+      const x1 = a.x + L.W, y1 = a.y + L.H / 2, x2 = b.x, y2 = b.y + L.H / 2;
+      const mx = (x1 + x2) / 2;
+      svg.appendChild(el("path", { class: "edge", d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`, "marker-end": "url(#arrow)" }));
+      if (e.port && e.port !== "main") svg.appendChild(el("text", { class: "elabel", x: mx - 12, y: (y1 + y2) / 2 - 3 }, e.port));
+    });
+    const status = {};
+    (steps || []).forEach((s) => { if (s.status === "skipped") { if (!status[s.name]) status[s.name] = "skip"; return; } status[s.name] = s.status === "failed" ? "fail" : (status[s.name] === "fail" ? "fail" : "ok"); });
+    wf.nodes.forEach((n) => {
+      const p = L.pos[n.name];
+      const cls = steps ? (status[n.name] || "skip") : "";
+      const g = el("g", { class: "node " + cls, transform: `translate(${p.x},${p.y})` });
+      g.appendChild(el("rect", { width: L.W, height: L.H, rx: 8 }));
+      g.appendChild(el("text", { x: 8, y: 17 }, n.name.length > 22 ? n.name.slice(0, 21) + "…" : n.name));
+      g.appendChild(el("text", { class: "ntype", x: 8, y: 31 }, n.type));
+      svg.appendChild(g);
+    });
+  }
+
+  function pre(obj) {
+    const p = document.createElement("pre");
+    p.className = "console";
+    p.textContent = JSON.stringify(obj, null, 2);
+    return p;
+  }
+
+  function renderTrace(exec) {
+    const body = $("wf-trace");
+    body.replaceChildren();
+    ((exec && exec.steps) || []).forEach((s) => {
+      const tr = document.createElement("tr");
+      tr.className = "step-row";
+      const cells = [s.seq || "", s.name + (s.path ? "  " + s.path : "") + (s.pinned ? "  📌" : ""),
+        s.status, (s.from || []).join(", "), (s.duration_ms || 0).toFixed(2)];
+      cells.forEach((v, i) => {
+        const td = document.createElement("td");
+        td.textContent = v;
+        if (i === 2) td.className = "st-" + s.status;
+        tr.appendChild(td);
+      });
+      const detail = document.createElement("tr");
+      detail.hidden = true;
+      const dt = document.createElement("td");
+      dt.colSpan = 5;
+      const info = { type: s.type, port: s.port, attempt: s.attempt, reason: s.reason, error: s.error };
+      Object.keys(info).forEach((k) => info[k] == null && delete info[k]);
+      dt.appendChild(pre(info));
+      [["input (from upstream)", s.input], ["mapped inputs", s.mapped], ["output (variables written)", s.output], ["config", s.config]].forEach(([label, val]) => {
+        if (val && Object.keys(val).length) {
+          const l = document.createElement("div");
+          l.className = "hint";
+          l.textContent = label;
+          dt.append(l, pre(val));
+        }
+      });
+      detail.appendChild(dt);
+      tr.addEventListener("click", () => { detail.hidden = !detail.hidden; });
+      body.append(tr, detail);
+    });
+    const vb = $("wf-vars");
+    vb.replaceChildren();
+    const vars = (exec && exec.vars) || {};
+    const lineage = (exec && exec.lineage) || {};
+    Object.keys(vars).sort().forEach((k) => {
+      const tr = document.createElement("tr");
+      let v = typeof vars[k] === "string" ? vars[k] : JSON.stringify(vars[k]);
+      if (v && v.length > 80) v = v.slice(0, 79) + "…";
+      [k, v, lineage[k] || "?"].forEach((x) => {
+        const td = document.createElement("td");
+        td.textContent = x;
+        tr.appendChild(td);
+      });
+      vb.appendChild(tr);
+    });
+  }
+
+  function verdict(wf, text, status) {
+    const v = $("wf-verdict");
+    if (!wf.expect) { v.textContent = ""; v.className = "badge"; return true; }
+    const ok = status === 200 && text.includes(wf.expect);
+    v.textContent = ok ? "✓ matches expected" : "✗ expected " + wf.expect;
+    v.className = "badge " + (ok ? "pass" : "fail");
+    return ok;
+  }
+
+  function mark(name, ok) {
+    const m = document.querySelector(`[data-mark="${name}"]`);
+    if (m) { m.textContent = ok ? "✓" : "✗"; m.className = "mark " + (ok ? "ok" : "bad"); }
+  }
+
+  function inputFor(wf, forRun) {
+    let body = {};
+    try { body = JSON.parse($("wf-input").value || "{}"); } catch (e) { throw new Error("Input is not valid JSON: " + e.message); }
+    const f = wf.ui && wf.ui.unique_field;
+    if (forRun && f && body[f] != null) body[f] = String(body[f]) + "-" + Date.now().toString(36);
+    return body;
+  }
+
+  async function runWorkflow(wf, opts = {}) {
+    const body = opts.body || inputFor(wf, true);
+    state.lastBody[wf.name] = body;
+    const t0 = performance.now();
+    const pending = api(wf.path, { method: wf.method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (opts.autoSignal && wf.ui && wf.ui.signal_prefix) {
+      setTimeout(() => sendSignal(wf, body), 200);
+    }
+    const res = await pending;
+    const ms = performance.now() - t0;
+    const ex = await api("/api/executions?workflow=" + encodeURIComponent(wf.name));
+    const exec = Array.isArray(ex.data) ? ex.data[0] : null;
+    return { res, ms, exec, body };
+  }
+
+  async function sendSignal(wf, body) {
+    const field = wf.ui.signal_field;
+    const key = wf.ui.signal_prefix + (body && body[field]);
+    return api("/api/signal/" + encodeURIComponent(key), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approved: true }) });
+  }
+
+  async function runCurrent() {
+    const wf = state.current;
+    const out = $("wf-output");
+    let r;
+    $("wf-run").disabled = true;
+    out.textContent = wf.ui && wf.ui.signal_prefix ? "Waiting for a signal… press “Send approval signal”." : "Running…";
+    try {
+      r = await runWorkflow(wf);
+    } catch (e) {
+      out.textContent = String(e.message || e);
+      $("wf-run").disabled = false;
+      return;
+    }
+    $("wf-run").disabled = false;
+    out.textContent = JSON.stringify({ status: r.res.status, ms: Math.round(r.ms), response: r.res.data }, null, 2);
+    verdict(wf, r.res.text, r.res.status);
+    renderTrace(r.exec);
+    drawGraph(wf, r.exec && r.exec.steps);
+    mark(wf.name, wf.expect ? r.res.text.includes(wf.expect) && r.res.status === 200 : r.res.status === 200);
+  }
+
+  function select(name) {
+    const wf = state.catalog.find((w) => w.name === name);
+    state.current = wf;
+    document.querySelectorAll(".wf-list button").forEach((b) => b.classList.toggle("active", b.dataset.name === name));
+    $("wf-title").textContent = wf.title;
+    $("wf-endpoint").textContent = wf.method + " " + wf.path;
+    $("wf-desc").textContent = wf.description;
+    $("wf-input").value = JSON.stringify(wf.sample || {}, null, 2);
+    $("wf-signal").hidden = !(wf.ui && wf.ui.signal_prefix);
+    $("wf-verdict").textContent = "";
+    $("wf-verdict").className = "badge";
+    $("wf-output").textContent = "Press Run.";
+    $("wf-trace").replaceChildren();
+    $("wf-vars").replaceChildren();
+    drawGraph(wf, null);
+  }
+
+  async function runAll() {
+    const btn = $("run-all-btn");
+    btn.disabled = true;
+    $("run-all-results").hidden = false;
+    const body = $("run-all-body");
+    body.replaceChildren();
+    let pass = 0, total = 0;
+    for (const wf of state.catalog) {
+      total++;
+      let ok = false, note = "";
+      try {
+        const r = await runWorkflow(wf, { body: (() => { const b = { ...(wf.sample || {}) }; const f = wf.ui && wf.ui.unique_field; if (f && b[f] != null) b[f] = b[f] + "-" + Date.now().toString(36); return b; })(), autoSignal: true });
+        ok = r.res.status === 200 && (!wf.expect || r.res.text.includes(wf.expect));
+        note = ok ? "ok (" + Math.round(r.ms) + " ms)" : "HTTP " + r.res.status + " " + r.res.text.slice(0, 80);
+      } catch (e) { note = String(e.message || e); }
+      if (ok) pass++;
+      mark(wf.name, ok);
+      const tr = document.createElement("tr");
+      [wf.title, (ok ? "✓ " : "✗ ") + note, wf.expect || "(any 200)"].forEach((v, i) => {
+        const td = document.createElement("td");
+        td.textContent = v;
+        if (i === 1) td.className = ok ? "pass" : "fail";
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    }
+    const sum = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 3;
+    td.textContent = `${pass}/${total} workflows verified`;
+    td.className = pass === total ? "pass" : "fail";
+    sum.appendChild(td);
+    body.appendChild(sum);
+    btn.disabled = false;
+  }
+
+  async function init() {
+    const res = await api("/api/workflows");
+    if (res.status !== 200 || !Array.isArray(res.data)) {
+      $("wf-output").textContent = "Could not load /api/workflows (HTTP " + res.status + "). Restart the example server so it serves the new build.";
+      $("wf-count").textContent = "unavailable";
+      return;
+    }
+    state.catalog = res.data.filter((w) => !w.internal);
+    $("wf-count").textContent = state.catalog.length + " workflows";
+    state.catalog.forEach((wf) => {
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.dataset.name = wf.name;
+      const t = document.createElement("span");
+      t.textContent = wf.title;
+      const m = document.createElement("span");
+      m.dataset.mark = wf.name;
+      m.className = "mark";
+      b.append(t, m);
+      b.addEventListener("click", () => select(wf.name));
+      li.appendChild(b);
+      list.appendChild(li);
+    });
+    $("wf-run").addEventListener("click", runCurrent);
+    $("wf-signal").addEventListener("click", async () => {
+      const wf = state.current;
+      const body = state.lastBody[wf.name] || inputFor(wf, false);
+      const r = await sendSignal(wf, body);
+      $("wf-verdict").textContent = "signal sent (released " + (r.data && r.data.released) + ")";
+      $("wf-verdict").className = "badge";
+    });
+    $("run-all-btn").addEventListener("click", runAll);
+    if (state.catalog.length) select(state.catalog[0].name);
+  }
+  init().catch((e) => { $("wf-output").textContent = "Workflow panel failed: " + (e.message || e); });
 })();

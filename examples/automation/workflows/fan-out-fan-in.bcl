@@ -1,0 +1,54 @@
+workflow "fan-out-fan-in" {
+  title "Fan-out / fan-in"
+  description "Broadcasts to three branches, then logic.merge waits for all of them."
+  sample {}
+  expect "\"merged\""
+
+  trigger "http.route" { method "POST" path "/api/wf/fan-out-fan-in" }
+
+  node "start" {
+    type "logic.fanOut"
+  }
+  node "a" {
+    type "data.set"
+    config {
+      a "from-a"
+      to "a"
+    }
+  }
+  node "b" {
+    type "data.set"
+    config {
+      b "from-b"
+      to "b"
+    }
+  }
+  node "c" {
+    type "data.set"
+    config {
+      c "from-c"
+      to "c"
+    }
+  }
+  node "collect" {
+    type "logic.merge"
+    config {
+      format "append"
+      to "merged"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "start-a" { from "start" to "a" }
+  edge "start-b" { from "start" to "b" }
+  edge "start-c" { from "start" to "c" }
+  edge "a-collect" { from "a" to "collect" }
+  edge "b-collect" { from "b" to "collect" }
+  edge "c-collect" { from "c" to "collect" }
+  edge "collect-respond" { from "collect" to "respond" }
+}

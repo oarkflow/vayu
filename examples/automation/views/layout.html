@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{{.Title}}</title>
-  <link rel="stylesheet" href="/assets/app.css" />
+  <link rel="stylesheet" href="/assets/app.css?v={{.Version}}" />
 </head>
 <body>
   <header class="topbar">
@@ -21,6 +21,6 @@
   <main class="container">
     {{.Embed}}
   </main>
-  <script src="/assets/app.js" defer></script>
+  <script src="/assets/app.js?v={{.Version}}" defer></script>
 </body>
 </html>

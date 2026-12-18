@@ -1,0 +1,25 @@
+workflow "sub-workflow-call" {
+  title "Sub-workflow call"
+  description "workflow.call runs square-sub in isolation with input mapping."
+  sample { n 7 }
+  expect "\"squared\":49"
+
+  trigger "http.route" { method "POST" path "/api/wf/sub-workflow-call" }
+
+  node "call" {
+    type "workflow.call"
+    config {
+      workflow "square-sub"
+      input { item "{{ $json.n }}" }
+      to "squared"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "call-respond" { from "call" to "respond" }
+}

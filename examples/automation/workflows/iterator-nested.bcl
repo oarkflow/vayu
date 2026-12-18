@@ -1,0 +1,54 @@
+workflow "iterator-nested" {
+  title "Nested iterators"
+  description "An iterator inside an iterator, flattened with data.flatten."
+  sample {}
+  expect "\"flat\":[1,4,9,16,25,36]"
+
+  trigger "http.route" { method "POST" path "/api/wf/iterator-nested" }
+
+  node "seed" {
+    type "data.set"
+    config {
+      rows [[1, 2], [3], [4, 5, 6]]
+    }
+  }
+  node "outer" {
+    type "logic.iterator"
+    config {
+      from "rows"
+      to "squaredRows"
+    }
+  }
+  node "inner" {
+    type "logic.iterator"
+    config {
+      from "item"
+      to "result"
+    }
+  }
+  node "sq" {
+    type "data.transform"
+    config {
+      result "{{ $item * $item }}"
+    }
+  }
+  node "flat" {
+    type "data.flatten"
+    config {
+      from "squaredRows"
+      to "flat"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "seed-outer" { from "seed" to "outer" }
+  edge "outer-item-inner" { from "outer" to "inner" port "item" }
+  edge "inner-item-sq" { from "inner" to "sq" port "item" }
+  edge "outer-done-flat" { from "outer" to "flat" port "done" }
+  edge "flat-respond" { from "flat" to "respond" }
+}

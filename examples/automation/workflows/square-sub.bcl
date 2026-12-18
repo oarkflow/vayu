@@ -1,0 +1,14 @@
+workflow "square-sub" {
+  title "Square (sub-workflow)"
+  description "Sub-workflow invoked by sub-workflow-call; manual trigger only."
+  internal true
+
+  trigger "manual" {}
+
+  node "t" {
+    type "data.transform"
+    config {
+      result "{{ $vars.item * $vars.item }}"
+    }
+  }
+}

@@ -1,0 +1,37 @@
+workflow "stop-early" {
+  title "Stop early"
+  description "logic.stop ends the run; downstream nodes are skipped."
+  sample {}
+  expect "\"before\":true"
+
+  trigger "http.route" { method "POST" path "/api/wf/stop-early" }
+
+  node "a" {
+    type "data.set"
+    config {
+      before true
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+  node "stop" {
+    type "logic.stop"
+    config {
+      message "done early"
+    }
+  }
+  node "never" {
+    type "data.set"
+    config {
+      after true
+    }
+  }
+
+  edge "a-respond" { from "a" to "respond" }
+  edge "respond-stop" { from "respond" to "stop" }
+  edge "stop-never" { from "stop" to "never" }
+}

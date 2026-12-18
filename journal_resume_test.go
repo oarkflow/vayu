@@ -115,7 +115,7 @@ func TestAdminWorkflowRun(t *testing.T) {
 	}
 	// Editor has config + test-run controls.
 	_, editor, _ := doReq(t, "GET", base+"/admin/ui", "", nil)
-	for _, want := range []string{"Edit node config", "Test run", "testRun", "editConfig"} {
+	for _, want := range []string{"Inspector", "runin", "runNow", "Config"} {
 		if !strings.Contains(editor, want) {
 			t.Fatalf("editor missing %q", want)
 		}

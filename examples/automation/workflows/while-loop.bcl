@@ -1,0 +1,38 @@
+workflow "while-loop" {
+  title "While loop"
+  description "logic.while repeats its body until the condition fails, with a max_iterations safety limit."
+  sample {}
+  expect "\"n\":5"
+
+  trigger "http.route" { method "POST" path "/api/wf/while-loop" }
+
+  node "init" {
+    type "data.set"
+    config {
+      n 0
+    }
+  }
+  node "loop" {
+    type "logic.while"
+    config {
+      condition "{{ $vars.n < 5 }}"
+      max_iterations 20
+    }
+  }
+  node "inc" {
+    type "data.transform"
+    config {
+      n "{{ $vars.n + 1 }}"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "init-loop" { from "init" to "loop" }
+  edge "loop-body-inc" { from "loop" to "inc" port "body" }
+  edge "loop-done-respond" { from "loop" to "respond" port "done" }
+}

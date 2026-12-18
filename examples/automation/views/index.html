@@ -6,6 +6,43 @@
   <button id="refresh-btn" class="btn btn-ghost">Refresh State</button>
 </section>
 
+<article class="card" id="graph-section">
+  <div class="section-head">
+    <div>
+      <h2>Graph workflows <span class="badge" id="wf-count"></span></h2>
+      <p class="hint">Defined in <code>workflows/*.bcl</code>: iterators, loops, fan-out / fan-in, joins, gateways, retries, waits, dedupe and sub-workflows. Pick one, inspect the graph, run it and see each node's trace.</p>
+    </div>
+    <button id="run-all-btn" class="btn btn-accent">Run all &amp; verify</button>
+  </div>
+  <div class="wf-layout">
+    <ul id="wf-list" class="wf-list"></ul>
+    <div class="wf-detail">
+      <div class="wf-title"><strong id="wf-title">&nbsp;</strong> <code id="wf-endpoint"></code></div>
+      <p class="hint" id="wf-desc"></p>
+      <div class="graph-wrap"><svg id="wf-graph" role="img" aria-label="workflow graph"></svg></div>
+      <div class="legend">
+        <span><i class="lg lg-ok"></i>succeeded</span><span><i class="lg lg-fail"></i>failed</span><span><i class="lg lg-skip"></i>not run</span>
+      </div>
+      <label>Input (JSON)<textarea id="wf-input" rows="4" spellcheck="false">{}</textarea></label>
+      <div class="row">
+        <button id="wf-run" class="btn btn-primary">Run workflow</button>
+        <button id="wf-signal" class="btn btn-accent" hidden>Send approval signal</button>
+        <span id="wf-verdict" class="badge"></span>
+      </div>
+      <h3>Response</h3>
+      <pre id="wf-output" class="console">Select a workflow and press Run.</pre>
+      <h3>Node trace <span class="hint">(click a row for input / output)</span></h3>
+      <table class="trace"><thead><tr><th>#</th><th>Node</th><th>Status</th><th>From</th><th>ms</th></tr></thead><tbody id="wf-trace"></tbody></table>
+      <h3>Variables &amp; where they came from</h3>
+      <table class="trace"><thead><tr><th>Variable</th><th>Value</th><th>Produced by</th></tr></thead><tbody id="wf-vars"></tbody></table>
+    </div>
+  </div>
+  <div id="run-all-results" class="run-all" hidden>
+    <h3>Verification</h3>
+    <table class="trace"><thead><tr><th>Workflow</th><th>Result</th><th>Expected</th></tr></thead><tbody id="run-all-body"></tbody></table>
+  </div>
+</article>
+
 <div class="grid">
   <article class="card">
     <h2>1. Run Multi-Step Workflow (<code>app.Flow</code>)</h2>

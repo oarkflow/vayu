@@ -270,7 +270,9 @@ func (a *App) MountOpenAPI(path, title, version string) {
 // MountAdmin mounts the management API under prefix:
 //
 //	GET  {prefix}/workflows    loaded JSON workflows
-//	POST {prefix}/workflows    load a JSON workflow (body)
+//	POST {prefix}/workflows    load/replace a JSON workflow (body)
+//	POST {prefix}/workflows/validate   validate without activating
+//	DELETE {prefix}/workflows/:name    remove a workflow
 //	GET  {prefix}/executions   recent executions with traces
 //	GET  {prefix}/routes       registered routes
 //	GET  {prefix}/methods      method registry with semantics
@@ -318,6 +320,24 @@ func (a *App) mountAdminRoutes(prefix string, mw ...Middleware) {
 		}
 		c.Status(201)
 		return c.JSON(Map{"loaded": def.Name})
+	})
+	g.Post("/workflows/validate", func(c Ctx) error {
+		var def WorkflowDef
+		if err := json.Unmarshal(c.Body(), &def); err != nil {
+			c.Status(400)
+			return c.JSON(Map{"ok": false, "error": "invalid JSON: " + err.Error()})
+		}
+		if err := a.ValidateWorkflow(def); err != nil {
+			c.Status(400)
+			return c.JSON(Map{"ok": false, "error": err.Error()})
+		}
+		return c.JSON(Map{"ok": true})
+	})
+	g.Delete("/workflows/:name", func(c Ctx) error {
+		if !a.DeleteWorkflow(c.Params("name")) {
+			return Err(404, "workflow not found")
+		}
+		return c.JSON(Map{"deleted": c.Params("name")})
 	})
 	g.Post("/workflows/:name/run", func(c Ctx) error {
 		name := c.Params("name")

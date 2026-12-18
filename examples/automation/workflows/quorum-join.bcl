@@ -1,0 +1,46 @@
+workflow "quorum-join" {
+  title "Quorum join"
+  description "join=n with join_count 2 fires after two of three inputs."
+  sample {}
+  expect "\"quorumReached\":true"
+
+  trigger "http.route" { method "POST" path "/api/wf/quorum-join" }
+
+  node "s1" {
+    type "data.set"
+    config {
+      s1 1
+    }
+  }
+  node "s2" {
+    type "data.set"
+    config {
+      s2 1
+    }
+  }
+  node "s3" {
+    type "data.set"
+    config {
+      s3 1
+    }
+  }
+  node "quorum" {
+    type "data.set"
+    join "n"
+    join_count 2
+    config {
+      quorumReached true
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "s1-quorum" { from "s1" to "quorum" }
+  edge "s2-quorum" { from "s2" to "quorum" }
+  edge "s3-quorum" { from "s3" to "quorum" }
+  edge "quorum-respond" { from "quorum" to "respond" }
+}

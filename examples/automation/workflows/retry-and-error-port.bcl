@@ -1,0 +1,38 @@
+workflow "retry-and-error-port" {
+  title "Retry + error port"
+  description "Per-node retry with exponential backoff; the error port is the fallback. demo.flaky fails `failures` times first."
+  sample { failures 2 }
+  expect "succeeded after retries"
+
+  trigger "http.route" { method "POST" path "/api/wf/retry-and-error-port" }
+
+  node "call" {
+    type "demo.flaky"
+    retry 3
+    retry_delay_ms 5
+    retry_backoff 2
+  }
+  node "ok" {
+    type "data.set"
+    config {
+      outcome "succeeded after retries"
+    }
+  }
+  node "fallback" {
+    type "data.set"
+    config {
+      outcome "failed via error port"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "call-ok" { from "call" to "ok" }
+  edge "call-error-fallback" { from "call" to "fallback" port "error" }
+  edge "ok-respond" { from "ok" to "respond" }
+  edge "fallback-respond" { from "fallback" to "respond" }
+}

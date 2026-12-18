@@ -1,0 +1,56 @@
+workflow "switch-router" {
+  title "Switch router"
+  description "Multi-way switch with value cases, a when-condition case and a default port."
+  sample { kind "refund" }
+  expect "\"routed\":\"refunds\""
+
+  trigger "http.route" { method "POST" path "/api/wf/switch-router" }
+
+  node "sw" {
+    type "logic.switch"
+    config {
+      on "{{ $json.kind }}"
+      default "other"
+      cases [{ value "order" port "orders" }, { value "refund" port "refunds" }, { when "{{ $json.urgent == true }}" port "urgent" }]
+    }
+  }
+  node "o" {
+    type "data.set"
+    config {
+      routed "orders"
+    }
+  }
+  node "r" {
+    type "data.set"
+    config {
+      routed "refunds"
+    }
+  }
+  node "u" {
+    type "data.set"
+    config {
+      routed "urgent"
+    }
+  }
+  node "x" {
+    type "data.set"
+    config {
+      routed "other"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "sw-orders-o" { from "sw" to "o" port "orders" }
+  edge "sw-refunds-r" { from "sw" to "r" port "refunds" }
+  edge "sw-urgent-u" { from "sw" to "u" port "urgent" }
+  edge "sw-other-x" { from "sw" to "x" port "other" }
+  edge "o-respond" { from "o" to "respond" }
+  edge "r-respond" { from "r" to "respond" }
+  edge "u-respond" { from "u" to "respond" }
+  edge "x-respond" { from "x" to "respond" }
+}

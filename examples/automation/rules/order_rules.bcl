@@ -1,0 +1,13 @@
+module "order_rules" {
+  decision_schema "vip_tier" { effects [allow, deny] default deny strategy first_match }
+  decision_table "vip_tier" {
+    default deny
+    hit_policy first
+    row "vip-amount" {
+      when { amount >= 100 }
+      then { decision allow reason "vip" }
+      reason "vip"
+      reason_code "VIP"
+    }
+  }
+}

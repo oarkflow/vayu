@@ -1,0 +1,49 @@
+workflow "iterator-parallel" {
+  title "Parallel iterator"
+  description "Runs the item body for every element (3 at a time), collects the results, then continues on the done port."
+  sample {}
+  expect "\"total\":55"
+
+  trigger "http.route" { method "POST" path "/api/wf/iterator-parallel" }
+
+  node "seed" {
+    type "data.set"
+    config {
+      nums [1, 2, 3, 4, 5]
+    }
+  }
+  node "each" {
+    type "logic.iterator"
+    config {
+      from "nums"
+      mode "parallel"
+      concurrency 3
+      to "squares"
+    }
+  }
+  node "square" {
+    type "data.transform"
+    config {
+      result "{{ $item * $item }}"
+    }
+  }
+  node "sum" {
+    type "data.aggregate"
+    config {
+      from "squares"
+      op "sum"
+      to "total"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "seed-each" { from "seed" to "each" }
+  edge "each-item-square" { from "each" to "square" port "item" }
+  edge "each-done-sum" { from "each" to "sum" port "done" }
+  edge "sum-respond" { from "sum" to "respond" }
+}

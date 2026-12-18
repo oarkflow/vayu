@@ -162,7 +162,7 @@ func TestEditorEdgeDrawing(t *testing.T) {
 	app.MountAdmin("/admin")
 	base := startTestApp(t, app)
 	_, editor, _ := doReq(t, "GET", base+"/admin/ui", "", nil)
-	for _, want := range []string{"Connect nodes", "connectMode", "Delete node", "Edge condition"} {
+	for _, want := range []string{"data-handle", "addEdge", "Delete node", "Condition (optional expression)"} {
 		if !strings.Contains(editor, want) {
 			t.Fatalf("editor missing %q", want)
 		}

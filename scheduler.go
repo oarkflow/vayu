@@ -1,6 +1,7 @@
 package vayu
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -167,75 +168,98 @@ func (f *Flow) OnCron(expr string) error {
 	return f.app.Schedule(f.name, expr, f.Handler())
 }
 
+type eventSub struct {
+	id uint64
+	h  Handler
+}
+
+func (a *App) runEventTrigger(eventName string, h Handler, data any) {
+	c := newCtx(a)
+	c.method = "TRIGGER"
+	c.path = "/event:" + eventName
+	c.Var("trigger", "event:"+eventName)
+	c.Var("event", eventName)
+	c.Var("data", data)
+	_ = h(c)
+}
+
 // OnEvent registers an event-triggered handler.
 func (a *App) OnEvent(name string, h Handler) {
+	_ = a.SubscribeEvent(name, h)
+}
+
+// SubscribeEvent registers an event-triggered handler (supports "*" wildcard)
+// and returns an idempotent unsubscribe function.
+func (a *App) SubscribeEvent(name string, h Handler) func() {
+	id := a.eventSeq.Add(1)
+	a.schedMu.Lock()
+	if a.events == nil {
+		a.events = map[string][]eventSub{}
+	}
+	a.events[name] = append(a.events[name], eventSub{id: id, h: h})
+	a.schedMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.schedMu.Lock()
+			defer a.schedMu.Unlock()
+			subs := a.events[name]
+			for i, s := range subs {
+				if s.id == id {
+					a.events[name] = append(subs[:i], subs[i+1:]...)
+					break
+				}
+			}
+			if len(a.events[name]) == 0 {
+				delete(a.events, name)
+			}
+		})
+	}
+}
+
+func (a *App) eventHandlers(name string) []Handler {
 	a.schedMu.Lock()
 	defer a.schedMu.Unlock()
-	if a.events == nil {
-		a.events = map[string][]Handler{}
+	var hs []Handler
+	for _, s := range a.events[name] {
+		hs = append(hs, s.h)
 	}
-	a.events[name] = append(a.events[name], h)
+	if name != "*" {
+		for _, s := range a.events["*"] {
+			hs = append(hs, s.h)
+		}
+	}
+	return hs
 }
 
-// Emit fires an event asynchronously to all registered handlers.
+// Emit fires an event asynchronously to all matching handlers (including "*").
 func (a *App) Emit(name string, data any) {
-	a.schedMu.Lock()
-	hs := append([]Handler{}, a.events[name]...)
-	a.schedMu.Unlock()
-	for _, h := range hs {
-		go a.runTrigger("event:"+name, h, data)
+	for _, h := range a.eventHandlers(name) {
+		go a.runEventTrigger(name, h, data)
 	}
 }
 
-// EmitSync fires an event and waits for handlers.
+// EmitSync fires an event and waits for all matching handlers.
 func (a *App) EmitSync(name string, data any) {
-	a.schedMu.Lock()
-	hs := append([]Handler{}, a.events[name]...)
-	a.schedMu.Unlock()
+	hs := a.eventHandlers(name)
 	var wg sync.WaitGroup
 	for _, h := range hs {
 		wg.Add(1)
-		go func(h Handler) { defer wg.Done(); a.runTrigger("event:"+name, h, data) }(h)
+		go func(h Handler) { defer wg.Done(); a.runEventTrigger(name, h, data) }(h)
 	}
 	wg.Wait()
 }
 
-// Publish enqueues a message for Consume handlers.
+// Publish enqueues a message for Consume handlers via the app's interchangeable Broker.
 func (a *App) Publish(queue string, data any) {
-	a.schedMu.Lock()
-	if a.queues == nil {
-		a.queues = map[string]chan any{}
-	}
-	ch, ok := a.queues[queue]
-	if !ok {
-		ch = make(chan any, 1024)
-		a.queues[queue] = ch
-	}
-	a.schedMu.Unlock()
-	ch <- data
+	_ = a.Publisher().Publish(context.Background(), queue, data)
 }
 
-// Consume registers a queue worker (one goroutine per call; call
-// multiple times for parallel workers).
+// Consume registers a queue worker via the app's interchangeable Broker.
 func (a *App) Consume(queue string, h Handler) {
-	a.schedMu.Lock()
-	if a.queues == nil {
-		a.queues = map[string]chan any{}
-	}
-	ch, ok := a.queues[queue]
-	if !ok {
-		ch = make(chan any, 1024)
-		a.queues[queue] = ch
-	}
-	a.schedMu.Unlock()
-	go func() {
-		for {
-			select {
-			case <-a.done:
-				return
-			case data := <-ch:
-				a.runTrigger("queue:"+queue, h, data)
-			}
-		}
-	}()
+	_, _ = a.Worker(WorkerConfig{Name: "queue:" + queue, Queue: queue, Concurrency: 1}, func(_ context.Context, msg BrokerMessage) error {
+		a.runTrigger("queue:"+queue, h, msg.Payload)
+		return nil
+	})
 }

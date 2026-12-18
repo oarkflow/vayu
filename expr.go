@@ -25,6 +25,10 @@ func (n pathNode) eval(c *ctx) (any, error) {
 	if len(n.parts) == 0 {
 		return nil, nil
 	}
+	if c.stateMu != nil {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
+	}
 	var cur any
 	switch n.parts[0] {
 	case "$json":
@@ -58,8 +62,14 @@ func (n pathNode) eval(c *ctx) (any, error) {
 		cur = c.locals["auth"]
 	case "$item":
 		cur = c.locals["item"]
+	case "$index":
+		cur = c.locals["index"]
 	default:
-		return nil, fmt.Errorf("vayu expr: unknown root %q", n.parts[0])
+		v, ok := c.contextRoot(n.parts[0])
+		if !ok {
+			return nil, fmt.Errorf("vayu expr: unknown root %q", n.parts[0])
+		}
+		cur = v
 	}
 	for _, p := range n.parts[1:] {
 		cur = dig(cur, p)

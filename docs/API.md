@@ -112,3 +112,25 @@ vayu gen-template Func page.tmpl  # compile-time template rendering
 
 api, pages, chat (WebSocket), workflow, all-methods, tcp-udp,
 automation, http3, production — under `examples/`.
+
+
+## Workflow data & context flow
+
+Every node runs in a node-scoped context, so the engine always knows *which node* is acting and *where each piece of data came from*.
+
+**Expression roots** (usable in any `{{ ... }}`):
+
+| Root | Meaning |
+|---|---|
+| `$vars.x` / `$json.x` / `$input.x` | shared variables / trigger payload |
+| `$self` | this node: `name`, `type`, `attempt`, `path`, `step`, `config`, `inputs` |
+| `$prev` | the upstream node(s) that fed this step: `node`, `nodes`, `port`, `output`, plus one key per upstream node |
+| `$node.<name>` | any executed node: `port`, `status`, `output`, `data` (everything it wrote), `error`, `step`, `path` |
+| `$loop` | `index`, `count`, `item`, `path` of the enclosing iterator/loop (`$item`, `$index` still work) |
+| `$execution` | `id`, `workflow`, `started_at` |
+| `$workflow` | `name`, `version`, `variables` |
+| `$lineage.<var>` | `{node, path, step, at}` of the node that last wrote the variable |
+
+**Per-node execution config** (`NodeDef` / BCL `node` attributes): `run_if`, `always_run`, `once`, `inputs` (variable -> expression, evaluated just before the node), `output` (variable exposed as `$node.<n>.output`), `pinned` (fixed output instead of executing), `join`/`join_count`, `edge_mode`, `on_error`, `retry*`, `timeout_ms`, `disabled`, `notes`. Workflow `settings`: `variables` (defaults), `timeout_ms`, `max_steps`, `no_trace_data`.
+
+**Traces** (`GET {admin}/executions`): each `StepTrace` has `seq`, `type`, `port`, `attempt`, `path` (e.g. `outer[1]/inner[0]`), `from` (upstream nodes), `input` (what upstream produced), `mapped`, `output` (exactly the variables this node wrote, even with parallel branches), `config` (secret-looking keys redacted), `pinned`, and for skipped nodes a `reason`. `Execution.lineage` maps every variable to its producing node and `Execution.vars` holds the final values (clipped).

@@ -24,6 +24,10 @@ type Execution struct {
 	Error      string      `json:"error,omitempty"`
 	Steps      []StepTrace `json:"steps"`
 	Input      []byte      `json:"input,omitempty"`
+	// Vars is the final variable set (values clipped for size) and Lineage
+	// maps each variable to the node that last produced it.
+	Vars    map[string]any    `json:"vars,omitempty"`
+	Lineage map[string]string `json:"lineage,omitempty"`
 }
 
 // StepTrace is one node's execution record.
@@ -32,6 +36,21 @@ type StepTrace struct {
 	Status     string  `json:"status"` // succeeded|failed|skipped
 	DurationMs float64 `json:"duration_ms"`
 	Error      string  `json:"error,omitempty"`
+
+	// Data / context lineage (JSON workflows).
+	Seq       int64          `json:"seq,omitempty"`     // global execution order
+	Type      string         `json:"type,omitempty"`    // node type
+	Port      string         `json:"port,omitempty"`    // output port(s) fired
+	Attempt   int            `json:"attempt,omitempty"` // attempts used (retry)
+	Path      string         `json:"path,omitempty"`    // loop path, e.g. outer[1]/inner[0]
+	From      []string       `json:"from,omitempty"`    // upstream nodes that fed this step
+	Input     map[string]any `json:"input,omitempty"`   // upstream node -> its output
+	Mapped    map[string]any `json:"mapped,omitempty"`  // values from the node's "inputs" mapping
+	Output    map[string]any `json:"output,omitempty"`  // variables written by this node
+	Config    map[string]any `json:"config,omitempty"`  // node configuration
+	Pinned    bool           `json:"pinned,omitempty"`  // output came from pinned data
+	Reason    string         `json:"reason,omitempty"`  // why a step was skipped
+	StartedAt time.Time      `json:"started_at,omitempty"`
 }
 
 func (a *App) recordExecution(e *Execution) {
@@ -226,7 +245,7 @@ func (f *Flow) runStep(c *ctx, exec *Execution, s flowStep) error {
 	switch {
 	case s.isIf:
 		var ok bool
-		ok, err = EvalCondition(c, s.cond)
+		ok, err = f.app.EvalRule(c, s.cond)
 		if err == nil {
 			h := s.elseH
 			branch := "false"
@@ -406,6 +425,40 @@ type NodeDef struct {
 	// Join: "all" waits for every incoming edge before executing
 	// (proper join semantics); default "any" runs on first arrival.
 	Join string `json:"join,omitempty"`
+	// JoinCount is the quorum for join="n" (run after N incoming edges fired).
+	// join="each" runs the node once per fired incoming edge.
+	JoinCount int `json:"join_count,omitempty"`
+	// EdgeMode: "all" (default; every matching edge fires, i.e. fan-out) or
+	// "first" (exclusive gateway: only the first matching edge by priority).
+	EdgeMode string `json:"edge_mode,omitempty"`
+	// OnError: "" (route to the error port / fail), "continue" (carry on via
+	// the main port with $vars.error set).
+	OnError      string  `json:"on_error,omitempty"`
+	Retry        int     `json:"retry,omitempty"`          // extra attempts
+	RetryDelayMs int     `json:"retry_delay_ms,omitempty"` // delay between attempts
+	RetryBackoff float64 `json:"retry_backoff,omitempty"`  // delay multiplier (>1 = exponential)
+	TimeoutMs    int     `json:"timeout_ms,omitempty"`     // per-node timeout
+	// Disabled passes through without executing (like n8n's deactivated node).
+	Disabled bool `json:"disabled,omitempty"`
+	// RunIf guards the node: when the expression is false the node is skipped
+	// (its outgoing edges are dead, like an untaken branch).
+	RunIf string `json:"run_if,omitempty"`
+	// AlwaysRun makes a cleanup ("finally") node: it runs even when every
+	// inbound branch is dead or the run already failed.
+	AlwaysRun bool `json:"always_run,omitempty"`
+	// Once executes the node at most once per workflow execution, even when it
+	// is reached repeatedly (loop bodies, join=each).
+	Once bool `json:"once,omitempty"`
+	// Inputs maps variable names to expressions evaluated just before the node
+	// runs (explicit data wiring: {"items": "{{ $node.fetch.output }}"}).
+	Inputs map[string]any `json:"inputs,omitempty"`
+	// Output names the variable that holds this node's result for
+	// $node.<name>.output (default: config.to, else everything it wrote).
+	Output string `json:"output,omitempty"`
+	// Pinned replaces execution with fixed output variables (test data).
+	Pinned map[string]any `json:"pinned,omitempty"`
+	// Notes is free-form documentation shown in the editor.
+	Notes string `json:"notes,omitempty"`
 }
 
 // EdgeDef connects node output ports. Condition makes it a conditional edge.
@@ -415,6 +468,10 @@ type EdgeDef struct {
 	To        string `json:"to"`
 	Condition string `json:"condition,omitempty"`
 	Label     string `json:"label,omitempty"`
+	// Priority orders sibling edges (lower first); used by edge_mode "first".
+	Priority int `json:"priority,omitempty"`
+	// Default marks the fallback edge, taken when no sibling edge matched.
+	Default bool `json:"default,omitempty"`
 }
 
 // WorkflowDef is the JSON workflow model (same graph the builder creates).
@@ -427,6 +484,12 @@ type WorkflowDef struct {
 	Edges          []EdgeDef    `json:"edges"`
 	Settings       struct {
 		TimeoutMs int `json:"timeout_ms,omitempty"`
+		MaxSteps  int `json:"max_steps,omitempty"` // runaway guard (default 10000)
+		// Variables are workflow-level defaults, available as $vars.* and
+		// $workflow.variables.* (trigger/request values win).
+		Variables map[string]any `json:"variables,omitempty"`
+		// NoTraceData omits per-step input/output/config from execution traces.
+		NoTraceData bool `json:"no_trace_data,omitempty"`
 	} `json:"settings,omitempty"`
 }
 
@@ -443,45 +506,105 @@ func (a *App) LoadWorkflowJSON(data []byte) (*WorkflowDef, error) {
 	if err := json.Unmarshal(data, &def); err != nil {
 		return nil, fmt.Errorf("vayu: workflow JSON: %w", err)
 	}
+	return a.LoadWorkflow(def)
+}
+
+// LoadWorkflow validates and activates a workflow definition built in Go or
+// decoded from any format (JSON, BCL, YAML...). HTTP/cron/interval/event
+// triggers are registered immediately.
+func (a *App) LoadWorkflow(def WorkflowDef) (*WorkflowDef, error) {
 	if err := a.validateWorkflow(&def); err != nil {
 		return nil, err
 	}
+	a.wfMu.Lock()
 	a.workflows[def.Name] = &def
+	if a.wfTrig == nil {
+		a.wfTrig = map[string]bool{}
+	}
+	a.wfMu.Unlock()
+	// Triggers are registered once per (workflow, trigger); the handler looks
+	// the current definition up at run time, so re-saving a workflow (editor)
+	// takes effect immediately without duplicate routes/jobs, and a removed
+	// trigger or workflow becomes inert.
+	name := def.Name
 	for _, tr := range def.Triggers {
-		d := def
+		tr := tr
+		key := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s", name, tr.Type, tr.Method, tr.Path, tr.Cron, tr.IntervalSec, tr.Event)
+		a.wfMu.Lock()
+		seen := a.wfTrig[key]
+		a.wfTrig[key] = true
+		a.wfMu.Unlock()
+		if seen {
+			continue
+		}
+		run := func(c Ctx) error {
+			cur := a.workflowDef(name)
+			if cur == nil {
+				return Err(404, "workflow not found: "+name)
+			}
+			active := false
+			for _, t := range cur.Triggers {
+				if t == tr {
+					active = true
+					break
+				}
+			}
+			if !active {
+				return Err(404, "trigger removed from workflow "+name)
+			}
+			return a.executeWorkflowDef(c.(*ctx), cur)
+		}
 		switch tr.Type {
 		case "schedule.cron":
-			_ = a.Schedule(def.Name, tr.Cron, func(c Ctx) error {
-				cc := c.(*ctx)
-				return a.executeWorkflowDef(cc, &d)
-			})
+			_ = a.Schedule(name, tr.Cron, run)
 		case "schedule.interval":
 			sec := tr.IntervalSec
 			if sec <= 0 {
 				sec = 60
 			}
-			a.Every(def.Name, time.Duration(sec)*time.Second, func(c Ctx) error {
-				cc := c.(*ctx)
-				return a.executeWorkflowDef(cc, &d)
-			})
+			a.Every(name, time.Duration(sec)*time.Second, run)
 		case "event.emit":
-			a.OnEvent(tr.Event, func(c Ctx) error {
-				cc := c.(*ctx)
-				return a.executeWorkflowDef(cc, &d)
-			})
-		}
-		if tr.Type == "http.route" || tr.Type == "http.webhook" {
+			a.OnEvent(tr.Event, run)
+		case "http.route", "http.webhook":
 			method := tr.Method
 			if method == "" {
 				method = "POST"
 			}
-			a.Method(method, tr.Path, func(c Ctx) error {
-				cc := c.(*ctx)
-				return a.executeWorkflowDef(cc, &d)
-			})
+			a.Method(method, tr.Path, run)
+		case "websocket", "ws":
+			if tr.Event != "" {
+				a.WSEventTrigger(tr.Path, tr.Event)
+			} else {
+				a.WebSocketTrigger(tr.Path, name)
+			}
+		case "sse", "event.sse":
+			ev := tr.Event
+			if ev == "" {
+				ev = "*"
+			}
+			a.SSETrigger(tr.Path, ev)
 		}
 	}
 	return &def, nil
+}
+
+// ValidateWorkflow checks a definition (node types, edges, loops, cycles)
+// without activating it.
+func (a *App) ValidateWorkflow(def WorkflowDef) error { return a.validateWorkflow(&def) }
+
+// DeleteWorkflow removes a workflow; its triggers become inert.
+func (a *App) DeleteWorkflow(name string) bool {
+	a.wfMu.Lock()
+	defer a.wfMu.Unlock()
+	_, ok := a.workflows[name]
+	delete(a.workflows, name)
+	return ok
+}
+
+func (a *App) workflowDef(name string) *WorkflowDef {
+	a.wfMu.RLock()
+	defer a.wfMu.RUnlock()
+	return a.workflows[name]
 }
 
 func (a *App) validateWorkflow(def *WorkflowDef) error {
@@ -508,206 +631,7 @@ func (a *App) validateWorkflow(def *WorkflowDef) error {
 			}
 		}
 	}
-	// Cycle check (DFS).
-	adj := map[string][]string{}
-	for _, e := range def.Edges {
-		adj[e.From] = append(adj[e.From], e.To)
-	}
-	state := map[string]int{} // 0 unvisited 1 in-stack 2 done
-	var visit func(string) error
-	visit = func(n string) error {
-		if state[n] == 1 {
-			return fmt.Errorf("vayu: workflow %q has a cycle at node %q (use loop nodes)", def.Name, n)
-		}
-		if state[n] == 2 {
-			return nil
-		}
-		state[n] = 1
-		for _, m := range adj[n] {
-			if err := visit(m); err != nil {
-				return err
-			}
-		}
-		state[n] = 2
-		return nil
-	}
-	for _, n := range def.Nodes {
-		if err := visit(n.Name); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (a *App) executeWorkflowDef(c *ctx, def *WorkflowDef) error {
-	id := atomic.AddInt64(&a.execSeq, 1)
-	exec := &Execution{ID: id, Workflow: def.Name, Status: "running", StartedAt: time.Now(), Input: append([]byte{}, c.body...)}
-	a.journalWrite(journalEvent{Type: "started", ID: id, Workflow: def.Name})
-	start := time.Now()
-	// Entry nodes: no incoming edges.
-	hasIncoming := map[string]bool{}
-	for _, e := range def.Edges {
-		hasIncoming[e.To] = true
-	}
-	var entries []string
-	for _, n := range def.Nodes {
-		if !hasIncoming[n.Name] {
-			entries = append(entries, n.Name)
-		}
-	}
-	sort.Strings(entries)
-	var mu sync.Mutex
-	visited := map[string]bool{}
-	arrivals := map[string]int{}
-	indegree := map[string]int{}
-	for _, e := range def.Edges {
-		indegree[e.To]++
-	}
-	var runNode func(name string) error
-	runNode = func(name string) error {
-		// Join semantics: nodes with join="all" execute only after
-		// every incoming edge has arrived.
-		for i := range def.Nodes {
-			if def.Nodes[i].Name == name && def.Nodes[i].Join == "all" {
-				mu.Lock()
-				arrivals[name]++
-				ready := arrivals[name] >= indegree[name]
-				mu.Unlock()
-				if !ready {
-					return nil
-				}
-				break
-			}
-		}
-		mu.Lock()
-		if visited[name] {
-			mu.Unlock()
-			return nil // join point already executed
-		}
-		visited[name] = true
-		mu.Unlock()
-		var node *NodeDef
-		for i := range def.Nodes {
-			if def.Nodes[i].Name == name {
-				node = &def.Nodes[i]
-				break
-			}
-		}
-		h, err := a.nodeHandler(*node)
-		if err != nil {
-			return err
-		}
-		if skip, _ := c.locals["resume_skip"].(map[string]bool); skip[name] {
-			// Durable resume: node already completed in a previous
-			// execution; follow its main edges without re-running.
-			c.flowPort = "main"
-			var next []string
-			for _, e := range def.Edges {
-				if e.From == name && (e.Port == "" || e.Port == "main") {
-					next = append(next, e.To)
-				}
-			}
-			for _, n := range next {
-				if err := runNode(n); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		c.flowPort = "main"
-		nstart := time.Now()
-		runErr := h(c)
-		port := c.flowPort
-		if runErr != nil {
-			port = "error"
-		}
-		a.journalWrite(journalEvent{Type: "step", ID: id, Workflow: def.Name,
-			Status:  map[bool]string{true: "failed", false: "succeeded"}[runErr != nil],
-			Error:   name,
-			Vars:    snapshotMap(c.vars),
-			Outputs: snapshotMap(c.outputs)})
-		mu.Lock()
-		tr := StepTrace{Name: name, Status: "succeeded",
-			DurationMs: float64(time.Since(nstart).Microseconds()) / 1000}
-		if runErr != nil {
-			tr.Status, tr.Error = "failed", runErr.Error()
-		}
-		exec.Steps = append(exec.Steps, tr)
-		mu.Unlock()
-		// Follow matching edges; fan-out runs in parallel.
-		var next []string
-		for _, e := range def.Edges {
-			if e.From != name {
-				continue
-			}
-			ep := e.Port
-			if ep == "" {
-				ep = "main"
-			}
-			if ep != port {
-				continue
-			}
-			if e.Condition != "" {
-				ok, cerr := EvalCondition(c, e.Condition)
-				if cerr != nil {
-					return cerr
-				}
-				if !ok {
-					continue
-				}
-			}
-			next = append(next, e.To)
-		}
-		if runErr != nil && len(next) == 0 {
-			return runErr // unhandled error
-		}
-		if len(next) == 1 {
-			return runNode(next[0])
-		}
-		var wg sync.WaitGroup
-		errs := make(chan error, len(next))
-		for _, n := range next {
-			wg.Add(1)
-			go func(n string) { defer wg.Done(); errs <- runNode(n) }(n)
-		}
-		wg.Wait()
-		close(errs)
-		for e := range errs {
-			if e != nil {
-				return e
-			}
-		}
-		return nil
-	}
-	var err error
-	for _, e := range entries {
-		if err = runNode(e); err != nil {
-			break
-		}
-	}
-	exec.DurationMs = float64(time.Since(start).Microseconds()) / 1000
-	if err != nil {
-		exec.Status, exec.Error = "failed", err.Error()
-	} else {
-		exec.Status = "succeeded"
-	}
-	if err == nil {
-		a.metricsStore().workflowsOK.Add(1)
-	} else {
-		a.metricsStore().workflowsFail.Add(1)
-	}
-	a.recordExecution(exec)
-	a.journalWrite(journalEvent{Type: "finished", ID: id, Workflow: def.Name,
-		Status: exec.Status, Error: exec.Error})
-	if err != nil && a.errorWorkflow != "" && def.Name != a.errorWorkflow {
-		if h, ok := a.workflowHandler(a.errorWorkflow); ok {
-			ec := newCtx(a)
-			ec.Var("error", err.Error())
-			ec.Var("workflow", def.Name)
-			ec.Var("executionId", float64(id))
-			_ = h(ec)
-		}
-	}
+	_, err := buildGraph(def)
 	return err
 }
 
@@ -715,6 +639,9 @@ func (a *App) executeWorkflowDef(c *ctx, def *WorkflowDef) error {
 func (a *App) nodeHandler(n NodeDef) (Handler, error) {
 	cfg := n.Config
 	getStr := func(k string) string { s, _ := cfg[k].(string); return s }
+	if h, ok, err := a.flowNode(n); ok {
+		return h, err
+	}
 	switch n.Type {
 	case "logic.if":
 		cond := getStr("condition")
@@ -939,6 +866,8 @@ func (a *App) nodeHandler(n NodeDef) (Handler, error) {
 // Workflows returns loaded JSON workflow definitions.
 func (a *App) Workflows() []*WorkflowDef {
 	var out []*WorkflowDef
+	a.wfMu.RLock()
+	defer a.wfMu.RUnlock()
 	for _, w := range a.workflows {
 		out = append(out, w)
 	}

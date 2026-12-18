@@ -1,0 +1,43 @@
+workflow "join-all-dead-path" {
+  title "Join all (dead path)"
+  description "join=all still completes when one conditional branch is never taken."
+  sample { vip true }
+  expect "\"path\":\"vip\""
+
+  trigger "http.route" { method "POST" path "/api/wf/join-all-dead-path" }
+
+  node "gate" {
+    type "logic.if"
+    config {
+      condition "{{ $json.vip == true }}"
+    }
+  }
+  node "vipPath" {
+    type "data.set"
+    config {
+      path "vip"
+    }
+  }
+  node "stdPath" {
+    type "data.set"
+    config {
+      path "standard"
+    }
+  }
+  node "join" {
+    type "util.noop"
+    join "all"
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "gate-true-vipPath" { from "gate" to "vipPath" port "true" }
+  edge "gate-false-stdPath" { from "gate" to "stdPath" port "false" }
+  edge "vipPath-join" { from "vipPath" to "join" }
+  edge "stdPath-join" { from "stdPath" to "join" }
+  edge "join-respond" { from "join" to "respond" }
+}

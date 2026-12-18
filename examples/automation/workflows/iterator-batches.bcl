@@ -1,0 +1,41 @@
+workflow "iterator-batches" {
+  title "Iterator with batches"
+  description "Groups a generated range into batches of 3 and iterates per batch."
+  sample {}
+  expect "\"batchSizes\":[3,3,1]"
+
+  trigger "http.route" { method "POST" path "/api/wf/iterator-batches" }
+
+  node "r" {
+    type "data.range"
+    config {
+      start 0
+      end 7
+      to "items"
+    }
+  }
+  node "each" {
+    type "logic.iterator"
+    config {
+      from "items"
+      batch_size 3
+      to "batchSizes"
+    }
+  }
+  node "size" {
+    type "data.transform"
+    config {
+      result "{{ len($item) }}"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "r-each" { from "r" to "each" }
+  edge "each-item-size" { from "each" to "size" port "item" }
+  edge "each-done-respond" { from "each" to "respond" port "done" }
+}

@@ -1,0 +1,78 @@
+workflow "data-flow" {
+  title "Data & context flow"
+  description "How data moves between nodes: pinned output, input mapping, $prev / $node / $self / $execution / $lineage, run_if guards, a join over a skipped branch and an always-run cleanup node. Open a step in the trace to see its input and output."
+  sample { amount 120 }
+  expect "total 150 came from vip"
+
+  # Workflow-level defaults, available as $vars.* and $workflow.variables.*
+  setting {
+    variables { currency "USD" }
+  }
+
+  trigger "http.route" { method "POST" path "/api/wf/data-flow" }
+
+  # Pinned: not executed, emits fixed output (handy while building).
+  node "lookup" {
+    type "http.request"
+    pinned { fx_rate 1.25 }
+    notes "Stand-in for an exchange-rate API call."
+  }
+
+  # `output` names the variable exposed as $node.price.output.
+  node "price" {
+    type "data.transform"
+    output "total"
+    config {
+      total "{{ $input.amount * $vars.fx_rate }}"
+    }
+  }
+
+  # run_if guards: exactly one of these runs, the other is recorded as skipped.
+  node "vip" {
+    type "data.set"
+    run_if "{{ $vars.total >= 100 }}"
+    config { tier "vip" }
+  }
+  node "standard" {
+    type "data.set"
+    run_if "{{ $vars.total < 100 }}"
+    config { tier "standard" }
+  }
+
+  # Fan-in over a skipped branch + explicit input mapping from context roots.
+  node "report" {
+    type "text.template"
+    inputs {
+      source "{{ $prev.node }}"
+      priced "{{ $node.price.output }}"
+      run_id "{{ $execution.id }}"
+      origin "{{ $lineage.tier.node }}"
+    }
+    config {
+      template "order of {{ $input.amount }} {{ $vars.currency }} ({{ $vars.tier }}) total {{ $vars.priced }} came from {{ $vars.source }}, produced tier in {{ $vars.origin }}"
+      to "report"
+    }
+  }
+
+  # Cleanup: always_run executes even though its only inbound branch is dead.
+  node "cleanup" {
+    type "data.set"
+    always_run true
+    config { cleanedUp true }
+  }
+
+  node "respond" {
+    type "http.respond"
+    join "all"
+    config { status 200 }
+  }
+
+  edge "lookup-price"      { from "lookup" to "price" }
+  edge "price-vip"         { from "price" to "vip" }
+  edge "price-standard"    { from "price" to "standard" }
+  edge "vip-report"        { from "vip" to "report" }
+  edge "standard-report"   { from "standard" to "report" }
+  edge "standard-cleanup"  { from "standard" to "cleanup" }
+  edge "report-respond"    { from "report" to "respond" }
+  edge "cleanup-respond"   { from "cleanup" to "respond" }
+}

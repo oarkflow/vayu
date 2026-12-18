@@ -1,0 +1,41 @@
+workflow "approval-wait" {
+  title "Approval (wait for signal)"
+  description "Suspends on logic.waitEvent until a signal arrives; the timeout port fires otherwise."
+  sample { id "42" }
+  expect "\"result\":\"approved\""
+  ui { signal_prefix "approval-" signal_field "id" unique_field "id" }
+
+  trigger "http.route" { method "POST" path "/api/wf/approval-wait" }
+
+  node "wait" {
+    type "logic.waitEvent"
+    config {
+      key "approval-{{ $json.id }}"
+      timeout_ms 8000
+      to "decision"
+    }
+  }
+  node "approved" {
+    type "data.set"
+    config {
+      result "approved"
+    }
+  }
+  node "timedOut" {
+    type "data.set"
+    config {
+      result "timed out"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "wait-approved" { from "wait" to "approved" }
+  edge "wait-timeout-timedOut" { from "wait" to "timedOut" port "timeout" }
+  edge "approved-respond" { from "approved" to "respond" }
+  edge "timedOut-respond" { from "timedOut" to "respond" }
+}

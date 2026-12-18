@@ -1,0 +1,44 @@
+workflow "exclusive-gateway" {
+  title "Exclusive gateway"
+  description "Only the first matching edge by priority is taken; the default edge is the fallback."
+  sample { score 60 }
+  expect "\"tier\":\"silver\""
+
+  trigger "http.route" { method "POST" path "/api/wf/exclusive-gateway" }
+
+  node "tier" {
+    type "util.noop"
+    edge_mode "first"
+  }
+  node "gold" {
+    type "data.set"
+    config {
+      tier "gold"
+    }
+  }
+  node "silver" {
+    type "data.set"
+    config {
+      tier "silver"
+    }
+  }
+  node "bronze" {
+    type "data.set"
+    config {
+      tier "bronze"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "tier-gold" { from "tier" to "gold" condition "{{ $json.score > 90 }}" priority 1 }
+  edge "tier-silver" { from "tier" to "silver" condition "{{ $json.score > 50 }}" priority 2 }
+  edge "tier-bronze" { from "tier" to "bronze" default true }
+  edge "gold-respond" { from "gold" to "respond" }
+  edge "silver-respond" { from "silver" to "respond" }
+  edge "bronze-respond" { from "bronze" to "respond" }
+}

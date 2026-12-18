@@ -49,7 +49,7 @@ func TestPluginAndHooks(t *testing.T) {
 		t.Fatalf("hooks %v", events)
 	}
 	banner := app.Banner("127.0.0.1:8080")
-	if !strings.Contains(banner, "Listening on") || !strings.Contains(banner, "test-plugin") {
+	if !strings.Contains(banner, "Local:") || !strings.Contains(banner, "test-plugin") {
 		t.Fatalf("banner:\n%s", banner)
 	}
 }

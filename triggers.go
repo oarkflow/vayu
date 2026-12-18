@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/oarkflow/vayu/json"
 )
 
 // Additional workflow triggers: webhook, file watch, HTTP poll, RSS.
@@ -168,6 +170,9 @@ func (a *App) RSSTrigger(url string, interval time.Duration, h Handler) {
 // workflow's "result" var (or response body) is sent back.
 func (a *App) WebSocketTrigger(path, workflowName string) {
 	a.Get(path, func(c Ctx) error {
+		if !a.ProtocolEnabled(WebSocketProto) {
+			return Err(404, "websocket protocol disabled")
+		}
 		ws, err := c.WebSocket()
 		if err != nil {
 			return err
@@ -202,32 +207,133 @@ func (a *App) WebSocketTrigger(path, workflowName string) {
 	})
 }
 
-// SSETrigger streams app events (app.Emit) to SSE clients.
-func (a *App) SSETrigger(path, eventName string) {
+type streamedEvent struct {
+	Event string `json:"event"`
+	Data  any    `json:"data"`
+}
+
+// SSETrigger streams app events (app.Emit) to SSE clients over Server-Sent Events,
+// cleanly unsubscribing on disconnect or shutdown. If no events are specified,
+// it subscribes to "*" (all emitted events).
+func (a *App) SSETrigger(path string, events ...string) {
+	if len(events) == 0 {
+		events = []string{"*"}
+	}
 	a.Get(path, func(c Ctx) error {
+		if !a.ProtocolEnabled(SSEProto) {
+			return Err(404, "sse protocol disabled")
+		}
 		if err := c.StartSSE(); err != nil {
 			return err
 		}
-		ch := make(chan any, 16)
-		a.OnEvent(eventName, func(ec Ctx) error {
-			select {
-			case ch <- ec.Var("data"):
-			default:
+		ch := make(chan streamedEvent, 64)
+		unsubs := make([]func(), 0, len(events))
+		for _, ev := range events {
+			unsubs = append(unsubs, a.SubscribeEvent(ev, func(ec Ctx) error {
+				evName, _ := ec.Var("event").(string)
+				if evName == "" {
+					evName = ev
+				}
+				select {
+				case ch <- streamedEvent{Event: evName, Data: ec.Var("data")}:
+				default:
+				}
+				return nil
+			}))
+		}
+		defer func() {
+			for _, u := range unsubs {
+				u()
 			}
-			return nil
-		})
+		}()
 		heartbeat := time.NewTicker(15 * time.Second)
 		defer heartbeat.Stop()
 		for {
 			select {
+			case <-a.done:
+				return nil
 			case <-c.Context().Done():
 				return nil
 			case <-heartbeat.C:
 				if err := c.SSEComment("ping"); err != nil {
 					return nil
 				}
-			case data := <-ch:
-				if err := c.SSEvent(eventName, data); err != nil {
+			case ev := <-ch:
+				if err := c.SSEvent(ev.Event, ev.Data); err != nil {
+					return nil
+				}
+			}
+		}
+	})
+}
+
+// WSEventTrigger streams app events (app.Emit) over WebSocket as JSON frames
+// and optionally accepts incoming {"event":"...","data":...} JSON messages to
+// trigger app.Emit. Cleanly unsubscribes on disconnect or shutdown.
+func (a *App) WSEventTrigger(path string, events ...string) {
+	if len(events) == 0 {
+		events = []string{"*"}
+	}
+	a.Get(path, func(c Ctx) error {
+		if !a.ProtocolEnabled(WebSocketProto) {
+			return Err(404, "websocket protocol disabled")
+		}
+		ws, err := c.WebSocket()
+		if err != nil {
+			return err
+		}
+		defer ws.Close()
+
+		ch := make(chan streamedEvent, 64)
+		unsubs := make([]func(), 0, len(events))
+		for _, ev := range events {
+			unsubs = append(unsubs, a.SubscribeEvent(ev, func(ec Ctx) error {
+				evName, _ := ec.Var("event").(string)
+				if evName == "" {
+					evName = ev
+				}
+				select {
+				case ch <- streamedEvent{Event: evName, Data: ec.Var("data")}:
+				default:
+				}
+				return nil
+			}))
+		}
+		defer func() {
+			for _, u := range unsubs {
+				u()
+			}
+		}()
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			for {
+				_, raw, err := ws.ReadMessage()
+				if err != nil {
+					return
+				}
+				var msg streamedEvent
+				if json.Unmarshal(raw, &msg) == nil && msg.Event != "" {
+					a.Emit(msg.Event, msg.Data)
+				}
+			}
+		}()
+
+		for {
+			select {
+			case <-a.done:
+				return nil
+			case <-c.Context().Done():
+				return nil
+			case <-readDone:
+				return nil
+			case ev := <-ch:
+				b, err := json.Marshal(ev)
+				if err != nil {
+					continue
+				}
+				if err := ws.WriteMessage(1, b); err != nil {
 					return nil
 				}
 			}

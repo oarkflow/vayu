@@ -1,0 +1,40 @@
+workflow "dedupe" {
+  title "Idempotency (dedupe)"
+  description "Repeats of the same key within ttl_ms leave through the duplicate port."
+  sample { id "order-1" }
+  expect "\"status\":\"processed\""
+  ui { unique_field "id" }
+
+  trigger "http.route" { method "POST" path "/api/wf/dedupe" }
+
+  node "once" {
+    type "logic.dedupe"
+    config {
+      key "{{ $json.id }}"
+      ttl_ms 60000
+    }
+  }
+  node "fresh" {
+    type "data.set"
+    config {
+      status "processed"
+    }
+  }
+  node "dup" {
+    type "data.set"
+    config {
+      status "duplicate ignored"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "once-fresh" { from "once" to "fresh" }
+  edge "once-duplicate-dup" { from "once" to "dup" port "duplicate" }
+  edge "fresh-respond" { from "fresh" to "respond" }
+  edge "dup-respond" { from "dup" to "respond" }
+}

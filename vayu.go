@@ -85,6 +85,8 @@ type Config struct {
 	EnvReload                 bool   // reload entire app when .env changes
 	Defaults                  Map            // config tree defaults (dot notation, FromEnv leaves)
 	Authorizer                Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
+	RuleEngine                RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
+	Broker                    Broker         // interchangeable background broker (default BuiltinBroker)
 	TemplateEngine            TemplateEngine // interchangeable template engine (e.g. SPL)
 	DisableHTTP1              bool           // disable HTTP/1.1
 	DisableHTTP2              bool           // disable HTTP/2
@@ -198,6 +200,8 @@ type App struct {
 	structuredLogger   *StructuredLogger
 	customLogger       Logger
 	authorizer         atomic.Pointer[authorizerHolder]
+	ruleEngine         atomic.Pointer[ruleEngineHolder]
+	broker             atomic.Pointer[brokerHolder]
 	inFlightReqs       atomic.Int64
 	lastResSample      atomic.Pointer[resourceSample]
 	resSampleMu        sync.Mutex
@@ -212,6 +216,8 @@ type App struct {
 	store              Store
 	routes             []*Route
 	workflows          map[string]*WorkflowDef
+	wfMu               sync.RWMutex
+	wfTrig             map[string]bool
 	nodes              map[string]Handler
 	executions         []*Execution
 	execMu             sync.Mutex
@@ -232,7 +238,8 @@ type App struct {
 	schedMu         sync.Mutex
 	jobs            []*scheduledJob
 	schedOn         bool
-	events          map[string][]Handler
+	events          map[string][]eventSub
+	eventSeq        atomic.Uint64
 	queues          map[string]chan any
 	journal         *journal
 	datagramHandler func(remote string, data []byte, send func([]byte) error)
@@ -271,6 +278,12 @@ func New(cfg ...Config) *App {
 	}
 	if c.Authorizer != nil {
 		a.SetAuthorizer(c.Authorizer)
+	}
+	if c.RuleEngine != nil {
+		a.SetRuleEngine(c.RuleEngine)
+	}
+	if c.Broker != nil {
+		a.SetBroker(c.Broker)
 	}
 	if c.TemplateEngine != nil {
 		a.SetTemplateEngine(c.TemplateEngine)
@@ -570,6 +583,9 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	a.fireShutdown()
 	defer func() {
+		if h := a.broker.Load(); h != nil && h.broker != nil {
+			_ = h.broker.Stop(ctx)
+		}
 		a.runCleanups(ctx)
 		for _, fn := range a.hooks.OnShutdownComplete {
 			fn(a)
@@ -691,6 +707,7 @@ type ctx struct {
 	trailers map[string][]string
 	locals   map[string]any
 	stateMu  *sync.Mutex
+	nrec     *nodeRec // node-scoped data/context (workflow engine)
 }
 
 var ctxPool sync.Pool
@@ -1015,6 +1032,9 @@ func (c *ctx) Var(key string, v ...any) any {
 			c.vars = map[string]any{}
 		}
 		c.vars[key] = v[0]
+		if c.nrec != nil {
+			c.nrec.note(key, v[0])
+		}
 		return v[0]
 	}
 	return c.vars[key]

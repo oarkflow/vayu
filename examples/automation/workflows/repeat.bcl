@@ -1,0 +1,37 @@
+workflow "repeat" {
+  title "Repeat N times"
+  description "logic.repeat runs its body a fixed number of times."
+  sample {}
+  expect "\"k\":30"
+
+  trigger "http.route" { method "POST" path "/api/wf/repeat" }
+
+  node "init" {
+    type "data.set"
+    config {
+      k 0
+    }
+  }
+  node "loop" {
+    type "logic.repeat"
+    config {
+      count 3
+    }
+  }
+  node "inc" {
+    type "data.transform"
+    config {
+      k "{{ $vars.k + 10 }}"
+    }
+  }
+  node "respond" {
+    type "http.respond"
+    config {
+      status 200
+    }
+  }
+
+  edge "init-loop" { from "init" to "loop" }
+  edge "loop-body-inc" { from "loop" to "inc" port "body" }
+  edge "loop-done-respond" { from "loop" to "respond" port "done" }
+}
