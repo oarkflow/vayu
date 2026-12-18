@@ -13,7 +13,7 @@ import (
 	"github.com/oarkflow/vayu/middlewares/csrf"
 	"github.com/oarkflow/vayu/middlewares/jwtauth"
 	"github.com/oarkflow/vayu/middlewares/ratelimit"
-	"github.com/oarkflow/vayu/middlewares/securityheaders"
+	"github.com/oarkflow/vayu/middlewares/secured"
 )
 
 var hardenedApps sync.Map
@@ -112,7 +112,7 @@ func New(a *vayu.App, cfg Config) *vayu.App {
 	a.SetServerHeader("-")
 	hardenedApps.Store(a, cfg)
 
-	a.Use(securityheaders.New(securityheaders.Config{
+	a.Use(secured.New(secured.Config{
 		CrossOriginOpener:   "same-origin",
 		CrossOriginResource: "same-origin",
 	}))

@@ -69,8 +69,7 @@ import (
 	"github.com/oarkflow/vayu/middlewares/responsetime"
 	"github.com/oarkflow/vayu/middlewares/retrybudget"
 	"github.com/oarkflow/vayu/middlewares/rewrite"
-	"github.com/oarkflow/vayu/middlewares/secureheaders"
-	"github.com/oarkflow/vayu/middlewares/securityheaders"
+	"github.com/oarkflow/vayu/middlewares/secured"
 	"github.com/oarkflow/vayu/middlewares/securitytxt"
 	"github.com/oarkflow/vayu/middlewares/securityutil"
 	"github.com/oarkflow/vayu/middlewares/servertiming"
@@ -153,77 +152,77 @@ func RequestIDErrorHandler(fn func(c vayu.Ctx, err error) error) RequestIDOption
 }
 func RequestIDEnabled(v bool) RequestIDOption { return requestid.Enabled(v) }
 
-// ---- SecureHeaders ----
-type SecureHeadersConfig = secureheaders.Config
-type SecureHeadersOption = secureheaders.Option
+// ---- SecureHeaders (aliased to securityheaders) ----
+type SecureHeadersConfig = secured.Config
+type SecureHeadersOption = secured.Option
 
 func SecureHeaders(opts ...SecureHeadersOption) vayu.Middleware {
-	return secureheaders.New(opts...)
+	return secured.Basic(opts...)
 }
 func SecureHeadersFrameOptions(v string) SecureHeadersOption {
-	return secureheaders.FrameOptions(v)
+	return secured.FrameOptions(v)
 }
 func SecureHeadersReferrerPolicy(v string) SecureHeadersOption {
-	return secureheaders.ReferrerPolicy(v)
+	return secured.ReferrerPolicy(v)
 }
-func SecureHeadersHSTS(v string) SecureHeadersOption     { return secureheaders.HSTS(v) }
-func SecureHeadersCSP(v string) SecureHeadersOption      { return secureheaders.CSP(v) }
+func SecureHeadersHSTS(v string) SecureHeadersOption     { return secured.HSTSValue(v) }
+func SecureHeadersCSP(v string) SecureHeadersOption      { return secured.CSP(v) }
 func SecureHeadersSkip(fn func(c vayu.Ctx) bool) SecureHeadersOption {
-	return secureheaders.Skip(fn)
+	return secured.Skip(fn)
 }
 func SecureHeadersErrorHandler(fn func(c vayu.Ctx, err error) error) SecureHeadersOption {
-	return secureheaders.ErrorHandler(fn)
+	return secured.ErrorHandler(fn)
 }
-func SecureHeadersEnabled(v bool) SecureHeadersOption { return secureheaders.Enabled(v) }
+func SecureHeadersEnabled(v bool) SecureHeadersOption { return secured.Enabled(v) }
 func SecureHeadersContentTypeOptions(v string) SecureHeadersOption {
-	return secureheaders.ContentTypeOptions(v)
+	return secured.ContentTypeOptions(v)
 }
 
 // ---- SecurityHeaders ----
-type SecurityHeadersConfig = securityheaders.Config
-type SecurityHeadersOption = securityheaders.Option
+type SecurityHeadersConfig = secured.Config
+type SecurityHeadersOption = secured.Option
 
 func SecurityHeaders(cfg SecurityHeadersConfig, opts ...SecurityHeadersOption) vayu.Middleware {
-	return securityheaders.New(cfg, opts...)
+	return secured.New(cfg, opts...)
 }
-func SecurityHeadersCSP(v string) SecurityHeadersOption { return securityheaders.CSP(v) }
+func SecurityHeadersCSP(v string) SecurityHeadersOption { return secured.CSP(v) }
 func SecurityHeadersHSTSMaxAge(v int) SecurityHeadersOption {
-	return securityheaders.HSTSMaxAge(v)
+	return secured.HSTSMaxAge(v)
 }
 func SecurityHeadersHSTSValue(v string) SecurityHeadersOption {
-	return securityheaders.HSTSValue(v)
+	return secured.HSTSValue(v)
 }
 func SecurityHeadersFrameOptions(v string) SecurityHeadersOption {
-	return securityheaders.FrameOptions(v)
+	return secured.FrameOptions(v)
 }
 func SecurityHeadersReferrerPolicy(v string) SecurityHeadersOption {
-	return securityheaders.ReferrerPolicy(v)
+	return secured.ReferrerPolicy(v)
 }
 func SecurityHeadersPermissionsPolicy(v string) SecurityHeadersOption {
-	return securityheaders.PermissionsPolicy(v)
+	return secured.PermissionsPolicy(v)
 }
 func SecurityHeadersCrossOriginOpener(v string) SecurityHeadersOption {
-	return securityheaders.CrossOriginOpener(v)
+	return secured.CrossOriginOpener(v)
 }
 func SecurityHeadersCrossOriginEmbedder(v string) SecurityHeadersOption {
-	return securityheaders.CrossOriginEmbedder(v)
+	return secured.CrossOriginEmbedder(v)
 }
 func SecurityHeadersCrossOriginResource(v string) SecurityHeadersOption {
-	return securityheaders.CrossOriginResource(v)
+	return secured.CrossOriginResource(v)
 }
 func SecurityHeadersContentTypeOptions(v string) SecurityHeadersOption {
-	return securityheaders.ContentTypeOptions(v)
+	return secured.ContentTypeOptions(v)
 }
 func SecurityHeadersXSSProtection(v string) SecurityHeadersOption {
-	return securityheaders.XSSProtection(v)
+	return secured.XSSProtection(v)
 }
 func SecurityHeadersSkip(fn func(c vayu.Ctx) bool) SecurityHeadersOption {
-	return securityheaders.Skip(fn)
+	return secured.Skip(fn)
 }
 func SecurityHeadersErrorHandler(fn func(c vayu.Ctx, err error) error) SecurityHeadersOption {
-	return securityheaders.ErrorHandler(fn)
+	return secured.ErrorHandler(fn)
 }
-func SecurityHeadersEnabled(v bool) SecurityHeadersOption { return securityheaders.Enabled(v) }
+func SecurityHeadersEnabled(v bool) SecurityHeadersOption { return secured.Enabled(v) }
 
 // ---- Compress ----
 type CompressConfig = compress.Config

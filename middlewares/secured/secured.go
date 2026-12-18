@@ -1,4 +1,4 @@
-package securityheaders
+package secured
 
 import (
 	"fmt"
@@ -40,6 +40,20 @@ func ErrorHandler(fn func(c vayu.Ctx, err error) error) Option {
 	return func(c *Config) { c.ErrorHandler = fn }
 }
 func Enabled(v bool) Option { return func(c *Config) { c.Enabled = &v } }
+
+// Basic returns a lightweight security headers middleware (SAMEORIGIN, no-referrer, HSTS).
+func Basic(opts ...Option) vayu.Middleware {
+	cfg := Config{
+		ContentTypeOptions: "nosniff",
+		FrameOptions:       "SAMEORIGIN",
+		ReferrerPolicy:     "no-referrer",
+		HSTSValue:          "max-age=31536000; includeSubDomains",
+		CSP:                "-",
+		PermissionsPol:     "-",
+		XSSProtection:      "-",
+	}
+	return New(cfg, opts...)
+}
 
 func New(cfg Config, opts ...Option) vayu.Middleware {
 	for _, o := range opts {

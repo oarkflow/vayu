@@ -12,6 +12,12 @@ func TestProtocolFlagsAndBannerURL(t *testing.T) {
 		DisableWebSocket: true,
 		DisableSSE:       true,
 	})
+	colored := app.Banner("[::]:8080")
+	if !strings.Contains(colored, "\x1b[") {
+		t.Fatalf("expected ANSI colors in banner, got:\n%s", colored)
+	}
+
+	t.Setenv("NO_COLOR", "1")
 	banner := app.Banner("[::]:8080")
 	if !strings.Contains(banner, "Listening on http://localhost:8080\n") {
 		t.Fatalf("expected clean localhost URL in banner, got:\n%s", banner)

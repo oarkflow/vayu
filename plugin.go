@@ -130,6 +130,18 @@ func (a *App) fireShutdown() {
 	}
 }
 
+const (
+	ansiReset     = "\x1b[0m"
+	ansiBoldCyan  = "\x1b[1;36m"
+	ansiBoldWhite = "\x1b[1;37m"
+	ansiBoldGreen = "\x1b[1;32m"
+	ansiYellow    = "\x1b[33m"
+	ansiBlue      = "\x1b[34m"
+	ansiMagenta   = "\x1b[35m"
+	ansiWhite     = "\x1b[37m"
+	ansiDimGray   = "\x1b[90m"
+)
+
 // Banner returns the startup banner text.
 func (a *App) Banner(addr string) string {
 	if a.cfg.Banner != "" {
@@ -139,11 +151,19 @@ func (a *App) Banner(addr string) string {
 	if name == "" {
 		name = "Vayu"
 	}
+	useColor := os.Getenv("NO_COLOR") == ""
+	c := func(code, s string) string {
+		if !useColor {
+			return s
+		}
+		return code + s + ansiReset
+	}
+
 	var b strings.Builder
 	b.WriteString("\n")
-	b.WriteString("  ╦  ╦┌─┐┬ ┬┬ ┬\n")
-	b.WriteString("  ╚╗╔╝├─┤└┬┘│ │\n")
-	b.WriteString("   ╚╝ ┴ ┴ ┴ └─┘  " + name + " v" + Version + "\n")
+	b.WriteString(c(ansiBoldCyan, "  ╦  ╦┌─┐┬ ┬┬ ┬") + "\n")
+	b.WriteString(c(ansiBoldCyan, "  ╚╗╔╝├─┤└┬┘│ │") + "\n")
+	b.WriteString(c(ansiBoldCyan, "   ╚╝ ┴ ┴ ┴ └─┘") + "  " + c(ansiBoldWhite, name) + " " + c(ansiYellow, "v"+Version) + "\n")
 	displayURL := addr
 	switch {
 	case strings.HasPrefix(addr, "[::]:"):
@@ -155,9 +175,14 @@ func (a *App) Banner(addr string) string {
 	case !strings.Contains(addr, "://"):
 		displayURL = "http://" + addr
 	}
-	b.WriteString(fmt.Sprintf("  ➜  Listening on %s\n", displayURL))
-	b.WriteString(fmt.Sprintf("  ➜  Routes: %d  Plugins: %d  Go: %s  CPUs: %d\n",
-		len(a.Routes()), len(a.Plugins()), runtime.Version(), runtime.NumCPU()))
+	arrow := c(ansiBoldGreen, "  ➜  ")
+	b.WriteString(arrow + c(ansiDimGray, "Listening on ") + c(ansiBoldCyan, displayURL) + "\n")
+	b.WriteString(arrow + fmt.Sprintf("%s %s  %s %s  %s %s  %s %s\n",
+		c(ansiDimGray, "Routes:"), c(ansiBoldWhite, fmt.Sprint(len(a.Routes()))),
+		c(ansiDimGray, "Plugins:"), c(ansiBoldWhite, fmt.Sprint(len(a.Plugins()))),
+		c(ansiDimGray, "Go:"), c(ansiWhite, runtime.Version()),
+		c(ansiDimGray, "CPUs:"), c(ansiWhite, fmt.Sprint(runtime.NumCPU())),
+	))
 	var protos []string
 	if a.cfg.Protocols&HTTP1 != 0 {
 		protos = append(protos, "HTTP/1.1")
@@ -175,10 +200,10 @@ func (a *App) Banner(addr string) string {
 		protos = append(protos, "SSE")
 	}
 	if len(protos) > 0 {
-		b.WriteString("  ➜  Protocols: " + strings.Join(protos, ", ") + "\n")
+		b.WriteString(arrow + c(ansiDimGray, "Protocols: ") + c(ansiMagenta, strings.Join(protos, ", ")) + "\n")
 	}
 	if names := a.Plugins(); len(names) > 0 {
-		b.WriteString("  ➜  Plugins: " + strings.Join(names, ", ") + "\n")
+		b.WriteString(arrow + c(ansiDimGray, "Plugins: ") + c(ansiBlue, strings.Join(names, ", ")) + "\n")
 	}
 	return b.String()
 }
