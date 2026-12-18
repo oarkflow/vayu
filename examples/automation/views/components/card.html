@@ -1,0 +1,28 @@
+@component("StatusBadge", id string, label string, ?bind string, ?cls string) {
+  @if(bind) {
+    <span id="${id}" class="badge ${cls | default ''}" data-spl-bind="${bind}">${label}</span>
+  } @else {
+    <span id="${id}" class="badge ${cls | default ''}">${label}</span>
+  }
+}
+
+@component("Card", title string, ?hint string) {
+  <article class="card">
+    <h2>${title}</h2>
+    @if(hint) {
+      <p class="hint">${hint}</p>
+    }
+    @slot
+  </article>
+}
+
+@component("LogPanel", id string, title string, ?bind string, ?initial string) {
+  <article class="card">
+    <h2>${title}</h2>
+    @if(bind) {
+      <pre id="${id}" class="console" data-spl-bind="${bind}">${initial | default "Loading..."}</pre>
+    } @else {
+      <pre id="${id}" class="console">${initial | default "Loading..."}</pre>
+    }
+  </article>
+}

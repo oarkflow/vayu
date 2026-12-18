@@ -7,6 +7,7 @@ require (
 	github.com/oarkflow/broker v0.0.3
 	github.com/oarkflow/rules v0.0.6
 	github.com/oarkflow/tcpguard v0.0.17
+	github.com/oarkflow/template v0.0.4
 	github.com/oarkflow/vayu v0.0.0
 )
 
@@ -14,7 +15,9 @@ require (
 	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/oarkflow/authz v0.0.8 // indirect
 	github.com/oarkflow/convert v0.0.6 // indirect
+	github.com/oarkflow/interpreter v0.0.13 // indirect
 	github.com/oarkflow/ip v0.0.11 // indirect
+	github.com/oarkflow/spl v0.0.10 // indirect
 	github.com/oarkflow/wuid v0.0.1 // indirect
 	github.com/oarkflow/zlog v0.0.4 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect

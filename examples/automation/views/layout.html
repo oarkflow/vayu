@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{{.Title}}</title>
-  <link rel="stylesheet" href="/assets/app.css?v={{.Version}}" />
+  <title>${title | default "Vayu Automation Hub"}</title>
+  <link rel="stylesheet" href="/assets/app.css?v=${version}" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span>
-      <strong>Vayu Automation Hub</strong>
-      <span class="badge">Flow · Queue · Cron · Events</span>
+      <strong>${appName | default "Vayu Automation Hub"}</strong>
+      <span class="badge">Flow · Broker · Rules · TCPGuard · WASM · WS · SSE</span>
     </div>
     <nav class="nav-links">
       <a href="/admin/ui" target="_blank">Admin Visual Editor</a>
@@ -19,8 +19,10 @@
     </nav>
   </header>
   <main class="container">
-    {{.Embed}}
+    @block("content") {
+      <p>No content provided.</p>
+    }
   </main>
-  <script src="/assets/app.js?v={{.Version}}" defer></script>
+  <script src="/assets/app.js?v=${version}" defer></script>
 </body>
 </html>

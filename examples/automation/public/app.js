@@ -11,6 +11,22 @@
   const wasmTamperBtn = document.getElementById("wasm-tamper-btn");
   const streamEntries = [];
 
+  function setSig(name, value, el) {
+    if (window.SPL && typeof window.SPL.setSignal === "function") {
+      window.SPL.setSignal(name, value);
+    }
+    if (el && el.textContent !== value) {
+      el.textContent = value;
+    }
+  }
+  function getSig(name, fallback) {
+    if (window.SPL && typeof window.SPL.getSignal === "function") {
+      const v = window.SPL.getSignal(name);
+      if (v !== undefined && v !== null) return v;
+    }
+    return fallback;
+  }
+
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let wasmExports = null;
@@ -94,19 +110,19 @@
       sharedBits.fill(0); kdfInput.fill(0); digest.fill(0);
 
       if (wasmStatus) {
-        wasmStatus.textContent = `WASM: ECDH Verified (${wasmSessionID.slice(0, 8)}…)`;
+        setSig("wasmStatus", `WASM: ECDH Verified (${wasmSessionID.slice(0, 8)}…)`, wasmStatus);
         wasmStatus.className = "badge pass";
       }
     } catch (err) {
       if (wasmStatus) {
-        wasmStatus.textContent = "WASM: Init Failed";
+        setSig("wasmStatus", "WASM: Init Failed", wasmStatus);
         wasmStatus.className = "badge fail";
       }
       pushStream("wasm", "init.error", { error: String(err) });
     }
   }
 
-  window.vayuUseWasm = () => Boolean(wasmToggle && wasmToggle.checked && wasmExports && wasmSessionID);
+  window.vayuUseWasm = () => Boolean(getSig("useWasm", wasmToggle ? wasmToggle.checked : false) && wasmExports && wasmSessionID);
   window.vayuSecuredFetch = async function securedWasmFetch(method, path, bodyObj, { tamperBody = false } = {}) {
     const plainStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
     const plainBytes = encoder.encode(plainStr);
@@ -166,25 +182,49 @@
   };
 
   function pushStream(transport, eventName, data) {
-    if (!streamLog) return;
     streamEntries.unshift({ at: new Date().toLocaleTimeString(), transport, event: eventName, data });
     if (streamEntries.length > 25) streamEntries.length = 25;
-    streamLog.textContent = JSON.stringify(streamEntries, null, 2);
+    setSig("streamLog", JSON.stringify(streamEntries, null, 2), streamLog);
   }
 
+  let refreshTimer = null;
+  let refreshInFlight = false;
+  let refreshQueued = false;
+
   async function refresh() {
-    const res = await fetch("/api/state");
-    const data = await res.json();
-    jobsLog.textContent = JSON.stringify(data.jobs || [], null, 2);
-    eventsLog.textContent = JSON.stringify({ events: data.events || [], heartbeats: data.heartbeats || 0 }, null, 2);
+    if (refreshInFlight) {
+      refreshQueued = true;
+      return;
+    }
+    refreshInFlight = true;
+    try {
+      const res = await fetch("/api/state");
+      const data = await res.json();
+      setSig("jobsLog", JSON.stringify(data.jobs || [], null, 2), jobsLog);
+      setSig("eventsLog", JSON.stringify({ events: data.events || [], heartbeats: data.heartbeats || 0 }, null, 2), eventsLog);
+    } finally {
+      refreshInFlight = false;
+      if (refreshQueued) {
+        refreshQueued = false;
+        scheduleRefresh(50);
+      }
+    }
+  }
+
+  function scheduleRefresh(delayMs = 120) {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      refresh();
+    }, delayMs);
   }
 
   async function post(url, body) {
     if (window.vayuUseWasm() && url.startsWith("/api/")) {
       const securedPath = url.replace("/api/", "/api/secured/");
       const res = await window.vayuSecuredFetch("POST", securedPath, body);
-      apiOut.textContent = JSON.stringify({ status: res.status, wasmEncrypted: res.encrypted, verifiedSig: res.verifiedSig, data: res.data }, null, 2);
-      setTimeout(refresh, 80);
+      setSig("apiOutput", JSON.stringify({ status: res.status, wasmEncrypted: res.encrypted, verifiedSig: res.verifiedSig, data: res.data }, null, 2), apiOut);
+      scheduleRefresh(120);
       return;
     }
     const res = await fetch(url, {
@@ -193,18 +233,18 @@
       body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json();
-    apiOut.textContent = JSON.stringify({ status: res.status, data }, null, 2);
-    setTimeout(refresh, 80);
+    setSig("apiOutput", JSON.stringify({ status: res.status, data }, null, 2), apiOut);
+    scheduleRefresh(120);
   }
 
   if (wasmTamperBtn) {
     wasmTamperBtn.addEventListener("click", async () => {
       if (!wasmExports || !wasmSessionID) {
-        apiOut.textContent = "WASM session not ready.";
+        setSig("apiOutput", "WASM session not ready.", apiOut);
         return;
       }
       const res = await window.vayuSecuredFetch("POST", "/api/secured/orders", { customer: "Mallory", amount: 500 }, { tamperBody: true });
-      apiOut.textContent = JSON.stringify({ mitmTamperTest: true, status: res.status, data: res.data }, null, 2);
+      setSig("apiOutput", JSON.stringify({ mitmTamperTest: true, status: res.status, data: res.data }, null, 2), apiOut);
     });
   }
   initWasm();
@@ -237,14 +277,14 @@
 
   if (typeof EventSource !== "undefined") {
     const es = new EventSource("/events/stream");
-    es.onopen = () => { if (sseStatus) sseStatus.textContent = "SSE: connected"; };
-    es.onerror = () => { if (sseStatus) sseStatus.textContent = "SSE: reconnecting"; };
+    es.onopen = () => { setSig("sseStatus", "SSE: connected", sseStatus); if (sseStatus) sseStatus.className = "badge pass"; };
+    es.onerror = () => { setSig("sseStatus", "SSE: reconnecting", sseStatus); if (sseStatus) sseStatus.className = "badge fail"; };
     liveEvents.forEach((ev) => {
       es.addEventListener(ev, (e) => {
         let payload = e.data;
         try { payload = JSON.parse(e.data); } catch {}
         pushStream("sse", ev, payload);
-        refresh();
+        scheduleRefresh();
       });
     });
   }
@@ -254,16 +294,17 @@
     if (typeof WebSocket === "undefined") return;
     const proto = location.protocol === "https:" ? "wss://" : "ws://";
     ws = new WebSocket(proto + location.host + "/ws/events");
-    ws.onopen = () => { if (wsStatus) wsStatus.textContent = "WS: connected"; };
+    ws.onopen = () => { setSig("wsStatus", "WS: connected", wsStatus); if (wsStatus) wsStatus.className = "badge pass"; };
     ws.onclose = () => {
-      if (wsStatus) wsStatus.textContent = "WS: reconnecting";
+      setSig("wsStatus", "WS: reconnecting", wsStatus);
+      if (wsStatus) wsStatus.className = "badge fail";
       setTimeout(connectWS, 1500);
     };
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data);
         pushStream("ws", msg.event || "message", msg.data);
-        refresh();
+        scheduleRefresh();
       } catch {
         pushStream("ws", "raw", e.data);
       }

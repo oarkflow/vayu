@@ -20,6 +20,7 @@ import (
 
 	"github.com/oarkflow/rules"
 	"github.com/oarkflow/rules/pkg/storage"
+	oarktpl "github.com/oarkflow/template"
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/json"
 	"github.com/oarkflow/vayu/middlewares/logger"
@@ -117,9 +118,16 @@ func newAutomationApp() (*vayu.App, *automationState) {
 
 	_, thisFile, _, _ := runtime.Caller(0)
 	baseDir := filepath.Dir(thisFile)
-	if err := app.Views(filepath.Join(baseDir, "views"), "layout"); err != nil {
-		log.Fatal(err)
-	}
+	splEngine := oarktpl.NewSPL(filepath.Join(baseDir, "views"), ".html").Config(oarktpl.SPLConfig{
+		Directory:  filepath.Join(baseDir, "views"),
+		Extension:  ".html",
+		SecureMode: false,
+		Globals: map[string]any{
+			"appName": "Vayu Automation Hub",
+			"version": assetVersion,
+		},
+	})
+	app.SetTemplateEngine(splEngine).Layout("layout")
 	app.Static("/assets", filepath.Join(baseDir, "public"))
 	app.SetTCPGuard(newOarkTCPGuard(baseDir))
 	app.Use(app.TCPGuardMiddleware())
@@ -343,7 +351,7 @@ func newAutomationApp() (*vayu.App, *automationState) {
 		return c.JSON(state.snapshot())
 	})
 	app.Get("/", func(c vayu.Ctx) error {
-		return c.Render("index", vayu.Map{"Title": "Vayu Automation Hub", "Version": assetVersion})
+		return c.Render("index", vayu.Map{"title": "Vayu Automation Hub", "version": assetVersion})
 	})
 
 	// 6. BCL graph workflows (workflows/*.bcl): iterators, loops, fan-out/fan-in, joins,
