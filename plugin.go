@@ -142,6 +142,8 @@ const (
 	ansiDimGray   = "\x1b[90m"
 )
 
+const localhost = "http://localhost"
+
 // Banner returns the startup banner text.
 func (a *App) Banner(addr string) string {
 	if a.cfg.Banner != "" {
@@ -159,30 +161,70 @@ func (a *App) Banner(addr string) string {
 		return code + s + ansiReset
 	}
 
+	reactor := a.cfg.Reactor
+	if reactor == "" {
+		reactor = "goroutine"
+	}
+
 	var b strings.Builder
-	b.WriteString("\n")
-	b.WriteString(c(ansiBoldCyan, "  ╦  ╦┌─┐┬ ┬┬ ┬") + "\n")
-	b.WriteString(c(ansiBoldCyan, "  ╚╗╔╝├─┤└┬┘│ │") + "\n")
-	b.WriteString(c(ansiBoldCyan, "   ╚╝ ┴ ┴ ┴ └─┘") + "  " + c(ansiBoldWhite, name) + " " + c(ansiYellow, "v"+Version) + "\n")
+	writeC := func(code, s string) {
+		if !useColor {
+			b.WriteString(s)
+			return
+		}
+		b.WriteString(code)
+		b.WriteString(s)
+		b.WriteString(ansiReset)
+	}
+	b.WriteByte('\n')
+	writeC(ansiBoldCyan, "  ╦  ╦┌─┐┬ ┬┬ ┬")
+	b.WriteString("   ")
+	writeC(ansiBoldWhite, name)
+	b.WriteString("  ")
+	writeC(ansiYellow, "v"+Version)
+	b.WriteByte('\n')
+	writeC(ansiBoldCyan, "  ╚╗╔╝├─┤└┬┘│ │")
+	b.WriteString("   ")
+	writeC(ansiDimGray, fmt.Sprintf("%s/%s · %s · %d CPUs", runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU()))
+	b.WriteByte('\n')
+	writeC(ansiBoldCyan, "   ╚╝ ┴ ┴ ┴ └─┘")
+	b.WriteString("   ")
+	writeC(ansiDimGray, "───────────────────────────────────────────")
+	b.WriteByte('\n')
 	displayURL := addr
 	switch {
 	case strings.HasPrefix(addr, "[::]:"):
-		displayURL = "http://localhost:" + strings.TrimPrefix(addr, "[::]:")
+		displayURL = localhost + ":" + strings.TrimPrefix(addr, "[::]:")
 	case strings.HasPrefix(addr, "0.0.0.0:"):
-		displayURL = "http://localhost:" + strings.TrimPrefix(addr, "0.0.0.0:")
+		displayURL = localhost + ":" + strings.TrimPrefix(addr, "0.0.0.0:")
 	case strings.HasPrefix(addr, ":"):
-		displayURL = "http://localhost" + addr
+		displayURL = localhost + addr
 	case !strings.Contains(addr, "://"):
 		displayURL = "http://" + addr
 	}
 	arrow := c(ansiBoldGreen, "  ➜  ")
-	b.WriteString(arrow + c(ansiDimGray, "Listening on ") + c(ansiBoldCyan, displayURL) + "\n")
-	b.WriteString(arrow + fmt.Sprintf("%s %s  %s %s  %s %s  %s %s\n",
-		c(ansiDimGray, "Routes:"), c(ansiBoldWhite, fmt.Sprint(len(a.Routes()))),
-		c(ansiDimGray, "Plugins:"), c(ansiBoldWhite, fmt.Sprint(len(a.Plugins()))),
-		c(ansiDimGray, "Go:"), c(ansiWhite, runtime.Version()),
-		c(ansiDimGray, "CPUs:"), c(ansiWhite, fmt.Sprint(runtime.NumCPU())),
-	))
+	b.WriteString(arrow)
+	writeC(ansiDimGray, "Local:     ")
+	writeC(ansiBoldCyan, displayURL)
+	b.WriteByte('\n')
+	b.WriteString(arrow)
+	writeC(ansiDimGray, "PID:       ")
+	writeC(ansiYellow, fmt.Sprint(os.Getpid()))
+	b.WriteString("  ")
+	writeC(ansiDimGray, "·")
+	b.WriteString("  ")
+	writeC(ansiDimGray, "Reactor: ")
+	writeC(ansiWhite, reactor)
+	b.WriteByte('\n')
+	b.WriteString(arrow)
+	writeC(ansiDimGray, "Routes:    ")
+	writeC(ansiBoldWhite, fmt.Sprint(len(a.Routes())))
+	b.WriteString("  ")
+	writeC(ansiDimGray, "·")
+	b.WriteString("  ")
+	writeC(ansiDimGray, "Plugins: ")
+	writeC(ansiBoldWhite, fmt.Sprint(len(a.Plugins())))
+	b.WriteByte('\n')
 	var protos []string
 	if a.cfg.Protocols&HTTP1 != 0 {
 		protos = append(protos, "HTTP/1.1")
@@ -200,10 +242,16 @@ func (a *App) Banner(addr string) string {
 		protos = append(protos, "SSE")
 	}
 	if len(protos) > 0 {
-		b.WriteString(arrow + c(ansiDimGray, "Protocols: ") + c(ansiMagenta, strings.Join(protos, ", ")) + "\n")
+		b.WriteString(arrow)
+		b.WriteString(c(ansiDimGray, "Protocols: "))
+		b.WriteString(c(ansiMagenta, strings.Join(protos, ", ")))
+		b.WriteString("\n")
 	}
 	if names := a.Plugins(); len(names) > 0 {
-		b.WriteString(arrow + c(ansiDimGray, "Plugins: ") + c(ansiBlue, strings.Join(names, ", ")) + "\n")
+		b.WriteString(arrow)
+		b.WriteString(c(ansiDimGray, "Loaded:    "))
+		b.WriteString(c(ansiBlue, strings.Join(names, ", ")))
+		b.WriteString("\n")
 	}
 	return b.String()
 }
