@@ -19,7 +19,7 @@
     <p class="subtitle">Powered by <code>oarkflow/spl</code> components &amp; signals, <code>oarkflow/broker</code>, <code>oarkflow/rules</code>, <code>oarkflow/tcpguard</code>, <code>WASM</code> (ECDH + encrypted req/resp), <code>WebSocket</code>, and <code>SSE</code>.</p>
   </div>
   <div class="row">
-    <StatusBadge id="wasm-status" bind="wasmStatus" label="WASM: initializing" />
+    @render("StatusBadge", {"id": "wasm-status", "bind": "wasmStatus", "label": "WASM: initializing"})
     <label class="inline-check"><input id="wasm-toggle" type="checkbox" data-spl-model="useWasm" checked /> WASM Encrypted</label>
     <button id="wasm-tamper-btn" class="btn btn-ghost">Test MITM Tamper</button>
     <button id="refresh-btn" class="btn btn-ghost">Refresh State</button>
@@ -64,16 +64,18 @@
 </article>
 
 <div class="grid">
-  <Card title="1. Run Multi-Step Workflow (app.Flow)" hint="Validates order, evaluates VIP branch via oarkflow/rules (amount >= 100), queues job via oarkflow/broker, and emits order.completed.">
+  @render("Card", {"title": "1. Run Multi-Step Workflow (app.Flow)", "hint": "Validates order, evaluates VIP branch via oarkflow/rules (amount >= 100), queues job via oarkflow/broker, and emits order.completed."}) {
     <form id="order-form" class="stack">
       <label>Customer <input id="order-customer" data-spl-model="customer" value="Alice" required /></label>
       <label>Amount ($) <input id="order-amount" data-spl-model="amount" type="number" step="0.01" value="150" required /></label>
-      <div class="hint">Preview: <strong data-spl-bind="customer">Alice</strong> · $<span data-spl-bind="amount">150</span></div>
+      @watch(customer) {
+        <div class="hint">Preview: <strong data-spl-bind="customer">Alice</strong> · $<span data-spl-bind="amount">150</span></div>
+      }
       <button type="submit" class="btn btn-primary">Execute Order Flow</button>
     </form>
-  </Card>
+  }
 
-  <Card title="2. Enqueue Background Job (Publish / Consume)" hint="Publishes directly to the fulfillment queue processed asynchronously by oarkflow/broker.">
+  @render("Card", {"title": "2. Enqueue Background Job (Publish / Consume)", "hint": "Publishes directly to the fulfillment queue processed asynchronously by oarkflow/broker."}) {
     <form id="job-form" class="stack">
       <label>Task Name <input id="job-task" data-spl-model="taskName" value="send-invoice-email" required /></label>
       <button type="submit" class="btn btn-accent">Enqueue Job</button>
@@ -81,12 +83,12 @@
     <div class="divider"></div>
     <h2>3. Emit Event (Emit / OnEvent)</h2>
     <button id="emit-report-btn" class="btn btn-ghost">Emit <code>report.ready</code></button>
-  </Card>
+  }
 </div>
 
 <div class="grid">
-  <LogPanel id="jobs-log" bind="jobsLog" title="Processed Queue Jobs (oarkflow/broker)" initial="Loading..." />
-  <LogPanel id="events-log" bind="eventsLog" title="Emitted Events (OnEvent) &amp; Heartbeats" initial="Loading..." />
+  @render("LogPanel", {"id": "jobs-log", "bind": "jobsLog", "title": "Processed Queue Jobs (oarkflow/broker)", "initial": "Loading..."})
+  @render("LogPanel", {"id": "events-log", "bind": "eventsLog", "title": "Emitted Events (OnEvent) & Heartbeats", "initial": "Loading..."})
 </div>
 
 <article class="card">
@@ -96,13 +98,13 @@
       <p class="hint">Real-time events from workflows, <code>oarkflow/broker</code> workers, and bidirectional WebSocket triggers.</p>
     </div>
     <div class="row">
-      <StatusBadge id="ws-status" bind="wsStatus" label="WS: connecting" />
-      <StatusBadge id="sse-status" bind="sseStatus" label="SSE: connecting" />
+      @render("StatusBadge", {"id": "ws-status", "bind": "wsStatus", "label": "WS: connecting"})
+      @render("StatusBadge", {"id": "sse-status", "bind": "sseStatus", "label": "SSE: connecting"})
       <button id="ws-send-btn" class="btn btn-accent">Send via WebSocket</button>
     </div>
   </div>
   <pre id="stream-log" class="console" data-spl-bind="streamLog">Waiting for live WebSocket / SSE events...</pre>
 </article>
 
-<LogPanel id="api-output" bind="apiOutput" title="Last API Response" initial="Ready." />
+@render("LogPanel", {"id": "api-output", "bind": "apiOutput", "title": "Last API Response", "initial": "Ready."})
 }

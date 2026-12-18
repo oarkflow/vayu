@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vayu Workflow Editor</title>
+<style>/*EDITOR_CSS*/</style></head><body>
+<header>
+  <strong>Vayu Workflow Editor</strong>
+  <select id="wf" title="Workflow"></select>
+  <button id="b-new">New</button>
+  <span id="newbox" hidden><input id="newname" placeholder="workflow-name" size="18"> <button id="b-create" class="pri">Create</button> <button id="b-cancel">×</button></span>
+  <button id="b-layout" title="Re-arrange nodes">Auto layout</button>
+  <button id="b-fit" title="Fit graph to view">Fit</button>
+  <button id="b-zout" title="Zoom out">−</button><span id="zchip" class="chip">100%</span><button id="b-zin" title="Zoom in">+</button>
+  <span class="sp"></span>
+  <input id="token" type="password" placeholder="admin token" size="14" hidden>
+  <span id="vchip" class="chip">…</span>
+  <span id="dchip" class="chip warn" hidden>unsaved</span>
+  <button id="b-validate">Validate</button>
+  <button id="b-save" class="pri">Save</button>
+  <button id="b-del" class="danger">Delete</button>
+</header>
+<div id="app">
+  <aside id="palette"><input id="psearch" class="f2" placeholder="Search nodes…"><div id="plist"></div>
+    <h4>Custom type</h4><div class="row"><input id="ctype" placeholder="my.node"><button id="b-cadd">Add</button></div>
+    <p class="hint">Drag onto the canvas or click to add. Drag from a node's right-hand port to another node to connect.</p>
+  </aside>
+  <main id="stage"><svg id="svg"></svg><div id="empty" hidden>This workflow has no nodes yet.<br>Drag one from the palette.</div></main>
+  <aside id="panel"><div id="tabs"></div><div id="body"></div></aside>
+</div>
+<div id="toast"></div>
+<script>/*EDITOR_JS*/</script></body></html>

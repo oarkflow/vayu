@@ -359,7 +359,10 @@ func newAutomationApp() (*vayu.App, *automationState) {
 	// Each is mounted at POST /api/wf/<name>.
 	registerGraphWorkflows(app)
 
-	app.MountAdmin("/admin") // visual editor at /admin/ui
+	app.SetEditorHandler(func(c vayu.Ctx) error {
+		return c.RenderWithoutLayout("editor", vayu.Map{"title": "Vayu Workflow Editor", "version": assetVersion})
+	})
+	app.MountAdmin("/admin") // SPL visual editor at /admin/ui
 	app.SSETrigger("/events/stream", "*")
 	app.WSEventTrigger("/ws/events", "*")
 	return app, state

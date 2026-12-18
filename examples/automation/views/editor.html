@@ -1,0 +1,29 @@
+@import("components/editor_parts.html")
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${title | default "Vayu Workflow Editor"}</title>
+  <link rel="stylesheet" href="/assets/editor.css?v=${version}" />
+</head>
+<body>
+  @signal(zoomPct = "100%")
+  @signal(validText = "…")
+  @signal(dirty = false)
+  @signal(activeTab = "inspect")
+
+  @render("EditorToolbar", {"title": "Vayu Workflow Editor"})
+
+  <div id="app">
+    @render("PaletteSidebar")
+    <main id="stage">
+      <svg id="svg"></svg>
+      <div id="empty" hidden>This workflow has no nodes yet.<br />Drag one from the palette.</div>
+    </main>
+    @render("InspectorPanel")
+  </div>
+  <div id="toast"></div>
+  <script src="/assets/editor.js?v=${version}" defer></script>
+</body>
+</html>

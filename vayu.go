@@ -204,6 +204,7 @@ type App struct {
 	ruleEngine         atomic.Pointer[ruleEngineHolder]
 	broker             atomic.Pointer[brokerHolder]
 	tcpGuard           atomic.Pointer[tcpGuardHolder]
+	customEditorUI     Handler
 	inFlightReqs       atomic.Int64
 	lastResSample      atomic.Pointer[resourceSample]
 	resSampleMu        sync.Mutex

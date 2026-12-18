@@ -307,11 +307,25 @@ func adminLoopbackMiddleware() Middleware {
 	}
 }
 
+// SetEditorHandler overrides the default built-in workflow editor UI handler
+// served at {prefix}/ui by MountAdmin (for example, to render via SPL).
+func (a *App) SetEditorHandler(h Handler) *App {
+	if a != nil {
+		a.customEditorUI = h
+	}
+	return a
+}
+
 func (a *App) mountAdminRoutes(prefix string, mw ...Middleware) {
 	prefix = "/" + strings.Trim(prefix, "/")
 	g := a.Group(prefix, mw...)
 	g.Get("/healthz", func(c Ctx) error { return c.JSON(Map{"status": "ok"}) })
-	g.Get("/ui", editorHandler)
+	g.Get("/ui", func(c Ctx) error {
+		if a.customEditorUI != nil {
+			return a.customEditorUI(c)
+		}
+		return editorHandler(c)
+	})
 	g.Get("/workflows", func(c Ctx) error { return c.JSON(a.Workflows()) })
 	g.Post("/workflows", func(c Ctx) error {
 		def, err := a.LoadWorkflowJSON(c.Body())

@@ -44,8 +44,14 @@ func TestAutomationFlowQueueEventsAndUI(t *testing.T) {
 	if status, _, err := client.Get(base + "/assets/app.js"); err != nil || status != 200 {
 		t.Fatalf("GET /assets/app.js expected 200, got %d (err=%v)", status, err)
 	}
-	if status, _, err := client.Get(base + "/admin/ui"); err != nil || status != 200 {
-		t.Fatalf("GET /admin/ui expected 200, got %d (err=%v)", status, err)
+	if status, uiBody, err := client.Get(base + "/admin/ui"); err != nil || status != 200 || !strings.Contains(string(uiBody), `id="token"`) || !strings.Contains(string(uiBody), `id="b-save"`) || !strings.Contains(string(uiBody), `editor.js`) {
+		t.Fatalf("GET /admin/ui expected SPL editor DOM, got %d %s (err=%v)", status, string(uiBody), err)
+	}
+	if status, _, err := client.Get(base + "/assets/editor.css"); err != nil || status != 200 {
+		t.Fatalf("GET /assets/editor.css expected 200, got %d (err=%v)", status, err)
+	}
+	if status, _, err := client.Get(base + "/assets/editor.js"); err != nil || status != 200 {
+		t.Fatalf("GET /assets/editor.js expected 200, got %d (err=%v)", status, err)
 	}
 
 	// 2. Multi-step Flow (VIP branch via github.com/oarkflow/rules) -> publishes job & emits event
