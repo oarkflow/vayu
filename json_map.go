@@ -88,11 +88,9 @@ func appendJSONValue(buf []byte, v any) ([]byte, bool) {
 	case float64:
 		return strconv.AppendFloat(buf, t, 'g', -1, 64), true
 	case Map:
-		b, ok := encodeMapJSON(t)
-		return append(buf, b...), ok
+		return encodeMapJSONInto(buf, t)
 	case map[string]any:
-		b, ok := encodeMapJSON(t)
-		return append(buf, b...), ok
+		return encodeMapJSONInto(buf, Map(t))
 	case []string:
 		buf = append(buf, '[')
 		for i, s := range t {

@@ -2,6 +2,7 @@ package vayu
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -309,31 +310,36 @@ func writeSimpleError(bw *bufio.Writer, err error) {
 
 func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 	// Request line.
-	line, err := readLine(br, a.cfg.MaxHeaderBytes)
+	line, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
 	if err != nil {
 		return nil, false, err
 	}
-	if line == "" { // tolerate a leading blank line
-		line, err = readLine(br, a.cfg.MaxHeaderBytes)
+	if len(line) == 0 { // tolerate a leading blank line
+		line, err = readLineBytes(br, a.cfg.MaxHeaderBytes)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	parts := strings.SplitN(line, " ", 3)
-	if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/") {
+	sp1 := bytes.IndexByte(line, ' ')
+	if sp1 <= 0 {
 		return nil, false, Err(400, "bad request line")
 	}
-	method := internMethod(parts[0])
-	target := parts[1]
-	version := parts[2]
+	sp2Rel := bytes.IndexByte(line[sp1+1:], ' ')
+	if sp2Rel < 0 {
+		return nil, false, Err(400, "bad request line")
+	}
+	sp2 := sp1 + 1 + sp2Rel
+	if sp2+1 >= len(line) || !bytes.HasPrefix(line[sp2+1:], []byte("HTTP/")) {
+		return nil, false, Err(400, "bad request line")
+	}
+	method := internMethodBytes(line[:sp1])
+	target := unsafeStr(line[sp1+1 : sp2])
+	version := unsafeStr(line[sp2+1:])
 
 	c := getCtx(a)
 	c.method = method
 	c.protocol = "http1"
 	c.conn = conn
-	if ra, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-		c.remoteIP = ra.IP.String()
-	}
 	if method == "CONNECT" {
 		c.authority = target
 		c.path = "/"
@@ -382,7 +388,7 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 	chunked := false
 	keepAlive := version == "HTTP/1.1"
 	for {
-		hl, err := readLine(br, a.cfg.MaxHeaderBytes)
+		hl, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
 		if err != nil {
 			return nil, false, err
 		}
@@ -390,15 +396,17 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 		if total > a.cfg.MaxHeaderBytes {
 			return nil, false, Err(431, "headers too large")
 		}
-		if hl == "" {
+		if len(hl) == 0 {
 			break
 		}
-		i := strings.IndexByte(hl, ':')
+		i := bytes.IndexByte(hl, ':')
 		if i <= 0 {
 			return nil, false, Err(400, "bad header")
 		}
-		key := internHeaderKey(strings.TrimSpace(hl[:i]))
-		val := strings.TrimSpace(hl[i+1:])
+		keyBytes := bytes.TrimSpace(hl[:i])
+		valBytes := bytes.TrimSpace(hl[i+1:])
+		key := internHeaderKeyBytes(keyBytes)
+		val := unsafeStr(valBytes)
 		if !c.setCommonHeader(key, val) {
 			c.headers[key] = append(c.headers[key], val)
 		}
@@ -503,6 +511,35 @@ func readLine(br *bufio.Reader, max int) (string, error) {
 		end--
 	}
 	return string(line[:end]), nil
+}
+
+// readLineBytes reads a line for hot HTTP parsing without copying it into a
+// string. The returned slice aliases bufio.Reader and is valid until the next
+// buffer fill; callers must consume it during request parsing.
+func readLineBytes(br *bufio.Reader, max int) ([]byte, error) {
+	line, err := br.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		full, ferr := br.ReadString('\n')
+		if ferr != nil {
+			return nil, ferr
+		}
+		combined := string(line) + full
+		if len(combined) > max {
+			return nil, Err(431, "line too large")
+		}
+		return []byte(strings.TrimRight(combined, "\r\n")), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(line) > max {
+		return nil, Err(431, "line too large")
+	}
+	end := len(line)
+	for end > 0 && (line[end-1] == '\n' || line[end-1] == '\r') {
+		end--
+	}
+	return line[:end], nil
 }
 
 func readChunked(br *bufio.Reader, max int64) ([]byte, error) {

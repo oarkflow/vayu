@@ -11,6 +11,8 @@ build:
 
 bench:
 	go test -run=NONE -bench=. -benchmem .
+bench-compare:
+	cd bench && ./run.sh
 
 examples:
 	go build -o bin/api ./examples/api
