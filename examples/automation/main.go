@@ -121,6 +121,7 @@ func newAutomationApp() (*vayu.App, *automationState) {
 		log.Fatal(err)
 	}
 	app.Static("/assets", filepath.Join(baseDir, "public"))
+	wasmAuth := setupWasmSecurity(app, filepath.Join(baseDir, "public"))
 
 	// Interchangeable RuleEngine powered by github.com/oarkflow/rules
 	// (defaults to vayu.BuiltinRuleEngine when not set).
@@ -205,11 +206,13 @@ func newAutomationApp() (*vayu.App, *automationState) {
 
 	app.Consume("fulfillment", func(c vayu.Ctx) error {
 		payload := c.Var("data")
-		state.addJob(vayu.Map{
+		entry := vayu.Map{
 			"queue": "fulfillment",
 			"data":  payload,
 			"at":    time.Now().Format(time.RFC3339),
-		})
+		}
+		state.addJob(entry)
+		app.Emit("job.processed", entry)
 		return nil
 	})
 
@@ -246,7 +249,7 @@ func newAutomationApp() (*vayu.App, *automationState) {
 	})
 
 	// 3. Multi-step HTTP-bound workflow (app.Flow -> Then -> If -> Publish -> Emit)
-	app.Flow("order-pipeline").
+	orderFlow := app.Flow("order-pipeline").
 		Then(
 			vayu.Named("validate", func(c vayu.Ctx) error {
 				var req struct {
@@ -286,8 +289,9 @@ func newAutomationApp() (*vayu.App, *automationState) {
 				app.Emit("order.completed", order)
 				return c.JSON(vayu.Map{"status": "processed", "order": order})
 			}),
-		).
-		On("POST", "/api/orders")
+		)
+	orderFlow.On("POST", "/api/orders")
+	app.Route("POST", "/api/secured/orders").Use(wasmAuth).Then(orderFlow.Handler())
 
 	// 4. Cron + interval triggers
 	_ = app.Schedule("morning-report", "0 9 * * 1-5", func(c vayu.Ctx) error {
@@ -299,17 +303,17 @@ func newAutomationApp() (*vayu.App, *automationState) {
 		return nil
 	})
 
-	// 5. Direct queue & event HTTP endpoints + UI routes
-	app.Post("/api/jobs", func(c vayu.Ctx) error {
+	// 5. Direct queue & event HTTP endpoints + WASM-secured endpoints + UI routes
+	jobsHandler := func(c vayu.Ctx) error {
 		data := c.JSONData()
 		app.Publish("fulfillment", data)
 		return c.JSON(vayu.Map{"queued": true, "data": data})
-	})
-	app.Post("/api/events/report", func(c vayu.Ctx) error {
+	}
+	reportHandler := func(c vayu.Ctx) error {
 		app.Emit("report.ready", vayu.Map{"source": "manual", "at": time.Now().Format(time.RFC3339)})
 		return c.JSON(vayu.Map{"emitted": "report.ready"})
-	})
-	app.Post("/api/events/emit", func(c vayu.Ctx) error {
+	}
+	emitHandler := func(c vayu.Ctx) error {
 		var req struct {
 			Event string `json:"event"`
 			Data  any    `json:"data"`
@@ -319,6 +323,16 @@ func newAutomationApp() (*vayu.App, *automationState) {
 		}
 		app.Emit(req.Event, req.Data)
 		return c.JSON(vayu.Map{"emitted": req.Event})
+	}
+	app.Post("/api/jobs", jobsHandler)
+	app.Post("/api/events/report", reportHandler)
+	app.Post("/api/events/emit", emitHandler)
+
+	app.Route("POST", "/api/secured/jobs").Use(wasmAuth).Then(jobsHandler)
+	app.Route("POST", "/api/secured/events/report").Use(wasmAuth).Then(reportHandler)
+	app.Route("POST", "/api/secured/events/emit").Use(wasmAuth).Then(emitHandler)
+	app.Route("POST", "/api/secured/wf/:name").Use(wasmAuth).Then(func(c vayu.Ctx) error {
+		return app.RunWorkflow(c.Params("name"), c)
 	})
 	app.Post("/api/actions/notify", func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{"accepted": true, "received_at": time.Now().Format(time.RFC3339)})

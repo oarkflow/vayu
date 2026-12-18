@@ -1,9 +1,14 @@
 <section class="hero">
   <div>
     <h1>Workflow, Queue &amp; Scheduler Control Plane</h1>
-    <p class="subtitle">Demonstrates <code>app.Flow</code> (<code>Then</code> / <code>If</code> / <code>On</code>), <code>Publish</code> / <code>Consume</code>, <code>Emit</code> / <code>OnEvent</code>, <code>Schedule</code>, <code>Every</code>, and <code>/admin/ui</code>.</p>
+    <p class="subtitle">Demonstrates <code>app.Flow</code>, BCL graph workflows, <code>github.com/oarkflow/broker</code> (<code>Publish</code> / <code>Consume</code>), <code>WebSocket</code> (<code>/ws/events</code>), <code>SSE</code> (<code>/events/stream</code>), <code>WASM</code> (ECDH + encrypted req/resp), <code>Schedule</code>, and <code>/admin/ui</code>.</p>
   </div>
-  <button id="refresh-btn" class="btn btn-ghost">Refresh State</button>
+  <div class="row">
+    <span id="wasm-status" class="badge">WASM: initializing</span>
+    <label class="hint"><input id="wasm-toggle" type="checkbox" checked /> WASM Encrypted</label>
+    <button id="wasm-tamper-btn" class="btn btn-ghost">Test MITM Tamper</button>
+    <button id="refresh-btn" class="btn btn-ghost">Refresh State</button>
+  </div>
 </section>
 
 <article class="card" id="graph-section">
@@ -77,6 +82,21 @@
     <pre id="events-log" class="console">Loading...</pre>
   </article>
 </div>
+
+<article class="card">
+  <div class="section-head">
+    <div>
+      <h2>Live Stream (WebSocket + SSE)</h2>
+      <p class="hint">Real-time events from workflows, <code>oarkflow/broker</code> workers, and bidirectional WebSocket triggers.</p>
+    </div>
+    <div class="row">
+      <span id="ws-status" class="badge">WS: connecting</span>
+      <span id="sse-status" class="badge">SSE: connecting</span>
+      <button id="ws-send-btn" class="btn btn-accent">Send via WebSocket</button>
+    </div>
+  </div>
+  <pre id="stream-log" class="console">Waiting for live WebSocket / SSE events...</pre>
+</article>
 
 <article class="card">
   <h2>Last API Response</h2>

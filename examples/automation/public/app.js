@@ -2,6 +2,175 @@
   const jobsLog = document.getElementById("jobs-log");
   const eventsLog = document.getElementById("events-log");
   const apiOut = document.getElementById("api-output");
+  const streamLog = document.getElementById("stream-log");
+  const wsStatus = document.getElementById("ws-status");
+  const sseStatus = document.getElementById("sse-status");
+  const wsSendBtn = document.getElementById("ws-send-btn");
+  const wasmStatus = document.getElementById("wasm-status");
+  const wasmToggle = document.getElementById("wasm-toggle");
+  const wasmTamperBtn = document.getElementById("wasm-tamper-btn");
+  const streamEntries = [];
+
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  let wasmExports = null;
+  let wasmSessionID = "";
+
+  function bytesToHex(u8) {
+    return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+  function toHex32(n) {
+    return (n >>> 0).toString(16).padStart(8, "0");
+  }
+  function wasmCrypt(bytes, nonce32, ts32) {
+    if (!wasmExports || bytes.length === 0) return bytes;
+    const mem = new Uint8Array(wasmExports.memory.buffer);
+    const offset = 1024;
+    if (offset + bytes.length > mem.length) throw new Error("payload too large");
+    mem.set(bytes, offset);
+    wasmExports.xor_crypt(offset, bytes.length, nonce32 | 0, ts32 | 0);
+    return mem.slice(offset, offset + bytes.length);
+  }
+  function wasmMacHex(bytes, nonce32, ts32) {
+    const mem = new Uint8Array(wasmExports.memory.buffer);
+    const offset = 1024;
+    if (offset + bytes.length > mem.length) throw new Error("mac input too large");
+    mem.set(bytes, offset);
+    const lo = wasmExports.mac_tag(offset, bytes.length, nonce32 | 0, ts32 | 0);
+    const hi = wasmExports.mac_tag_hi(offset, bytes.length, nonce32 | 0, ts32 | 0);
+    return toHex32(hi) + toHex32(lo);
+  }
+
+  async function initWasm() {
+    try {
+      const intResp = await fetch("/wasm/integrity.json");
+      if (!intResp.ok) throw new Error(`integrity manifest failed: ${intResp.status}`);
+      const manifest = await intResp.json();
+      const expectedWasmHash = (manifest.wasm_sha256 || "").toLowerCase();
+      const expectedJSHash = (manifest.main_js_sha256 || "").toLowerCase();
+      const wasmURL = manifest.wasm_path || "/assets/security.wasm";
+
+      const wasmResp = await fetch(wasmURL);
+      if (!wasmResp.ok) throw new Error(`wasm fetch failed: ${wasmResp.status}`);
+      const wasmBuf = await wasmResp.arrayBuffer();
+      const actualWasmHash = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", wasmBuf)));
+      if (expectedWasmHash && actualWasmHash !== expectedWasmHash) {
+        throw new Error(`WASM integrity mismatch: got ${actualWasmHash}, want ${expectedWasmHash}`);
+      }
+
+      const { instance } = await WebAssembly.instantiate(wasmBuf);
+      wasmExports = Object.freeze({ ...instance.exports });
+
+      const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+      const clientPubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+      const hsResp = await fetch("/wasm/handshake", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_pub: bytesToHex(clientPubRaw), wasm_hash: actualWasmHash, js_hash: expectedJSHash }),
+      });
+      if (!hsResp.ok) throw new Error(`handshake failed: ${hsResp.status}`);
+      const hs = await hsResp.json();
+      wasmSessionID = hs.session_id;
+
+      const serverPubKey = await crypto.subtle.importKey("raw", hexToBytes(hs.server_pub), { name: "ECDH", namedCurve: "P-256" }, false, []);
+      const sharedBits = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: serverPubKey }, kp.privateKey, 256));
+      const sidBytes = encoder.encode(wasmSessionID);
+      const wBytes = encoder.encode(actualWasmHash);
+      const jBytes = encoder.encode(expectedJSHash);
+      const kdfInput = new Uint8Array(sharedBits.length + sidBytes.length + wBytes.length + jBytes.length);
+      let pos = 0;
+      kdfInput.set(sharedBits, pos); pos += sharedBits.length;
+      kdfInput.set(sidBytes, pos); pos += sidBytes.length;
+      kdfInput.set(wBytes, pos); pos += wBytes.length;
+      kdfInput.set(jBytes, pos);
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", kdfInput));
+      const view = new DataView(digest.buffer);
+      wasmExports.set_session_key(view.getInt32(0, true), view.getInt32(4, true), view.getInt32(8, true), view.getInt32(12, true));
+      sharedBits.fill(0); kdfInput.fill(0); digest.fill(0);
+
+      if (wasmStatus) {
+        wasmStatus.textContent = `WASM: ECDH Verified (${wasmSessionID.slice(0, 8)}…)`;
+        wasmStatus.className = "badge pass";
+      }
+    } catch (err) {
+      if (wasmStatus) {
+        wasmStatus.textContent = "WASM: Init Failed";
+        wasmStatus.className = "badge fail";
+      }
+      pushStream("wasm", "init.error", { error: String(err) });
+    }
+  }
+
+  window.vayuUseWasm = () => Boolean(wasmToggle && wasmToggle.checked && wasmExports && wasmSessionID);
+  window.vayuSecuredFetch = async function securedWasmFetch(method, path, bodyObj, { tamperBody = false } = {}) {
+    const plainStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
+    const plainBytes = encoder.encode(plainStr);
+    const rand = new Uint32Array(1);
+    crypto.getRandomValues(rand);
+    const nonce32 = rand[0] >>> 0;
+    const nonceHex = toHex32(nonce32);
+    const ts32 = Math.floor(Date.now() / 1000) >>> 0;
+    const tsStr = String(ts32);
+
+    const cipherBytes = wasmCrypt(plainBytes, nonce32, ts32);
+    const prefix = encoder.encode(`${method}\n${path}\n${tsStr}\n${nonceHex}\n`);
+    const macInput = new Uint8Array(prefix.length + cipherBytes.length);
+    macInput.set(prefix, 0);
+    macInput.set(cipherBytes, prefix.length);
+    const sig = wasmMacHex(macInput, nonce32, ts32);
+
+    const wireBytes = cipherBytes.slice();
+    if (tamperBody && wireBytes.length > 0) wireBytes[0] ^= 0x01;
+
+    const resp = await fetch(path, {
+      method,
+      headers: {
+        Accept: "application/problem+json, application/json",
+        "Content-Type": "application/octet-stream",
+        "X-Vayu-Client": "wasm-v1",
+        "X-Vayu-Session": wasmSessionID,
+        "X-Vayu-Timestamp": tsStr,
+        "X-Vayu-Nonce": nonceHex,
+        "X-Vayu-Signature": sig,
+        "X-Vayu-Encrypted": "1",
+      },
+      body: wireBytes.length > 0 ? wireBytes : undefined,
+    });
+
+    const respBytes = new Uint8Array(await resp.arrayBuffer());
+    const respSig = resp.headers.get("X-Vayu-Resp-Sig");
+    const respEnc = resp.headers.get("X-Vayu-Encrypted") === "1";
+    let text = "";
+    if (respEnc && respSig) {
+      const respNonce = (nonce32 ^ 0xA5A5A5A5) >>> 0;
+      const rPrefix = encoder.encode(`${resp.status}\n${tsStr}\n${nonceHex}\n`);
+      const rMacInput = new Uint8Array(rPrefix.length + respBytes.length);
+      rMacInput.set(rPrefix, 0);
+      rMacInput.set(respBytes, rPrefix.length);
+      const expectedRespSig = wasmMacHex(rMacInput, respNonce, ts32);
+      if (expectedRespSig !== respSig.toLowerCase()) {
+        throw new Error(`MITM response tamper detected (got ${respSig}, want ${expectedRespSig})`);
+      }
+      text = decoder.decode(wasmCrypt(respBytes, respNonce, ts32));
+    } else {
+      text = decoder.decode(respBytes);
+    }
+    let data = text;
+    try { data = JSON.parse(text); } catch {}
+    return { status: resp.status, data, text, encrypted: respEnc, verifiedSig: Boolean(respSig) };
+  };
+
+  function pushStream(transport, eventName, data) {
+    if (!streamLog) return;
+    streamEntries.unshift({ at: new Date().toLocaleTimeString(), transport, event: eventName, data });
+    if (streamEntries.length > 25) streamEntries.length = 25;
+    streamLog.textContent = JSON.stringify(streamEntries, null, 2);
+  }
 
   async function refresh() {
     const res = await fetch("/api/state");
@@ -11,6 +180,13 @@
   }
 
   async function post(url, body) {
+    if (window.vayuUseWasm() && url.startsWith("/api/")) {
+      const securedPath = url.replace("/api/", "/api/secured/");
+      const res = await window.vayuSecuredFetch("POST", securedPath, body);
+      apiOut.textContent = JSON.stringify({ status: res.status, wasmEncrypted: res.encrypted, verifiedSig: res.verifiedSig, data: res.data }, null, 2);
+      setTimeout(refresh, 80);
+      return;
+    }
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -20,6 +196,18 @@
     apiOut.textContent = JSON.stringify({ status: res.status, data }, null, 2);
     setTimeout(refresh, 80);
   }
+
+  if (wasmTamperBtn) {
+    wasmTamperBtn.addEventListener("click", async () => {
+      if (!wasmExports || !wasmSessionID) {
+        apiOut.textContent = "WASM session not ready.";
+        return;
+      }
+      const res = await window.vayuSecuredFetch("POST", "/api/secured/orders", { customer: "Mallory", amount: 500 }, { tamperBody: true });
+      apiOut.textContent = JSON.stringify({ mitmTamperTest: true, status: res.status, data: res.data }, null, 2);
+    });
+  }
+  initWasm();
 
   document.getElementById("order-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -37,10 +225,62 @@
   document.getElementById("emit-report-btn").addEventListener("click", () => post("/api/events/report"));
   document.getElementById("refresh-btn").addEventListener("click", refresh);
 
+  const liveEvents = [
+    "order.completed",
+    "report.ready",
+    "job.processed",
+    "action.requested",
+    "action.completed",
+    "workflow.completed",
+    "workflow.failed",
+  ];
+
   if (typeof EventSource !== "undefined") {
     const es = new EventSource("/events/stream");
-    ["order.completed", "report.ready"].forEach((ev) => {
-      es.addEventListener(ev, () => refresh());
+    es.onopen = () => { if (sseStatus) sseStatus.textContent = "SSE: connected"; };
+    es.onerror = () => { if (sseStatus) sseStatus.textContent = "SSE: reconnecting"; };
+    liveEvents.forEach((ev) => {
+      es.addEventListener(ev, (e) => {
+        let payload = e.data;
+        try { payload = JSON.parse(e.data); } catch {}
+        pushStream("sse", ev, payload);
+        refresh();
+      });
+    });
+  }
+
+  let ws = null;
+  function connectWS() {
+    if (typeof WebSocket === "undefined") return;
+    const proto = location.protocol === "https:" ? "wss://" : "ws://";
+    ws = new WebSocket(proto + location.host + "/ws/events");
+    ws.onopen = () => { if (wsStatus) wsStatus.textContent = "WS: connected"; };
+    ws.onclose = () => {
+      if (wsStatus) wsStatus.textContent = "WS: reconnecting";
+      setTimeout(connectWS, 1500);
+    };
+    ws.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        pushStream("ws", msg.event || "message", msg.data);
+        refresh();
+      } catch {
+        pushStream("ws", "raw", e.data);
+      }
+    };
+  }
+  connectWS();
+
+  if (wsSendBtn) {
+    wsSendBtn.addEventListener("click", () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        apiOut.textContent = "WebSocket not connected yet.";
+        return;
+      }
+      ws.send(JSON.stringify({
+        event: "action.requested",
+        data: { source: "browser-ws", task: "sync-inventory", at: new Date().toISOString() },
+      }));
     });
   }
 
@@ -207,7 +447,9 @@
     const body = opts.body || inputFor(wf, true);
     state.lastBody[wf.name] = body;
     const t0 = performance.now();
-    const pending = api(wf.path, { method: wf.method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const pending = (window.vayuUseWasm && window.vayuUseWasm() && wf.path.startsWith("/api/wf/"))
+      ? window.vayuSecuredFetch(wf.method || "POST", wf.path.replace("/api/wf/", "/api/secured/wf/"), body)
+      : api(wf.path, { method: wf.method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (opts.autoSignal && wf.ui && wf.ui.signal_prefix) {
       setTimeout(() => sendSignal(wf, body), 200);
     }

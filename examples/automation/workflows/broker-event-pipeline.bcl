@@ -1,0 +1,32 @@
+workflow "broker-event-pipeline" {
+  title "Broker & live event pipeline"
+  description "Enqueues a background job onto github.com/oarkflow/broker (fulfillment queue) and emits a live event to WebSocket & SSE subscribers."
+  sample { task "dispatch-order-99" priority "high" }
+  expect "broker+ws+sse"
+
+  trigger "http.route" { method "POST" path "/api/wf/broker-event-pipeline" }
+
+  node "prepare" {
+    type "data.set"
+    config { queued true channel "broker+ws+sse" }
+  }
+
+  node "enqueue" {
+    type "broker.publish"
+    config { queue "fulfillment" }
+  }
+
+  node "broadcast" {
+    type "event.emit"
+    config { event "action.requested" }
+  }
+
+  node "reply" {
+    type "http.respondJSON"
+    config { fields ["queued", "channel", "task", "priority"] }
+  }
+
+  edge "p_e" { from "prepare" to "enqueue" }
+  edge "e_b" { from "enqueue" to "broadcast" }
+  edge "b_r" { from "broadcast" to "reply" }
+}

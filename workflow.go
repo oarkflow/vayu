@@ -55,10 +55,24 @@ type StepTrace struct {
 
 func (a *App) recordExecution(e *Execution) {
 	a.execMu.Lock()
-	defer a.execMu.Unlock()
 	a.executions = append(a.executions, e)
 	if len(a.executions) > 1000 {
 		a.executions = a.executions[len(a.executions)-1000:]
+	}
+	a.execMu.Unlock()
+
+	if e != nil && e.Workflow != "" {
+		ev := "workflow.completed"
+		if e.Status == "failed" {
+			ev = "workflow.failed"
+		}
+		a.Emit(ev, Map{
+			"id":          e.ID,
+			"workflow":    e.Workflow,
+			"status":      e.Status,
+			"duration_ms": e.DurationMs,
+			"error":       e.Error,
+		})
 	}
 }
 
@@ -601,6 +615,15 @@ func (a *App) DeleteWorkflow(name string) bool {
 	return ok
 }
 
+// RunWorkflow executes a loaded workflow by name using the given context.
+func (a *App) RunWorkflow(name string, c Ctx) error {
+	def := a.workflowDef(name)
+	if def == nil {
+		return Err(404, "workflow not found: "+name)
+	}
+	return a.executeWorkflowDef(c.(*ctx), def)
+}
+
 func (a *App) workflowDef(name string) *WorkflowDef {
 	a.wfMu.RLock()
 	defer a.wfMu.RUnlock()
@@ -844,6 +867,47 @@ func (a *App) nodeHandler(n NodeDef) (Handler, error) {
 				return err
 			}
 			c.Var(to, string(b))
+			return nil
+		}, nil
+	case "broker.publish", "queue.publish":
+		queue, from, topic := getStr("queue"), getStr("from"), getStr("topic")
+		if queue == "" {
+			queue = "default"
+		}
+		staticPayload, hasStatic := n.Config["payload"]
+		return func(c Ctx) error {
+			var payload any
+			switch {
+			case from != "":
+				payload = c.Var(from)
+			case hasStatic:
+				payload = staticPayload
+			default:
+				payload = c.JSONData()
+			}
+			var opts []PublishOption
+			if topic != "" {
+				opts = append(opts, WithBrokerTopic(topic))
+			}
+			return a.Publisher().Publish(c.Context(), queue, payload, opts...)
+		}, nil
+	case "event.emit":
+		evName, from := getStr("event"), getStr("from")
+		if evName == "" {
+			evName = "workflow.event"
+		}
+		staticData, hasStatic := n.Config["data"]
+		return func(c Ctx) error {
+			var data any
+			switch {
+			case from != "":
+				data = c.Var(from)
+			case hasStatic:
+				data = staticData
+			default:
+				data = c.JSONData()
+			}
+			a.Emit(evName, data)
 			return nil
 		}, nil
 	default:
