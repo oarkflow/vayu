@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/oarkflow/vayu"
@@ -34,6 +35,11 @@ func setupWasmSecurity(app *vayu.App, publicDir string) vayu.Middleware {
 	}
 
 	app.Use(vayu.WasmSecurity(vayu.WasmSecurityConfig{
+		MiddlewareBaseConfig: vayu.MiddlewareBaseConfig{
+			Skip: func(c vayu.Ctx) bool {
+				return strings.HasPrefix(c.Path(), "/admin/")
+			},
+		},
 		Module:             wasmMod,
 		FuelLimit:          500_000,
 		MemoryCap:          2 << 20,
