@@ -87,6 +87,7 @@ type Config struct {
 	Authorizer                Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
 	RuleEngine                RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
 	Broker                    Broker         // interchangeable background broker (default BuiltinBroker)
+	TCPGuard                  TCPGuard       // interchangeable security/business-rule guard (default BuiltinTCPGuard)
 	TemplateEngine            TemplateEngine // interchangeable template engine (e.g. SPL)
 	DisableHTTP1              bool           // disable HTTP/1.1
 	DisableHTTP2              bool           // disable HTTP/2
@@ -202,6 +203,7 @@ type App struct {
 	authorizer         atomic.Pointer[authorizerHolder]
 	ruleEngine         atomic.Pointer[ruleEngineHolder]
 	broker             atomic.Pointer[brokerHolder]
+	tcpGuard           atomic.Pointer[tcpGuardHolder]
 	inFlightReqs       atomic.Int64
 	lastResSample      atomic.Pointer[resourceSample]
 	resSampleMu        sync.Mutex
@@ -284,6 +286,9 @@ func New(cfg ...Config) *App {
 	}
 	if c.Broker != nil {
 		a.SetBroker(c.Broker)
+	}
+	if c.TCPGuard != nil {
+		a.SetTCPGuard(c.TCPGuard)
 	}
 	if c.TemplateEngine != nil {
 		a.SetTemplateEngine(c.TemplateEngine)

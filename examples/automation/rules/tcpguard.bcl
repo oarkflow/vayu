@@ -1,0 +1,96 @@
+pack "vayu-automation-tcpguard" {
+  version "1.0.0"
+  mode enforce
+}
+
+guard "vayu-automation" {
+  mode enforce
+  version "2026.12.18"
+}
+
+rule "block-oversized-order" {
+  name "Block high-value order exceeding business limit"
+  status active
+  priority 950
+
+  trigger {
+    on request.received
+  }
+
+  when {
+    business.amount greater_than 10000
+  }
+
+  risk {
+    base 90
+    max 100
+  }
+
+  severity {
+    critical when risk.score greater_or_equal 90
+  }
+
+  actions {
+    critical {
+      run block
+    }
+  }
+}
+
+rule "block-sanctioned-country" {
+  name "Block requests from sanctioned country"
+  status active
+  priority 940
+
+  trigger {
+    on request.received
+  }
+
+  when {
+    network.country_code in ["KP", "IR"]
+  }
+
+  risk {
+    base 95
+    max 100
+  }
+
+  severity {
+    critical when risk.score greater_or_equal 90
+  }
+
+  actions {
+    critical {
+      run block
+    }
+  }
+}
+
+rule "block-path-traversal" {
+  name "Block path traversal attempts"
+  status active
+  priority 960
+
+  trigger {
+    on request.received
+  }
+
+  when {
+    request.path contains ".."
+  }
+
+  risk {
+    base 95
+    max 100
+  }
+
+  severity {
+    critical when risk.score greater_or_equal 90
+  }
+
+  actions {
+    critical {
+      run block
+    }
+  }
+}

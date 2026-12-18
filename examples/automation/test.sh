@@ -56,4 +56,17 @@ wait
 
 echo "# Traces"
 http_check GET '/api/executions?workflow=iterator-parallel' 200 '"status":"succeeded"'
+
+echo "# Broker + Event pipeline"
+http_check POST /api/wf/broker-event-pipeline 200 'broker+ws+sse' "${JSON[@]}" --data '{"task":"smoke-job","priority":"high"}'
+
+echo "# WASM security assets & secured route gate"
+http_check GET /assets/security.wasm 200 ''
+http_check GET /wasm/integrity.json 200 '"wasm_sha256"'
+http_check POST /api/secured/orders 401 '' "${JSON[@]}" --data '{"customer":"Eve","amount":100}'
+
+echo "# TCPGuard business rules"
+http_check POST /api/orders 403 'blocked by tcpguard' "${JSON[@]}" --data '{"customer":"Bob","amount":25000}'
+http_check POST /api/orders 403 'blocked by tcpguard' "${JSON[@]}" -H 'X-Country: KP' --data '{"customer":"Charlie","amount":50}'
+
 echo 'Automation smoke checks passed.'

@@ -630,3 +630,54 @@ func TestAutomationWasmSecuredRequestResponse(t *testing.T) {
 		t.Fatalf("tampered ciphertext expected 401, got %d", stTamper)
 	}
 }
+
+func TestAutomationTCPGuardBusinessRules(t *testing.T) {
+	app, state := newAutomationApp()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "http://" + ln.Addr().String()
+	state.setBaseURL(base)
+	go func() { _ = app.ServeListener(ln) }()
+	defer func() { _ = app.Shutdown(context.Background()) }()
+
+	client := vayu.NewClient(vayu.ClientAllowPrivate(true))
+	ctx := context.Background()
+
+	// 1. Normal order within business limit -> 200 + X-TCPGuard-Decision: allow
+	resOK, err := client.DoResponse(ctx, vayu.ClientRequest{
+		Method:  "POST",
+		URL:     base + "/api/orders",
+		Body:    []byte(`{"customer":"Alice","amount":150}`),
+		Headers: map[string]string{"Content-Type": "application/json"},
+	})
+	if err != nil || resOK.Status != 200 || resOK.Header("X-TCPGuard-Decision") != "allow" {
+		t.Fatalf("expected 200 allow, got %d dec=%q body=%s (err=%v)", resOK.Status, resOK.Header("X-TCPGuard-Decision"), string(resOK.Body), err)
+	}
+
+	// 2. Oversized order (> 10000) -> blocked by github.com/oarkflow/tcpguard business rule
+	resAmt, err := client.DoResponse(ctx, vayu.ClientRequest{
+		Method:  "POST",
+		URL:     base + "/api/orders",
+		Body:    []byte(`{"customer":"Bob","amount":25000}`),
+		Headers: map[string]string{"Content-Type": "application/json"},
+	})
+	if err != nil || resAmt.Status != 403 || resAmt.Header("X-TCPGuard-Decision") != "block" {
+		t.Fatalf("expected 403 block for oversized order, got %d dec=%q body=%s (err=%v)", resAmt.Status, resAmt.Header("X-TCPGuard-Decision"), string(resAmt.Body), err)
+	}
+
+	// 3. Sanctioned country header -> blocked by tcpguard rule
+	resCC, err := client.DoResponse(ctx, vayu.ClientRequest{
+		Method: "POST",
+		URL:    base + "/api/orders",
+		Body:   []byte(`{"customer":"Charlie","amount":50}`),
+		Headers: map[string]string{
+			"Content-Type": "application/json",
+			"X-Country":    "KP",
+		},
+	})
+	if err != nil || resCC.Status != 403 || resCC.Header("X-TCPGuard-Decision") != "block" {
+		t.Fatalf("expected 403 block for sanctioned country, got %d dec=%q body=%s (err=%v)", resCC.Status, resCC.Header("X-TCPGuard-Decision"), string(resCC.Body), err)
+	}
+}

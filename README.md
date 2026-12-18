@@ -46,7 +46,7 @@ go run ./examples/chat       # WebSocket chat + SSE feed
 go run ./examples/workflow   # workflow DAG: branch/parallel/retry/JSON
 go run ./examples/all-methods
 go run ./examples/tcp-udp
-go run ./examples/automation # cron/event/queue/journal/credentials/editor
+go run ./examples/automation # workflow/broker/rules/tcpguard/wasm/ws/sse/cron/editor
 ```
 
 ## Features

@@ -121,6 +121,8 @@ func newAutomationApp() (*vayu.App, *automationState) {
 		log.Fatal(err)
 	}
 	app.Static("/assets", filepath.Join(baseDir, "public"))
+	app.SetTCPGuard(newOarkTCPGuard(baseDir))
+	app.Use(app.TCPGuardMiddleware())
 	wasmAuth := setupWasmSecurity(app, filepath.Join(baseDir, "public"))
 
 	// Interchangeable RuleEngine powered by github.com/oarkflow/rules

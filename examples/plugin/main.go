@@ -3,6 +3,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/oarkflow/vayu"
@@ -30,5 +31,5 @@ func main() {
 	app.UsePlugin(requestLogger{})
 	app.Get("/", func(c vayu.Ctx) error { return c.SendString("hello") })
 	// Banner prints on Listen; SIGINT/SIGTERM shut down gracefully.
-	_ = app.Listen(":8080")
+	log.Fatal(app.Listen(":8080"))
 }

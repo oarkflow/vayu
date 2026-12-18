@@ -81,6 +81,57 @@ workflow "exclusive-gateway" {
 
 ```bash
 curl -XPOST localhost:8086/api/wf/iterator-parallel -d '{}'
+curl -XPOST localhost:8086/api/wf/broker-event-pipeline -d '{"task":"dispatch-order-99","priority":"high"}'
 curl -XPOST localhost:8086/api/wf/approval-wait -d '{"id":"42"}' &   # suspends
 curl -XPOST localhost:8086/api/signal/approval-42 -d '{"ok":true}'    # resumes
 ```
+
+## Interchangeable Engines & Security Integrations
+
+| Capability | Vayu Interface / Feature | Default in `examples/automation` |
+|---|---|---|
+| Background Broker | `vayu.Broker` (`Publish` / `Consume` / `Worker`) | `github.com/oarkflow/broker@v0.0.3` ([broker.go](broker.go)) |
+| Business Rules | `vayu.RuleEngine` (`order-pipeline` `If("vip_tier")`) | `github.com/oarkflow/rules@v0.0.6` ([rules/order_rules.bcl](rules/order_rules.bcl)) |
+| Abuse & Business Guard | `vayu.TCPGuard` (`app.TCPGuardMiddleware()`) | `github.com/oarkflow/tcpguard@v0.0.17` ([rules/tcpguard.bcl](rules/tcpguard.bcl), [tcpguard.go](tcpguard.go)) |
+| WASM Request/Response Security | `WasmSecurity`, `WasmHandshakeHandler`, `WasmClientAuth` | Zero-secret WASM + ECDH P-256 + SHA-256 integrity ([wasm.go](wasm.go)) |
+| Real-time Streams | `SSETrigger`, `WSEventTrigger` | `/events/stream` (SSE) & `/ws/events` (bidirectional WebSocket) |
+
+### Triggering TCPGuard Business Rules
+`app.TCPGuardMiddleware()` evaluates every incoming request against [rules/tcpguard.bcl](rules/tcpguard.bcl) (override path with `VAYU_TCPGUARD_FILE`):
+
+- **Allowed request (`200`, `X-TCPGuard-Decision: allow`)**:
+  ```bash
+  curl -i -X POST http://127.0.0.1:8086/api/orders \
+    -H 'Content-Type: application/json' \
+    -d '{"customer":"Alice","amount":150}'
+  ```
+- **Oversized order (`403`, `block-oversized-order` when `business.amount > 10000`)**:
+  ```bash
+  curl -i -X POST http://127.0.0.1:8086/api/orders \
+    -H 'Content-Type: application/json' \
+    -d '{"customer":"Bob","amount":25000}'
+  ```
+  *(In the UI, uncheck **WASM Encrypted** and submit Amount `25000` in the Order Flow form; WASM-encrypted requests send ciphertext on `/api/secured/orders` before route-level decryption.)*
+- **Sanctioned country (`403`, `block-sanctioned-country` when `network.country_code in ["KP", "IR"]`)**:
+  ```bash
+  curl -i -X POST http://127.0.0.1:8086/api/orders \
+    -H 'Content-Type: application/json' \
+    -H 'X-Country: KP' \
+    -d '{"customer":"Charlie","amount":50}'
+  ```
+- **Path traversal (`403`, `block-path-traversal`)**:
+  ```bash
+  curl -i --path-as-is http://127.0.0.1:8086/assets/../etc/passwd
+  ```
+
+### WASM Secured Endpoints & Live Streams
+- **WASM assets & handshake**: `GET /assets/security.wasm`, `GET /wasm/integrity.json`, `POST /wasm/handshake`.
+- **WASM-secured endpoints** (require ECDH P-256 session + WASM XOR/MAC signature + replay nonce; encrypt & sign responses):
+  - `POST /api/secured/orders`
+  - `POST /api/secured/jobs`
+  - `POST /api/secured/events/report`
+  - `POST /api/secured/events/emit`
+  - `POST /api/secured/wf/:name`
+- **Live SSE & WebSocket**:
+  - `GET /events/stream` (SSE) and `GET /ws/events` (WebSocket) stream `order.completed`, `report.ready`, `job.processed`, `action.requested`, `action.completed`, `workflow.completed`, and `workflow.failed`.
+  - Sending `{"event":"action.requested","data":{"source":"ws"}}` over `/ws/events` triggers `OnEvent("action.requested")` -> `oarkflow/broker` `"actions"` worker -> `/api/actions/notify` -> `action.completed` pushed back to both WebSocket and SSE.
