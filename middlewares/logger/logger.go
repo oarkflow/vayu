@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,14 +51,16 @@ func New(opts ...Option) vayu.Middleware {
 				}
 			}
 			start := time.Now()
+			method := strings.Clone(c.Method())
+			path := strings.Clone(c.Path())
 			err := next(c)
 			mu.Lock()
 			if cfg.Format == "json" {
 				fmt.Fprintf(out, "{\"method\":%q,\"path\":%q,\"status\":%d,\"dur_ms\":%d}\n",
-					c.Method(), c.Path(), c.StatusCode(), time.Since(start).Milliseconds())
+					method, path, c.StatusCode(), time.Since(start).Milliseconds())
 			} else {
 				fmt.Fprintf(out, "%s %s %s %d %s\n", time.Now().Format(cfg.TimeFormat),
-					c.Method(), c.Path(), c.StatusCode(), time.Since(start).Round(time.Microsecond))
+					method, path, c.StatusCode(), time.Since(start).Round(time.Microsecond))
 			}
 			mu.Unlock()
 			return err

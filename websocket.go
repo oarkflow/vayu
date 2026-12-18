@@ -51,6 +51,11 @@ func (c *ctx) WebSocket() (*WSConn, error) {
 	if c.ws != nil {
 		return c.ws, nil
 	}
+	c.path = strings.Clone(c.path)
+	c.rawQuery = strings.Clone(c.rawQuery)
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+	}
 	isH2Connect := (c.protocol == "http2" || c.protocol == "http3") && c.method == "CONNECT"
 	if !isH2Connect && !strings.EqualFold(c.Get("Upgrade"), "websocket") {
 		return nil, Err(426, "websocket upgrade required")
@@ -253,6 +258,11 @@ func (a *App) SSE(path string, h Handler) *Route { return a.Get(path, h) }
 func (c *ctx) StartSSE() error {
 	if c.streaming {
 		return nil
+	}
+	c.path = strings.Clone(c.path)
+	c.rawQuery = strings.Clone(c.rawQuery)
+	if c.conn != nil {
+		_ = c.conn.SetDeadline(time.Time{})
 	}
 	c.Set("Content-Type", "text/event-stream")
 	c.Set("Cache-Control", "no-cache")
