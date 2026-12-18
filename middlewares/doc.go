@@ -1,5 +1,5 @@
-// Package middlewares contains all Vayu middlewares: auth, security,
-// CORS, rate limiting, compression, rewrite, resilience, hardening.
+// Package middlewares contains all Vayu middlewares, each implemented in its
+// own subpackage under middlewares/<name>, and re-exported here for convenience.
 //
 // Importing this package also enables Config{Hardened:true}.
 package middlewares
@@ -8,22 +8,16 @@ import (
 	"sync"
 
 	"github.com/oarkflow/vayu"
+	"github.com/oarkflow/vayu/middlewares/harden"
 )
 
-var (
-	hardenedApps sync.Map
-	appFlags     sync.Map
-	appMeters    sync.Map
-)
+var appFlags sync.Map
 
 func init() {
 	vayu.RegisterHardener(func(a *vayu.App, secret string) {
-		Harden(a, HardenConfig{Secret: secret})
+		harden.New(a, harden.Config{Secret: secret})
 	})
 }
-
-// Wrappers for core-hosted middlewares (sessions/observability live
-// with their frameworks in core; these expose them from one place).
 
 func Sessions(a *vayu.App, cfg vayu.SessionConfig, opts ...vayu.SessionOption) vayu.Middleware {
 	return a.Sessions(cfg, opts...)

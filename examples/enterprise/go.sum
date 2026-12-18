@@ -1,0 +1,14 @@
+github.com/oarkflow/authz v0.0.9 h1:gNT05cpu2kkiTEsvxmIKNB+Kpp8/weWPqHJyDz44jLo=
+github.com/oarkflow/authz v0.0.9/go.mod h1:0J9t82RVfLJy/JSR8ps2NZhAOl/FJ6uPIeN+gB9dr/c=
+github.com/oarkflow/convert v0.0.6 h1:uHTcyGe8D0Uo21E4xmaXPdhdEvVc1fYWC0Lqcj3N+fw=
+github.com/oarkflow/convert v0.0.6/go.mod h1:2uCH13m+EopoRto8cwDTFbW9MCOBVYvFDr13wG4ckoo=
+github.com/oarkflow/interpreter v0.0.13 h1:xs1xy1Ae8q2YVwWTh+r7ioapYZ5xd0M+F4eRkB0Bk3Y=
+github.com/oarkflow/interpreter v0.0.13/go.mod h1:qnR1ShKGNV+pw5aYKez+MWadrtC1Hdoes3QSVfU+DY8=
+github.com/oarkflow/spl v0.0.10 h1:wW7mRb2cj+QaTfGaPy4y5w9euWRQYgLvs+OY8AxO1oQ=
+github.com/oarkflow/spl v0.0.10/go.mod h1:EXelN3UVmCabyWWOKWdSNuGRuh8Jl4yQhoNISnDYayY=
+github.com/oarkflow/template v0.0.4 h1:a0t0dQYJoIe1VJnnqzDju+GQA6g3Iw14pNAKnWhdwpI=
+github.com/oarkflow/template v0.0.4/go.mod h1:dZZZU3y6HBuQ/JUWuPQIEX6b6lzNRUv7nggaQNRnEAA=
+golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
+golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
+golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

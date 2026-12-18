@@ -83,12 +83,34 @@ type Config struct {
 	AuthSecret                string // secret for hardened sessions/JWT
 	EnvFile                   string // .env path loaded at startup (e.g. ".env")
 	EnvReload                 bool   // reload entire app when .env changes
-	Defaults                  Map    // config tree defaults (dot notation, FromEnv leaves)
+	Defaults                  Map            // config tree defaults (dot notation, FromEnv leaves)
+	Authorizer                Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
+	TemplateEngine            TemplateEngine // interchangeable template engine (e.g. SPL)
+	DisableHTTP1              bool           // disable HTTP/1.1
+	DisableHTTP2              bool           // disable HTTP/2
+	DisableWebSocket          bool           // disable WebSocket upgrades
+	DisableSSE                bool           // disable Server-Sent Events
+	EnableHTTP3               bool           // enable HTTP/3 (QUIC)
 }
 
 func (cfg *Config) defaults() {
 	if cfg.Protocols == 0 {
 		cfg.Protocols = HTTP1 | HTTP2 | WebSocketProto | SSEProto
+	}
+	if cfg.DisableHTTP1 {
+		cfg.Protocols &^= HTTP1
+	}
+	if cfg.DisableHTTP2 {
+		cfg.Protocols &^= HTTP2
+	}
+	if cfg.DisableWebSocket {
+		cfg.Protocols &^= WebSocketProto
+	}
+	if cfg.DisableSSE {
+		cfg.Protocols &^= SSEProto
+	}
+	if cfg.EnableHTTP3 {
+		cfg.Protocols |= HTTP3
 	}
 	if cfg.MaxHeaderBytes <= 0 {
 		cfg.MaxHeaderBytes = 64 << 10
@@ -175,6 +197,7 @@ type App struct {
 	hasErrorOpts       bool
 	structuredLogger   *StructuredLogger
 	customLogger       Logger
+	authorizer         atomic.Pointer[authorizerHolder]
 	inFlightReqs       atomic.Int64
 	lastResSample      atomic.Pointer[resourceSample]
 	resSampleMu        sync.Mutex
@@ -246,6 +269,12 @@ func New(cfg ...Config) *App {
 		workflows: map[string]*WorkflowDef{},
 		nodes:     map[string]Handler{},
 	}
+	if c.Authorizer != nil {
+		a.SetAuthorizer(c.Authorizer)
+	}
+	if c.TemplateEngine != nil {
+		a.SetTemplateEngine(c.TemplateEngine)
+	}
 	if c.Hardened && hardenerFn != nil {
 		hardenerFn(a, c.AuthSecret)
 	}
@@ -258,6 +287,23 @@ func New(cfg ...Config) *App {
 
 // Config returns the app config.
 func (a *App) Config() Config { return a.cfg }
+
+// EnableProtocol enables one or more protocol flags on the app.
+func (a *App) EnableProtocol(p Protocols) *App {
+	a.cfg.Protocols |= p
+	return a
+}
+
+// DisableProtocol disables one or more protocol flags on the app.
+func (a *App) DisableProtocol(p Protocols) *App {
+	a.cfg.Protocols &^= p
+	return a
+}
+
+// ProtocolEnabled reports whether protocol p is enabled.
+func (a *App) ProtocolEnabled(p Protocols) bool {
+	return a.cfg.Protocols&p != 0
+}
 
 // Use adds global middleware.
 func (a *App) Use(mw ...Middleware) *App {

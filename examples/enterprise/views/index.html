@@ -1,0 +1,56 @@
+@define("content") {
+<section class="hero">
+  <div>
+    <h1>${heading | default "Enterprise Control Plane"}</h1>
+    <p class="subtitle">Powered by <strong>Vayu</strong>, <strong>oarkflow/authz</strong> RBAC/ABAC, and <strong>oarkflow/spl</strong> SSR layouts.</p>
+  </div>
+  <div id="session-pill" class="pill pill-muted">Not signed in</div>
+</section>
+
+<div class="grid">
+  <article class="card">
+    <h2>1. Authentication (JWT + Lockout)</h2>
+    <p class="hint">Sign in as <code>alice</code> / <code>s3cr3t!</code> (3 failed attempts trigger 429 lockout).</p>
+    <form id="login-form" class="stack">
+      <label>Username
+        <input id="username" type="text" value="alice" required />
+      </label>
+      <label>Password
+        <input id="password" type="password" value="s3cr3t!" required />
+      </label>
+      <div class="row">
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <button type="button" id="logout-btn" class="btn btn-ghost">Logout &amp; Revoke</button>
+      </div>
+    </form>
+  </article>
+
+  <article class="card">
+    <h2>2. Multi-Tenant Invoices (authz + ETag + Dedup)</h2>
+    <div class="stack">
+      <label>Tenant Header (<code>X-Tenant-ID</code>)
+        <select id="tenant-id">
+          <option value="acme">acme (allowed)</option>
+          <option value="blocked-tenant">blocked-tenant (policy 403)</option>
+        </select>
+      </label>
+      <div class="row">
+        <button type="button" id="load-invoices-btn" class="btn btn-primary">Load Invoices</button>
+      </div>
+      <form id="invoice-form" class="row">
+        <input id="inv-customer" type="text" placeholder="Customer" value="Acme Corp" required />
+        <input id="inv-amount" type="number" step="0.01" placeholder="Amount" value="149.50" required />
+        <button type="submit" class="btn btn-accent">Create</button>
+      </form>
+    </div>
+  </article>
+</div>
+
+<article class="card">
+  <div class="row-between">
+    <h2>Response Console</h2>
+    <span id="status-badge" class="badge">idle</span>
+  </div>
+  <pre id="output" class="console">Ready.</pre>
+</article>
+}

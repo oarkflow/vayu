@@ -431,10 +431,21 @@ type ClientRequest struct {
 }
 
 type ClientResult struct {
-	Status int
-	Body   []byte
-	Err    error
-	Index  int
+	Status  int
+	Headers map[string][]string
+	Body    []byte
+	Err     error
+	Index   int
+}
+
+// Header returns the first response header value matching key (case-insensitive).
+func (r ClientResult) Header(key string) string {
+	for k, vs := range r.Headers {
+		if strings.EqualFold(k, key) && len(vs) > 0 {
+			return vs[0]
+		}
+	}
+	return ""
 }
 
 func idempotentMethod(m string) bool {
@@ -470,35 +481,41 @@ func (cl *Client) Do(method, rawURL string, body []byte) (int, []byte, error) {
 }
 
 func (cl *Client) DoContext(ctx context.Context, r ClientRequest) (int, []byte, error) {
+	res, err := cl.DoResponse(ctx, r)
+	return res.Status, res.Body, err
+}
+
+// DoResponse executes r and returns status, cloned response headers, and body.
+func (cl *Client) DoResponse(ctx context.Context, r ClientRequest) (ClientResult, error) {
 	if r.Method == "" {
 		r.Method = "GET"
 	}
 	u, err := url.Parse(r.URL)
 	if err != nil {
-		return 0, nil, err
+		return ClientResult{}, err
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return 0, nil, Err(400, "unsupported URL scheme: "+u.Scheme)
+		return ClientResult{}, Err(400, "unsupported URL scheme: "+u.Scheme)
 	}
 	if u.Host == "" {
-		return 0, nil, Err(400, "missing URL host")
+		return ClientResult{}, Err(400, "missing URL host")
 	}
 	if !cl.AllowPrivate {
 		if err := cl.ssrfCheck(u.Hostname()); err != nil {
-			return 0, nil, err
+			return ClientResult{}, err
 		}
 	}
 	host := u.Host
 	if !cl.cbAllow(host) {
 		cl.Stats.Errors.Add(1)
 		cl.Stats.CBRejected.Add(1)
-		return 0, nil, ErrCircuitOpen
+		return ClientResult{}, ErrCircuitOpen
 	}
 	if err := cl.acquire(ctx); err != nil {
 		// A rejected half-open probe must not wedge the breaker.
 		cl.cbReleaseProbe(host)
 		cl.Stats.Errors.Add(1)
-		return 0, nil, err
+		return ClientResult{}, err
 	}
 	defer cl.release()
 
@@ -514,15 +531,15 @@ func (cl *Client) DoContext(ctx context.Context, r ClientRequest) (int, []byte, 
 			if err := cl.backoff(ctx, attempt, lastErr); err != nil {
 				cl.cbReleaseProbe(host)
 				cl.Stats.Errors.Add(1)
-				return 0, nil, err
+				return ClientResult{}, err
 			}
 		}
-		status, data, retryAfter, err := cl.attempt(ctx, r)
+		status, hdrs, data, retryAfter, err := cl.attempt(ctx, r)
 		if err != nil {
 			if ctx.Err() != nil {
 				cl.cbReleaseProbe(host)
 				cl.Stats.Errors.Add(1)
-				return 0, nil, ctx.Err()
+				return ClientResult{}, ctx.Err()
 			}
 			lastErr = &retryHint{err: err, after: retryAfter}
 			continue
@@ -538,14 +555,14 @@ func (cl *Client) DoContext(ctx context.Context, r ClientRequest) (int, []byte, 
 			cl.cbSuccess(host)
 			cl.Stats.Successes.Add(1)
 		}
-		return status, data, nil
+		return ClientResult{Status: status, Headers: hdrs, Body: data}, nil
 	}
 	cl.cbFailure(host)
 	cl.Stats.Errors.Add(1)
 	if h, ok := lastErr.(*retryHint); ok {
-		return 0, nil, h.err
+		return ClientResult{}, h.err
 	}
-	return 0, nil, lastErr
+	return ClientResult{}, lastErr
 }
 
 // cbReleaseProbe frees a half-open probe slot without recording a
@@ -613,40 +630,39 @@ func parseRetryAfter(v string) time.Duration {
 	return 0
 }
 
-func (cl *Client) attempt(ctx context.Context, r ClientRequest) (int, []byte, time.Duration, error) {
+func (cl *Client) attempt(ctx context.Context, r ClientRequest) (int, map[string][]string, []byte, time.Duration, error) {
 	if cl.HedgeAfter > 0 && cl.mayRetry(r) {
 		type res struct {
 			s     int
+			h     map[string][]string
 			b     []byte
 			after time.Duration
 			e     error
 		}
-		// Loser is cancelled as soon as a winner returns, so a hedge
-		// never leaves a duplicate request running to completion.
 		ctx1, cancel1 := context.WithCancel(ctx)
 		ctx2, cancel2 := context.WithCancel(ctx)
 		defer cancel1()
 		defer cancel2()
 		ch := make(chan res, 2)
-		go func() { s, b, a, e := cl.attemptOnce(ctx1, r); ch <- res{s, b, a, e} }()
+		go func() { s, h, b, a, e := cl.attemptOnce(ctx1, r); ch <- res{s, h, b, a, e} }()
 		timer := time.NewTimer(cl.HedgeAfter)
 		defer timer.Stop()
 		select {
 		case v := <-ch:
-			return v.s, v.b, v.after, v.e
+			return v.s, v.h, v.b, v.after, v.e
 		case <-timer.C:
 			cl.Stats.Hedged.Add(1)
-			go func() { s, b, a, e := cl.attemptOnce(ctx2, r); ch <- res{s, b, a, e} }()
+			go func() { s, h, b, a, e := cl.attemptOnce(ctx2, r); ch <- res{s, h, b, a, e} }()
 			v := <-ch
-			return v.s, v.b, v.after, v.e
+			return v.s, v.h, v.b, v.after, v.e
 		case <-ctx.Done():
-			return 0, nil, 0, ctx.Err()
+			return 0, nil, nil, 0, ctx.Err()
 		}
 	}
 	return cl.attemptOnce(ctx, r)
 }
 
-func (cl *Client) attemptOnce(ctx context.Context, r ClientRequest) (int, []byte, time.Duration, error) {
+func (cl *Client) attemptOnce(ctx context.Context, r ClientRequest) (int, map[string][]string, []byte, time.Duration, error) {
 	timeout := r.Timeout
 	if timeout <= 0 {
 		timeout = cl.Timeout
@@ -662,7 +678,7 @@ func (cl *Client) attemptOnce(ctx context.Context, r ClientRequest) (int, []byte
 	}
 	req, err := http.NewRequestWithContext(ctx, r.Method, r.URL, rdr)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, nil, 0, err
 	}
 	for k, v := range cl.Headers {
 		req.Header.Set(k, v)
@@ -682,9 +698,10 @@ func (cl *Client) attemptOnce(ctx context.Context, r ClientRequest) (int, []byte
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, nil, nil, 0, err
 	}
 	defer resp.Body.Close()
+	hdrs := resp.Header.Clone()
 	after := parseRetryAfter(resp.Header.Get("Retry-After"))
 	maxBytes := cl.MaxResponseBytes
 	if maxBytes == 0 {
@@ -694,15 +711,15 @@ func (cl *Client) attemptOnce(ctx context.Context, r ClientRequest) (int, []byte
 	if maxBytes > 0 {
 		data, err = io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		if err == nil && int64(len(data)) > maxBytes {
-			return resp.StatusCode, nil, after, ErrResponseTooLarge
+			return resp.StatusCode, hdrs, nil, after, ErrResponseTooLarge
 		}
 	} else {
 		data, err = io.ReadAll(resp.Body)
 	}
 	if err != nil {
-		return resp.StatusCode, nil, after, err
+		return resp.StatusCode, hdrs, nil, after, err
 	}
-	return resp.StatusCode, data, after, nil
+	return resp.StatusCode, hdrs, data, after, nil
 }
 
 // DoAll runs requests in parallel with a bounded worker pool

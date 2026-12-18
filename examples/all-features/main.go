@@ -3,12 +3,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
 
+	oa "github.com/oarkflow/authz"
+	"github.com/oarkflow/authz/pkg/stores"
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/middlewares"
+	mwauthz "github.com/oarkflow/vayu/middlewares/authz"
 )
 
 type CreateUser struct {
@@ -38,9 +42,25 @@ func main() {
 
 	keys := middlewares.NewAPIKeyStore()
 	fmt.Println("demo API key:", keys.Create("demo"))
-	rbac := middlewares.NewRBAC()
-	rbac.Define("admin", "*")
-	rbac.Define("viewer", "users:read")
+
+	authzEngine := oa.NewEngine(
+		stores.NewMemoryPolicyStore(),
+		stores.NewMemoryRoleStore(),
+		stores.NewMemoryACLStore(),
+		stores.NewMemoryAuditStore(),
+		oa.WithRoleMembershipStore(stores.NewMemoryRoleMembershipStore()),
+	)
+	_ = authzEngine.CreateRole(context.Background(), &oa.Role{
+		ID:          "admin",
+		Name:        "admin",
+		Permissions: []oa.Permission{{Action: "*", Resource: "*"}},
+	})
+	_ = authzEngine.CreateRole(context.Background(), &oa.Role{
+		ID:          "viewer",
+		Name:        "viewer",
+		Permissions: []oa.Permission{{Action: "read", Resource: "users:*"}},
+	})
+	app.SetAuthorizer(mwauthz.New(authzEngine))
 
 	app.Get("/", func(c vayu.Ctx) error {
 		return c.JSONBuilder().Str("hello", "vayu").Send()

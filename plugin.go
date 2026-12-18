@@ -144,12 +144,29 @@ func (a *App) Banner(addr string) string {
 	b.WriteString("  ╦  ╦┌─┐┬ ┬┬ ┬\n")
 	b.WriteString("  ╚╗╔╝├─┤└┬┘│ │\n")
 	b.WriteString("   ╚╝ ┴ ┴ ┴ └─┘  " + name + " v" + Version + "\n")
-	b.WriteString(fmt.Sprintf("  ➜  Listening on %s\n", addr))
+	displayURL := addr
+	switch {
+	case strings.HasPrefix(addr, "[::]:"):
+		displayURL = "http://localhost:" + strings.TrimPrefix(addr, "[::]:")
+	case strings.HasPrefix(addr, "0.0.0.0:"):
+		displayURL = "http://localhost:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	case strings.HasPrefix(addr, ":"):
+		displayURL = "http://localhost" + addr
+	case !strings.Contains(addr, "://"):
+		displayURL = "http://" + addr
+	}
+	b.WriteString(fmt.Sprintf("  ➜  Listening on %s\n", displayURL))
 	b.WriteString(fmt.Sprintf("  ➜  Routes: %d  Plugins: %d  Go: %s  CPUs: %d\n",
 		len(a.Routes()), len(a.Plugins()), runtime.Version(), runtime.NumCPU()))
-	protos := []string{"HTTP/1.1"}
+	var protos []string
+	if a.cfg.Protocols&HTTP1 != 0 {
+		protos = append(protos, "HTTP/1.1")
+	}
 	if a.cfg.Protocols&HTTP2 != 0 {
 		protos = append(protos, "HTTP/2")
+	}
+	if a.cfg.Protocols&HTTP3 != 0 {
+		protos = append(protos, "HTTP/3")
 	}
 	if a.cfg.Protocols&WebSocketProto != 0 {
 		protos = append(protos, "WebSocket")
@@ -157,7 +174,9 @@ func (a *App) Banner(addr string) string {
 	if a.cfg.Protocols&SSEProto != 0 {
 		protos = append(protos, "SSE")
 	}
-	b.WriteString("  ➜  Protocols: " + strings.Join(protos, ", ") + "\n")
+	if len(protos) > 0 {
+		b.WriteString("  ➜  Protocols: " + strings.Join(protos, ", ") + "\n")
+	}
 	if names := a.Plugins(); len(names) > 0 {
 		b.WriteString("  ➜  Plugins: " + strings.Join(names, ", ") + "\n")
 	}

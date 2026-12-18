@@ -17,10 +17,17 @@ import (
 	"github.com/oarkflow/vayu/json"
 )
 
+// TemplateEngine is the interchangeable template renderer interface (e.g.
+// github.com/oarkflow/template's SPLEngine wrapping github.com/oarkflow/spl).
+type TemplateEngine interface {
+	Render(w io.Writer, name string, data any, layout ...string) error
+}
+
 // pageEngine renders html/templates (auto-escaping on).
 type pageEngine struct {
 	tpl    *template.Template
 	layout string
+	custom TemplateEngine
 }
 
 // resolve maps "home" -> "home.html" when needed.
@@ -83,6 +90,18 @@ func (a *App) TemplatesFS(fsys fs.FS, pattern string) error {
 	return nil
 }
 
+// SetTemplateEngine configures an interchangeable TemplateEngine (such as
+// github.com/oarkflow/template.SPLEngine).
+func (a *App) SetTemplateEngine(engine TemplateEngine) *App {
+	a.templates.custom = engine
+	return a
+}
+
+// TemplateEngine returns the configured custom TemplateEngine, if any.
+func (a *App) TemplateEngine() TemplateEngine {
+	return a.templates.custom
+}
+
 // Render renders a named template as the HTML response, wrapped in
 // the app layout when one is set (app.Layout).
 func (c *ctx) Render(name string, data any) error {
@@ -90,6 +109,25 @@ func (c *ctx) Render(name string, data any) error {
 }
 
 func (c *ctx) render(name string, data any, useLayout bool) error {
+	if c.app.templates.custom != nil {
+		if m, ok := data.(Map); ok {
+			data = map[string]any(m)
+		}
+		var buf bytes.Buffer
+		var err error
+		if useLayout && c.app.templates.layout != "" && c.app.templates.layout != name {
+			err = c.app.templates.custom.Render(&buf, name, data, c.app.templates.layout)
+		} else {
+			err = c.app.templates.custom.Render(&buf, name, data)
+		}
+		if err != nil {
+			return Err(500, "template render: "+err.Error())
+		}
+		c.contentType = "text/html; charset=utf-8"
+		c.respBody = buf.Bytes()
+		c.bodyStr = ""
+		return nil
+	}
 	if c.app.templates.tpl == nil {
 		return Err(500, "no templates loaded (call app.Templates first)")
 	}

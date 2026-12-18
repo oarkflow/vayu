@@ -618,10 +618,21 @@ func (a *App) RequestLogger(opts ...RequestLoggerOption) Middleware {
 			if logger == nil {
 				logger = a.ActiveLogger()
 			}
+			reqID := c.Get(cfg.RequestIDHeader)
+			if reqID == "" {
+				if id, ok := c.Locals("request_id").(string); ok && id != "" {
+					reqID = id
+				}
+			}
+			if reqID == "" {
+				if id, ok := c.Locals("correlation_id").(string); ok && id != "" {
+					reqID = id
+				}
+			}
 			fields := Map{
 				"method": c.Method(), "path": c.Path(),
 				"status": c.StatusCode(), "dur": formatLogDuration(time.Since(start)),
-				"ip": c.RemoteIP(), "request_id": c.Get(cfg.RequestIDHeader),
+				"ip": c.RemoteIP(), "request_id": reqID,
 			}
 			if tid, ok := c.Locals("trace_id").(string); ok && tid != "" {
 				fields["trace_id"] = tid

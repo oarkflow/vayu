@@ -6,11 +6,18 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
+	oa "github.com/oarkflow/authz"
+	"github.com/oarkflow/authz/pkg/stores"
+	oarktpl "github.com/oarkflow/template"
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/middlewares"
+	mwauthz "github.com/oarkflow/vayu/middlewares/authz"
+	"github.com/oarkflow/vayu/middlewares/rbac"
 )
 
 type LoginReq struct {
@@ -69,9 +76,8 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 		WriteTimeout:          20 * time.Second,
 		IdleTimeout:           60 * time.Second,
 		ShutdownGrace:         15 * time.Second,
-		MaxHeaderBytes:        64 << 10,
-		MaxBodyBytes:          4 << 20,
-		DisableStartupMessage: true,
+		MaxHeaderBytes: 64 << 10,
+		MaxBodyBytes:   4 << 20,
 	}).UseLogger(logger).SetErrorOptions(vayu.ErrorOptions{
 		Environment:      vayu.EnvProduction,
 		ProblemTypeBase:  "https://errors.example.com",
@@ -88,10 +94,33 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 		a.ActiveLogger().Info("enterprise shutting down", vayu.Map{"in_flight": a.InFlight()})
 	})
 
-	// Auth stores: RBAC, API Keys, Lockout, Token Blacklist, IP Reputation
-	rbac := middlewares.NewRBAC()
-	rbac.Define("admin", "invoices:read", "invoices:write", "admin:read")
-	rbac.Define("viewer", "invoices:read")
+	// Interchangeable RBAC powered by github.com/oarkflow/authz
+	authzEngine := oa.NewEngine(
+		stores.NewMemoryPolicyStore(),
+		stores.NewMemoryRoleStore(),
+		stores.NewMemoryACLStore(),
+		stores.NewMemoryAuditStore(),
+		oa.WithRoleMembershipStore(stores.NewMemoryRoleMembershipStore()),
+	)
+	_ = authzEngine.CreateRole(context.Background(), &oa.Role{
+		ID:       "admin",
+		TenantID: "acme",
+		Name:     "admin",
+		Permissions: []oa.Permission{
+			{Action: "read", Resource: "invoices:*"},
+			{Action: "write", Resource: "invoices:*"},
+			{Action: "read", Resource: "admin:*"},
+		},
+	})
+	_ = authzEngine.CreateRole(context.Background(), &oa.Role{
+		ID:       "viewer",
+		TenantID: "acme",
+		Name:     "viewer",
+		Permissions: []oa.Permission{
+			{Action: "read", Resource: "invoices:*"},
+		},
+	})
+	app.SetAuthorizer(mwauthz.New(authzEngine, mwauthz.WithDefaultTenant("acme")))
 
 	apiKeys := middlewares.NewAPIKeyStore()
 	serviceAPIKey := apiKeys.Create("service-worker")
@@ -106,6 +135,28 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 		MaxRetries:  2,
 		BaseBackoff: 20 * time.Millisecond,
 	}).AttachToApp(app)
+
+	// Interchangeable template engine powered by github.com/oarkflow/spl via github.com/oarkflow/template
+	_, thisFile, _, _ := runtime.Caller(0)
+	baseDir := filepath.Dir(thisFile)
+	splEngine := oarktpl.NewSPL(filepath.Join(baseDir, "views"), ".html").Config(oarktpl.SPLConfig{
+		Directory:  filepath.Join(baseDir, "views"),
+		Extension:  ".html",
+		SecureMode: false,
+		Globals: map[string]any{
+			"appName": "Vayu Enterprise",
+			"env":     "production",
+		},
+	})
+	app.SetTemplateEngine(splEngine).Layout("layout")
+	app.Static("/assets", filepath.Join(baseDir, "public"))
+
+	app.Get("/", func(c vayu.Ctx) error {
+		return c.Render("index", vayu.Map{
+			"title":   "Vayu Enterprise Control Plane",
+			"heading": "Enterprise Control Plane",
+		})
+	})
 
 	// Global security, observability & resilience stack
 	app.Use(
@@ -194,7 +245,7 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 		middlewares.RequestHash(true),
 		middlewares.Conditional(),
 	)
-	api.Get("/invoices", middlewares.RequirePermission(rbac, "invoices:read")(func(c vayu.Ctx) error {
+	api.Get("/invoices", rbac.RequirePermission(nil, "invoices:read")(func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{
 			"tenant": c.Locals("tenant"),
 			"items":  []string{"inv_001", "inv_002"},
@@ -204,7 +255,7 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 		Use(
 			rejectRevoked, middlewares.JWTAuth(jwtSecret), extractRole,
 			middlewares.Tenant(middlewares.TenantRequired(true)),
-			middlewares.RequirePermission(rbac, "invoices:write"),
+			rbac.RequirePermission(nil, "invoices:write"),
 			middlewares.RequestDedup(30*time.Second),
 			middlewares.Policy(func(c vayu.Ctx) (bool, string) {
 				return c.Locals("tenant") != "blocked-tenant", "tenant suspended by policy"
@@ -246,6 +297,7 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 func main() {
 	app, _, _ := newEnterpriseApp()
 	go func() {
+		app.ActiveLogger().Info("server listening", vayu.Map{"addr": ":8080", "url": "http://localhost:8080"})
 		if err := app.Listen(":8080"); err != nil {
 			log.Printf("listen: %v", err)
 		}
