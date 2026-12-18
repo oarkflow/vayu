@@ -1,0 +1,47 @@
+<section class="hero">
+  <div>
+    <h1>Workflow, Queue &amp; Scheduler Control Plane</h1>
+    <p class="subtitle">Demonstrates <code>app.Flow</code> (<code>Then</code> / <code>If</code> / <code>On</code>), <code>Publish</code> / <code>Consume</code>, <code>Emit</code> / <code>OnEvent</code>, <code>Schedule</code>, <code>Every</code>, and <code>/admin/ui</code>.</p>
+  </div>
+  <button id="refresh-btn" class="btn btn-ghost">Refresh State</button>
+</section>
+
+<div class="grid">
+  <article class="card">
+    <h2>1. Run Multi-Step Workflow (<code>app.Flow</code>)</h2>
+    <p class="hint">Validates order &rarr; checks VIP branch (<code>If</code> amount &ge; 100) &rarr; queues fulfillment job &rarr; emits <code>order.completed</code>.</p>
+    <form id="order-form" class="stack">
+      <label>Customer <input id="order-customer" value="Alice" required /></label>
+      <label>Amount ($) <input id="order-amount" type="number" step="0.01" value="150" required /></label>
+      <button type="submit" class="btn btn-primary">Execute Order Flow</button>
+    </form>
+  </article>
+
+  <article class="card">
+    <h2>2. Enqueue Background Job (<code>Publish</code> / <code>Consume</code>)</h2>
+    <p class="hint">Publishes directly to the <code>fulfillment</code> queue processed asynchronously by <code>app.Consume</code>.</p>
+    <form id="job-form" class="stack">
+      <label>Task Name <input id="job-task" value="send-invoice-email" required /></label>
+      <button type="submit" class="btn btn-accent">Enqueue Job</button>
+    </form>
+    <div class="divider"></div>
+    <h2>3. Emit Event (<code>Emit</code> / <code>OnEvent</code>)</h2>
+    <button id="emit-report-btn" class="btn btn-ghost">Emit <code>report.ready</code></button>
+  </article>
+</div>
+
+<div class="grid">
+  <article class="card">
+    <h2>Processed Queue Jobs (<code>Consume</code>)</h2>
+    <pre id="jobs-log" class="console">Loading...</pre>
+  </article>
+  <article class="card">
+    <h2>Emitted Events (<code>OnEvent</code>) &amp; Heartbeats</h2>
+    <pre id="events-log" class="console">Loading...</pre>
+  </article>
+</div>
+
+<article class="card">
+  <h2>Last API Response</h2>
+  <pre id="api-output" class="console">Ready.</pre>
+</article>
