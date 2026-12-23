@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,23 @@ type metrics struct {
 	durIdx        int
 	workflowsOK   atomic.Int64
 	workflowsFail atomic.Int64
+	proto         sync.Map // event name -> *atomic.Int64
+}
+
+// CountEvent adds delta to a named protocol event counter, exported as
+// vayu_protocol_events_total{event="..."}. Event names are fixed strings
+// chosen by the server (never request-derived), so the label set is bounded.
+func (a *App) CountEvent(event string, delta int64) {
+	if !a.metricsOn.Load() {
+		return // metrics are opt-in: zero cost until MountMetrics/MetricsMiddleware
+	}
+	m := a.metricsStore()
+	if v, ok := m.proto.Load(event); ok {
+		v.(*atomic.Int64).Add(delta)
+		return
+	}
+	v, _ := m.proto.LoadOrStore(event, new(atomic.Int64))
+	v.(*atomic.Int64).Add(delta)
 }
 
 func (a *App) metricsStore() *metrics {
@@ -50,6 +68,7 @@ func (a *App) MetricsMiddleware(opts ...MetricsMiddlewareOption) Middleware {
 		o(&cfg)
 	}
 	m := a.metricsStore()
+	a.metricsOn.Store(true)
 	return func(next Handler) Handler {
 		return func(c Ctx) error {
 			if cfg.skipped(c) || skipPath(cfg.SkipPaths, c.Path()) {
@@ -65,9 +84,12 @@ func (a *App) MetricsMiddleware(opts ...MetricsMiddlewareOption) Middleware {
 			m.bytesOut.Add(int64(cc.respLen()))
 			m.mu.Lock()
 			m.byStatus[cc.status]++
+			// Only matched route patterns become labels: raw paths are
+			// attacker-controlled, so using them would let a scanner grow
+			// this map (and the /metrics output) without bound.
 			route := cc.method + " " + routePatternOf(cc)
 			if routePatternOf(cc) == "" {
-				route = cc.method + " " + cc.path
+				route = "unmatched"
 			}
 			m.byRoute[route]++
 			m.durations[m.durIdx%len(m.durations)] = time.Since(start).Seconds()
@@ -80,6 +102,7 @@ func (a *App) MetricsMiddleware(opts ...MetricsMiddlewareOption) Middleware {
 
 // MountMetrics exposes Prometheus-format metrics at path.
 func (a *App) MountMetrics(path string) {
+	a.metricsOn.Store(true)
 	a.Get(path, func(c Ctx) error {
 		m := a.metricsStore()
 		var b strings.Builder
@@ -89,6 +112,24 @@ func (a *App) MountMetrics(path string) {
 		fmt.Fprintf(&b, "vayu_errors_total %d\n", m.errorsTotal.Load())
 		b.WriteString("# TYPE vayu_response_bytes_total counter\n")
 		fmt.Fprintf(&b, "vayu_response_bytes_total %d\n", m.bytesOut.Load())
+		b.WriteString("# TYPE vayu_in_flight_requests gauge\n")
+		fmt.Fprintf(&b, "vayu_in_flight_requests %d\n", a.inFlightReqs.Load())
+		b.WriteString("# TYPE vayu_draining gauge\n")
+		draining := 0
+		if a.isClosing() {
+			draining = 1
+		}
+		fmt.Fprintf(&b, "vayu_draining %d\n", draining)
+		var evNames []string
+		m.proto.Range(func(k, _ any) bool { evNames = append(evNames, k.(string)); return true })
+		sort.Strings(evNames)
+		if len(evNames) > 0 {
+			b.WriteString("# TYPE vayu_protocol_events_total counter\n")
+		}
+		for _, n := range evNames {
+			v, _ := m.proto.Load(n)
+			fmt.Fprintf(&b, "vayu_protocol_events_total{event=%q} %d\n", n, v.(*atomic.Int64).Load())
+		}
 		b.WriteString("# TYPE vayu_workflows_total counter\n")
 		fmt.Fprintf(&b, "vayu_workflows_total{status=\"succeeded\"} %d\n", m.workflowsOK.Load())
 		fmt.Fprintf(&b, "vayu_workflows_total{status=\"failed\"} %d\n", m.workflowsFail.Load())
@@ -109,7 +150,7 @@ func (a *App) MountMetrics(path string) {
 		}
 		sort.Strings(routes)
 		for _, r := range routes {
-			fmt.Fprintf(&b, "vayu_requests_by_route{route=%q} %d\n", r, m.byRoute[r])
+			fmt.Fprintf(&b, "vayu_requests_by_route{route=%s} %d\n", strconv.Quote(sanitizeLabel(r)), m.byRoute[r])
 		}
 		// Latency summary from ring buffer.
 		var sum, max float64
@@ -1002,4 +1043,15 @@ func (a *App) AddAlert(name, metric string, threshold int64, fn func(name string
 			}
 		}
 	}()
+}
+
+// sanitizeLabel strips control characters so a label can never break the
+// Prometheus text format or inject extra lines.
+func sanitizeLabel(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }

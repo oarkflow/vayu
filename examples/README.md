@@ -21,6 +21,9 @@ status/body and exits nonzero. These are smoke checks, not exhaustive tests.
 | `chat` | `http://127.0.0.1:8082` | page, SSE tick and WebSocket handshake/welcome/echo; requires Python 3 |
 | `client` | in-process | outbound `DoAll`, balancing and SSRF rejection against local test servers; no public network required |
 | `env` | `http://127.0.0.1:3000` | configured greeting, rendered template and config endpoint; env file reload is manual |
+| `dtls-cert` | `udp://127.0.0.1:5685` | CoAP over DTLS 1.2 with a certificate; `test.sh` verifies with OpenSSL |
+| `webtransport` | `https://127.0.0.1:4433/wt` | WebTransport echo (streams + datagrams); needs `cert.pem`/`key.pem`; browser client in `main.go` |
+| `hardened` | `http://127.0.0.1:8090` | lean vs `-hardened` profile, per-limit overrides, opt-in `-metrics` |
 | `http3` | `https://127.0.0.1:8443` | HTTP/3 GET and QUERY; requires generated `cert.pem`/`key.pem` and curl built with HTTP/3 support |
 | `pages` | `http://127.0.0.1:8081` | rendered page and successful/invalid subscription submissions |
 | `plugin` | `http://127.0.0.1:8080` | host route and plugin-installed route; response hook output appears in the server terminal |

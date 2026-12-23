@@ -1,6 +1,7 @@
 package slidingwindow
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -23,7 +24,7 @@ func New(limit int, window time.Duration) vayu.Middleware {
 				}
 			}
 			kept = append(kept, now)
-			hits[key] = kept
+			hits[strings.Clone(key)] = kept
 			over := len(kept) > limit
 			mu.Unlock()
 			if over {

@@ -1,6 +1,7 @@
 package slowlog
 
 import (
+	"strings"
 	"time"
 
 	"github.com/oarkflow/vayu"
@@ -16,7 +17,12 @@ func New(threshold time.Duration, logFn func(method, path string, dur time.Durat
 			start := time.Now()
 			err := next(c)
 			if dur := time.Since(start); dur >= threshold && logFn != nil {
-				logFn(c.Method(), c.Path(), dur)
+				logFn(c.Method(), strings.Map(func(r rune) rune {
+					if r < 0x20 || r == 0x7f {
+						return '?'
+					}
+					return r
+				}, c.Path()), dur)
 			}
 			return err
 		}

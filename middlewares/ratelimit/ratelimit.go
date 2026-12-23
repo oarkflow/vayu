@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"strings"
 	"fmt"
 	"sync"
 	"time"
@@ -65,7 +66,7 @@ func New(limit int, window time.Duration, opts ...Option) vayu.Middleware {
 			b := buckets[key]
 			if b == nil {
 				b = &bucket{tokens: float64(limit), last: now}
-				buckets[key] = b
+				buckets[strings.Clone(key)] = b
 			}
 			b.tokens += now.Sub(b.last).Seconds() * rate
 			if b.tokens > float64(limit) {
@@ -158,7 +159,7 @@ func PerIP(limit int, window time.Duration, opts ...PerIPOption) vayu.Middleware
 			b := buckets[key]
 			if b == nil || time.Now().After(b.reset) {
 				b = &bucket{reset: time.Now().Add(window)}
-				buckets[key] = b
+				buckets[strings.Clone(key)] = b
 			}
 			b.count++
 			over := b.count > limit

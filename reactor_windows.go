@@ -85,12 +85,10 @@ func (a *App) startIOCP(addr string) error {
 			conn.Close()
 			continue
 		}
-		a.mu.Lock()
-		if a.active == nil {
-			a.active = map[net.Conn]bool{}
+		if !a.admitConn(conn) {
+			conn.Close()
+			continue
 		}
-		a.active[conn] = true
-		a.mu.Unlock()
 		r.armRecv(ic)
 	}
 }
@@ -137,9 +135,7 @@ func (r *iocpReactor) closeConn(ic *iocpConn) {
 	}
 	ic.closed = true
 	ic.mu.Unlock()
-	r.app.mu.Lock()
-	delete(r.app.active, ic.conn)
-	r.app.mu.Unlock()
+	r.app.forgetConn(ic.conn)
 	ic.conn.Close()
 }
 
@@ -180,6 +176,7 @@ func (r *iocpReactor) serve(ic *iocpConn, c *ctx, leftover []byte, keepAlive boo
 		return
 	}
 	bw := bufio.NewWriterSize(ic.conn, 8192)
+	keepAlive = keepAlive && !c.wantsClose()
 	if err := r.app.writeResponse(bw, c, keepAlive); err != nil {
 		r.closeConn(ic)
 		return

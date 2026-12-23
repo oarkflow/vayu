@@ -67,6 +67,8 @@ type ResponseContext interface {
 	Set(key, value string) Ctx
 	Append(key, value string) Ctx
 	SetTrailer(key, value string)
+	RequestTrailer(name string) string
+	RequestTrailers() map[string][]string
 	SendString(s string) error
 	SendBytes(b []byte) error
 	JSON(v any) error

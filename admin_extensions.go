@@ -168,7 +168,8 @@ var pinnedData = struct {
 // SetPinnedData stores pinned test input for a workflow (editor).
 func (a *App) SetPinnedData(workflow string, data json.RawMessage) {
 	pinnedData.Lock()
-	pinnedData.byWorkflow[workflow] = data
+	// Clone the key: route params may alias a pooled request buffer.
+	pinnedData.byWorkflow[strings.Clone(workflow)] = data
 	pinnedData.Unlock()
 }
 

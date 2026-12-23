@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"reflect"
@@ -237,6 +238,9 @@ func (a *App) Test(req *http.Request) *TestResponse {
 	c.path = req.URL.Path
 	c.rawQuery = req.URL.RawQuery
 	c.host = req.Host
+	if h, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+		c.remoteIP = h // lets tests exercise IP-based policy
+	}
 	for k, vs := range req.Header {
 		key := strings.ToLower(k)
 		if !c.setCommonHeader(key, vs[0]) {

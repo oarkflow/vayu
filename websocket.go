@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,9 @@ func (c *ctx) WebSocket() (*WSConn, error) {
 	if c.conn != nil {
 		_ = c.conn.SetDeadline(time.Time{})
 	}
+	if !c.wsOriginAllowed() {
+		return nil, Err(403, "websocket origin not allowed")
+	}
 	isH2Connect := (c.protocol == "http2" || c.protocol == "http3") && c.method == "CONNECT"
 	if !isH2Connect && !strings.EqualFold(c.Get("Upgrade"), "websocket") {
 		return nil, Err(426, "websocket upgrade required")
@@ -65,7 +69,11 @@ func (c *ctx) WebSocket() (*WSConn, error) {
 		return nil, Err(400, "missing Sec-WebSocket-Key")
 	}
 	accept := wsAcceptKey(key)
-	ws := &WSConn{maxMsg: 16 << 20}
+	maxMsg := c.app.cfg.WebSocketMaxMessageBytes
+	if maxMsg <= 0 {
+		maxMsg = 16 << 20
+	}
+	ws := &WSConn{maxMsg: maxMsg}
 	if c.conn != nil {
 		ws.conn = c.conn
 		ws.w = c.conn
@@ -84,6 +92,7 @@ func (c *ctx) WebSocket() (*WSConn, error) {
 	} else {
 		return nil, Err(501, "websocket not supported on this transport")
 	}
+	c.app.CountEvent("websocket_upgrades", 1)
 	c.ws = ws
 	c.streaming = true
 	c.written = true
@@ -333,3 +342,38 @@ func (c *ctx) SSEComment(s string) error { return c.sseWrite(": " + s + "\n\n") 
 func (c *ctx) LastEventID() string { return c.Get("Last-Event-Id") }
 
 var _ = bufio.NewReader
+
+// SetMaxMessage overrides the inbound message size limit for this connection.
+// Larger frames or reassembled messages close the connection with 1009.
+func (ws *WSConn) SetMaxMessage(n int64) {
+	if n > 0 {
+		ws.maxMsg = n
+	}
+}
+
+// wsOriginAllowed defends against cross-site WebSocket hijacking: browsers
+// send an Origin header on upgrades and attach cookies automatically, so a
+// foreign page could otherwise drive an authenticated socket.
+func (c *ctx) wsOriginAllowed() bool {
+	if !c.app.cfg.WebSocketCheckOrigin && len(c.app.cfg.WebSocketAllowedOrigins) == 0 {
+		return true // origin checking is opt-in (Hardened or an allow-list)
+	}
+	origin := c.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	for _, o := range c.app.cfg.WebSocketAllowedOrigins {
+		if o == "*" || strings.EqualFold(o, origin) {
+			return true
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := c.host
+	if host == "" {
+		host = c.Get("Host")
+	}
+	return strings.EqualFold(u.Host, host)
+}

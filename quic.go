@@ -660,6 +660,9 @@ func appendQPACKPrefixedInt(dst []byte, prefixBits uint, prefix byte, v uint64) 
 	return append(dst, byte(v))
 }
 
+// qpackMaxInt caps decoded integers so int() conversions never wrap.
+const qpackMaxInt = 1<<31 - 1
+
 func readQPACKPrefixedInt(buf []byte, prefixBits uint) (uint64, int, error) {
 	if len(buf) == 0 {
 		return 0, 0, errors.New("vayu qpack: empty integer")
@@ -677,8 +680,16 @@ func readQPACKPrefixedInt(buf []byte, prefixBits uint) (uint64, int, error) {
 		}
 		b := buf[pos]
 		pos++
+		// Bound the encoding: callers convert to int and use it as an
+		// index/length, so an unbounded varint can wrap negative.
+		if shift > 28 {
+			return 0, 0, errors.New("vayu qpack: integer too large")
+		}
 		v += uint64(b&0x7f) << shift
 		shift += 7
+		if v > qpackMaxInt {
+			return 0, 0, errors.New("vayu qpack: integer too large")
+		}
 		if b&0x80 == 0 {
 			break
 		}

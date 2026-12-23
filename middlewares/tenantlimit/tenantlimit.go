@@ -1,6 +1,7 @@
 package tenantlimit
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,9 @@ func New(limit int, window time.Duration, tenantFn func(c vayu.Ctx) string) vayu
 			t := tenantFn(c)
 			mu.Lock()
 			if time.Now().After(resets[t]) {
+				if _, ok := resets[t]; !ok {
+					t = strings.Clone(t)
+				}
 				counts[t] = 0
 				resets[t] = time.Now().Add(window)
 			}

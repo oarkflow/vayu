@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -342,5 +343,88 @@ func TestHTTP2HandlerPanic500AndServerSurvives(t *testing.T) {
 	f = findFrame(frames, h2Headers, 3)
 	if f == nil || !bytes.Contains(f.payload, []byte("200")) {
 		t.Fatalf("expected 200 after panic, got %+v", frames)
+	}
+}
+
+// h2Frames serialises frames into one buffer so a flood can be sent in a
+// single write and a server hang-up mid-flood is not a test failure.
+func h2Frames(frames ...[]byte) []byte { return bytes.Join(frames, nil) }
+
+func h2Encode(typ, flags byte, streamID uint32, payload []byte) []byte {
+	b := make([]byte, 9+len(payload))
+	b[0], b[1], b[2] = byte(len(payload)>>16), byte(len(payload)>>8), byte(len(payload))
+	b[3], b[4] = typ, flags
+	binary.BigEndian.PutUint32(b[5:], streamID)
+	copy(b[9:], payload)
+	return b
+}
+
+func TestHTTP2PingFloodGoAway(t *testing.T) {
+	addr := h2TestServer(t, Config{HTTP2MaxControlFramesPerSec: 50}, func(app *App) {
+		app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	})
+	c := h2Dial(t, addr)
+	var fl [][]byte
+	for i := 0; i < 400; i++ {
+		fl = append(fl, h2Encode(h2Ping, 0, 0, make([]byte, 8)))
+	}
+	_, _ = c.conn.Write(h2Frames(fl...))
+	frames := c.readUntil(3*time.Second, func(f h2Frame) bool { return f.typ == h2GoAway })
+	if code := frameCode(findFrame(frames, h2GoAway, 0)); code != h2ErrEnhanceYourCalm {
+		t.Fatalf("GOAWAY code = %d, want ENHANCE_YOUR_CALM (%d)", code, h2ErrEnhanceYourCalm)
+	}
+}
+
+func TestHTTP2RapidResetGoAway(t *testing.T) {
+	var handled atomic.Int32
+	addr := h2TestServer(t, Config{HTTP2MaxResetsPerSec: 30}, func(app *App) {
+		app.Get("/", func(c Ctx) error { handled.Add(1); return c.SendString("ok") })
+	})
+	c := h2Dial(t, addr)
+	rst := make([]byte, 4)
+	binary.BigEndian.PutUint32(rst, 8) // CANCEL
+	var fl [][]byte
+	for id := uint32(1); id < 2*300; id += 2 {
+		fl = append(fl, h2Encode(h2Headers, 0x5, id, h2ReqHeaders("GET", "/")), h2Encode(h2RST, 0, id, rst))
+	}
+	_, _ = c.conn.Write(h2Frames(fl...))
+	frames := c.readUntil(3*time.Second, func(f h2Frame) bool { return f.typ == h2GoAway })
+	if code := frameCode(findFrame(frames, h2GoAway, 0)); code != h2ErrEnhanceYourCalm {
+		t.Fatalf("GOAWAY code = %d, want ENHANCE_YOUR_CALM (%d)", code, h2ErrEnhanceYourCalm)
+	}
+}
+
+func TestHTTP2NormalControlTrafficUnaffected(t *testing.T) {
+	addr := h2TestServer(t, Config{}, func(app *App) {
+		app.Get("/", func(c Ctx) error { return c.SendString("ok") })
+	})
+	c := h2Dial(t, addr)
+	for i := 0; i < 20; i++ {
+		c.writeFrame(h2Ping, 0, 0, make([]byte, 8))
+	}
+	c.writeFrame(h2Headers, 0x5, 1, h2ReqHeaders("GET", "/"))
+	frames := c.readUntil(2*time.Second, func(f h2Frame) bool { return f.typ == h2Data && f.streamID == 1 })
+	if findFrame(frames, h2GoAway, 0) != nil || findFrame(frames, h2Data, 1) == nil {
+		t.Fatalf("normal traffic disturbed: %+v", frames)
+	}
+}
+
+// MadeYouReset: malformed frames that make the *server* reset streams must be
+// budgeted too, or each one frees a stream slot while its handler still runs.
+func TestHTTP2MadeYouResetGoAway(t *testing.T) {
+	addr := h2TestServer(t, Config{HTTP2MaxResetsPerSec: 30}, func(app *App) {
+		app.Post("/", func(c Ctx) error { return c.SendString("ok") })
+	})
+	c := h2Dial(t, addr)
+	zero := make([]byte, 4) // WINDOW_UPDATE increment 0 on a stream = stream error
+	var fl [][]byte
+	for id := uint32(1); id < 2*300; id += 2 {
+		fl = append(fl, h2Encode(h2Headers, 0x4, id, h2ReqHeaders("POST", "/")), h2Encode(h2WindowUpdate, 0, id, zero))
+	}
+	_, _ = c.conn.Write(h2Frames(fl...))
+	frames := c.readUntil(3*time.Second, func(f h2Frame) bool { return f.typ == h2GoAway })
+	g := findFrame(frames, h2GoAway, 0)
+	if g == nil || frameCode(g) != h2ErrEnhanceYourCalm {
+		t.Fatalf("expected ENHANCE_YOUR_CALM GOAWAY after server-reset flood, got %+v", frames)
 	}
 }

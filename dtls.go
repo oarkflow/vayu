@@ -18,9 +18,9 @@ type DTLSConfig = dtls.Config
 
 // ServeCoAPDTLSPSK serves CoAP over DTLS 1.2 PSK (RFC 7252 §9.1
 // pre-shared-key mode), implemented from scratch in
-// protocols/dtls — no plugin needed. One peer association at a
-// time; each association serves requests until it closes or idles
-// out, then the next handshake is accepted.
+// protocols/dtls — no plugin needed. Peers are multiplexed by a
+// dtls.Listener (stateless cookie exchange, per-peer goroutines, peer cap)
+// and served concurrently. Set cfg.Certificates for certificate mode.
 func ServeCoAPDTLSPSK(addr string, cfg DTLSConfig, handler CoAPHandler) error {
 	pc, err := net.ListenPacket("udp", addr)
 	if err != nil {
@@ -33,19 +33,22 @@ func ServeCoAPDTLSPSK(addr string, cfg DTLSConfig, handler CoAPHandler) error {
 }
 
 func serveCoAPDTLS(pc net.PacketConn, cfg DTLSConfig, dispatch func(req *coap.Request, remote net.Addr) ([]byte, byte)) error {
+	l := dtls.NewListener(pc, cfg)
+	defer l.Close()
 	for {
-		conn, err := dtls.ServerHandshake(pc, cfg)
+		conn, err := l.Accept()
 		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				// An idle listener reaching its handshake deadline is not a
-				// fatal socket error. Reset the deadline and accept another peer.
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return nil
 			}
 			return err
 		}
-		serveDTLSConn(conn, dispatch)
-		_ = conn.Close()
+		// Each peer is served concurrently; one slow or hostile peer can
+		// no longer block the others.
+		go func() {
+			defer conn.Close()
+			serveDTLSConn(conn, dispatch)
+		}()
 	}
 }
 
@@ -73,22 +76,18 @@ func serveDTLSConn(conn *dtls.Conn, dispatch func(req *coap.Request, remote net.
 	}
 }
 
-// ServeCoAPDTLS is the certificate-DTLS entry point. Certificate
-// DTLS is not bundled (zero-dep); use ServeCoAPDTLSPSK for PSK
-// mode, or register a DTLS plugin transport for certificates.
-// No silent plaintext fallback, ever.
+// ServeCoAPDTLS serves CoAP over certificate-authenticated DTLS 1.2
+// (TLS_ECDHE_ECDSA/RSA_WITH_AES_128_GCM_SHA256, P-256) using the
+// certificates in cfg. There is never a plaintext fallback. Only
+// cfg.Certificates is used; client certificates are not supported.
 func ServeCoAPDTLS(addr string, cfg *tls.Config, handler CoAPHandler) error {
 	if cfg == nil || len(cfg.Certificates) == 0 {
 		return errors.New("vayu: CoAP DTLS requires certificate config (or use ServeCoAPDTLSPSK)")
 	}
-	if t, ok := lookupTransport("dtls"); ok {
-		_ = t
-		return errors.New("vayu: dtls transport registered; use it via Config.Transport")
+	if cfg.ClientAuth != tls.NoClientCert {
+		return errors.New("vayu: DTLS client certificates are not supported")
 	}
-	if _, err := net.ResolveUDPAddr("udp", addr); err != nil {
-		return err
-	}
-	return errors.New("vayu: certificate DTLS not bundled (zero-dep); use ServeCoAPDTLSPSK or register dtls transport plugin")
+	return ServeCoAPDTLSPSK(addr, DTLSConfig{Certificates: cfg.Certificates}, handler)
 }
 
 var _ = context.Background

@@ -38,7 +38,9 @@ func Enabled(v bool) Option  { return func(c *Config) { c.Enabled = &v } }
 func Message(v string) Option { return func(c *Config) { c.Message = v } }
 func Status(v int) Option    { return func(c *Config) { c.Status = v } }
 
-// JWTSign signs an HS256 JWT token.
+// JWTSign signs an HS256 JWT token. A positive ttl sets exp in the future;
+// zero issues a token with no expiry; a negative ttl issues an
+// already-expired token (never a silently non-expiring one).
 func JWTSign(secret string, claims vayu.Map, ttl time.Duration) (string, error) {
 	if secret == "" {
 		return "", fmt.Errorf("jwt: signing secret must not be empty")
@@ -48,7 +50,7 @@ func JWTSign(secret string, claims vayu.Map, ttl time.Duration) (string, error) 
 	for k, v := range claims {
 		payload[k] = v
 	}
-	if ttl > 0 {
+	if ttl != 0 {
 		payload["exp"] = time.Now().Add(ttl).Unix()
 	}
 	pb, err := json.Marshal(payload)

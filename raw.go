@@ -82,9 +82,14 @@ func (a *App) StartTCP(addr string, h TCPHandler) error {
 			if err != nil {
 				return
 			}
+			if !a.admitConn(conn) {
+				conn.Close()
+				continue
+			}
 			a.conns.Add(1)
 			go func() {
 				defer a.conns.Done()
+				defer a.forgetConn(conn)
 				defer conn.Close()
 				_ = h(&TCPConn{Conn: conn, r: bufio.NewReader(conn)})
 			}()

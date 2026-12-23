@@ -3,6 +3,7 @@ package dedup
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,7 +43,7 @@ func New(ttl time.Duration) vayu.Middleware {
 					}
 				}
 			}
-			seen[key] = now.Add(ttl)
+			seen[strings.Clone(key)] = now.Add(ttl)
 			mu.Unlock()
 			return next(c)
 		}

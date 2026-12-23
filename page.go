@@ -181,6 +181,12 @@ func (a *App) Static(prefix, dir string) {
 		if !filepath.IsLocal(local) || local == "." {
 			return Err(403, "forbidden")
 		}
+		for _, seg := range strings.Split(rel, "/") {
+			// Never serve dotfiles (.env, .git/...); ACME's .well-known is the exception.
+			if strings.HasPrefix(seg, ".") && seg != ".well-known" {
+				return Err(404, "not found")
+			}
+		}
 		root, err := os.OpenRoot(dir)
 		if err != nil {
 			return Err(404, "not found")
@@ -195,25 +201,8 @@ func (a *App) Static(prefix, dir string) {
 		if err != nil || info.IsDir() {
 			return Err(404, "not found")
 		}
-		data, err := io.ReadAll(f)
-		if err != nil {
-			return Err(500, "read file")
-		}
-		sum := sha256.Sum256(data)
-		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
-		c.Set("ETag", etag)
-		c.Set("Cache-Control", "public, max-age=3600")
-		if c.Get("If-None-Match") == etag {
-			c.Status(304)
-			return nil
-		}
 		ct := mime.TypeByExtension(filepath.Ext(local))
-		if ct == "" {
-			ct = "application/octet-stream"
-		}
-		c.Set("Content-Type", ct)
-		cc.respBody = data
-		return nil
+		return cc.serveFile(f, info, ct, "public, max-age=3600")
 	}
 	a.Get(prefix+"/*wildcard", handler)
 }
@@ -239,35 +228,8 @@ func (c *ctx) sendFile(path, disposition, filename string) error {
 	if err != nil || info.IsDir() {
 		return Err(404, "file not found")
 	}
-	ct := mime.TypeByExtension(filepath.Ext(path))
-	if ct == "" {
-		ct = "application/octet-stream"
-	}
-	c.Set("Content-Type", ct)
 	c.Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disposition, filename))
-	if c.conn != nil {
-		var b strings.Builder
-		fmt.Fprintf(&b, "HTTP/1.1 %d OK\r\n", c.status)
-		for k, vs := range c.respHeader {
-			for _, v := range vs {
-				fmt.Fprintf(&b, "%s: %s\r\n", k, v)
-			}
-		}
-		fmt.Fprintf(&b, "Content-Length: %d\r\n\r\n", info.Size())
-		if err := c.flushFn([]byte(b.String())); err != nil {
-			return err
-		}
-		c.streaming = true
-		c.written = true
-		_, err = io.Copy(c.conn, f) // sendfile fast path on Linux
-		return err
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return Err(500, "read file")
-	}
-	c.respBody = data
-	return nil
+	return c.serveFile(f, info, mime.TypeByExtension(filepath.Ext(path)), "")
 }
 
 type fragEntry struct {

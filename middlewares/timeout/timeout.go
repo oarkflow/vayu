@@ -120,6 +120,9 @@ func New(d time.Duration, opts ...Option) vayu.Middleware {
 				return err
 			case <-ctx.Done():
 				tc.commit()
+				// The abandoned handler may still read request strings
+				// that alias the connection's read buffer; never reuse it.
+				c.Set("Connection", "close")
 				status := cfg.Status
 				if status == 0 {
 					status = 504

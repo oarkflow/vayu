@@ -5,6 +5,7 @@ package vayu
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"strings"
@@ -63,6 +64,14 @@ type DTLSConfig struct {
 	Key              []byte
 	CookieSecret     []byte
 	HandshakeTimeout time.Duration
+
+	Certificates       []tls.Certificate
+	RootCAs            *x509.CertPool
+	ServerName         string
+	InsecureSkipVerify bool
+
+	MaxPeers        int
+	PeerIdleTimeout time.Duration
 }
 
 func ServeCoAPDTLSPSK(addr string, cfg DTLSConfig, handler CoAPHandler) error {

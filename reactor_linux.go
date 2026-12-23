@@ -191,13 +191,14 @@ func (r *reactor) acceptAll() {
 			continue
 		}
 		_ = syscall.SetNonblock(fd, true)
+		if !r.app.admitConn(conn) {
+			conn.Close()
+			continue
+		}
 		ec := &epollConn{fd: fd, conn: conn, tmp: make([]byte, 16384)}
 		r.mu.Lock()
 		r.conns[fd] = ec
 		r.mu.Unlock()
-		r.app.mu.Lock()
-		r.app.active[conn] = true
-		r.app.mu.Unlock()
 		ev := syscall.EpollEvent{Events: syscall.EPOLLIN | syscall.EPOLLRDHUP, Fd: int32(fd)}
 		if err := syscall.EpollCtl(r.epfd, syscall.EPOLL_CTL_ADD, fd, &ev); err != nil {
 			r.closeConn(ec)
@@ -213,9 +214,7 @@ func (r *reactor) closeConn(ec *epollConn) {
 	r.mu.Lock()
 	delete(r.conns, ec.fd)
 	r.mu.Unlock()
-	r.app.mu.Lock()
-	delete(r.app.active, ec.conn)
-	r.app.mu.Unlock()
+	r.app.forgetConn(ec.conn)
 	ec.conn.Close()
 }
 
@@ -315,6 +314,7 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool, 
 		r.closeConn(ec)
 		return
 	}
+	keepAlive = keepAlive && !c.wantsClose()
 	if err := r.app.writeResponse(fdWriter{ec.fd}, c, keepAlive); err != nil || !keepAlive {
 		r.closeConn(ec)
 		return

@@ -39,14 +39,36 @@ func New(origins ...string) vayu.Middleware {
 	return NewWithConfig(Config{Origins: origins})
 }
 
-// CORSWithConfig is the fully configurable CORS middleware.
+// NewWithConfig is the fully configurable CORS middleware.
+//
+// Allow-Origin is always a single value: "*" when no origins are
+// configured (or "*" is listed) and credentials are off, otherwise the
+// request's Origin echoed back only if it exactly matches a configured
+// origin, with "Vary: Origin". Combining credentials with a wildcard is a
+// configuration error and panics at startup rather than reflecting any
+// origin. Preflight-only headers are sent on preflight responses only.
 func NewWithConfig(cfg Config, opts ...Option) vayu.Middleware {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	allow := "*"
-	if len(cfg.Origins) > 0 {
-		allow = strings.Join(cfg.Origins, ", ")
+	anyOrigin := len(cfg.Origins) == 0
+	allowed := map[string]struct{}{}
+	for _, o := range cfg.Origins {
+		o = strings.TrimSpace(o)
+		if o == "*" {
+			anyOrigin = true
+			continue
+		}
+		allowed[o] = struct{}{}
+	}
+	staticOrigin := ""
+	if !anyOrigin && len(allowed) == 1 {
+		for o := range allowed {
+			staticOrigin = o // a single fixed origin needs no reflection
+		}
+	}
+	if anyOrigin && cfg.Credentials {
+		panic("cors: Credentials requires explicit Origins; wildcard origins with credentials are unsafe")
 	}
 	methods := cfg.Methods
 	if methods == "" {
@@ -61,19 +83,39 @@ func NewWithConfig(cfg Config, opts ...Option) vayu.Middleware {
 			if cfg.Skipped(c) {
 				return next(c)
 			}
-			c.Set("Access-Control-Allow-Origin", allow)
-			c.Set("Access-Control-Allow-Methods", methods)
-			c.Set("Access-Control-Allow-Headers", headers)
-			if cfg.ExposedHeaders != "" {
-				c.Set("Access-Control-Expose-Headers", cfg.ExposedHeaders)
+			origin := c.Get("Origin")
+			granted := false
+			switch {
+			case anyOrigin:
+				c.Set("Access-Control-Allow-Origin", "*")
+				granted = true
+			case staticOrigin != "":
+				c.Set("Access-Control-Allow-Origin", staticOrigin)
+				granted = origin == "" || origin == staticOrigin
+			case origin != "":
+				c.Append("Vary", "Origin")
+				if _, ok := allowed[origin]; ok {
+					c.Set("Access-Control-Allow-Origin", origin)
+					granted = true
+				}
 			}
-			if cfg.Credentials {
-				c.Set("Access-Control-Allow-Credentials", "true")
+			preflight := c.Method() == "OPTIONS" && c.Get("Access-Control-Request-Method") != ""
+			if granted {
+				if cfg.ExposedHeaders != "" {
+					c.Set("Access-Control-Expose-Headers", cfg.ExposedHeaders)
+				}
+				if cfg.Credentials {
+					c.Set("Access-Control-Allow-Credentials", "true")
+				}
 			}
-			if cfg.MaxAge > 0 {
-				c.Set("Access-Control-Max-Age", fmt.Sprint(cfg.MaxAge))
-			}
-			if c.Method() == "OPTIONS" && c.Get("Access-Control-Request-Method") != "" {
+			if preflight {
+				if granted {
+					c.Set("Access-Control-Allow-Methods", methods)
+					c.Set("Access-Control-Allow-Headers", headers)
+					if cfg.MaxAge > 0 {
+						c.Set("Access-Control-Max-Age", fmt.Sprint(cfg.MaxAge))
+					}
+				}
 				status := cfg.PreflightStatus
 				if status == 0 {
 					status = 204

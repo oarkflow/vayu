@@ -2,8 +2,8 @@
 // (RFC 6347 + RFC 4279 + RFC 5288): TLS_PSK_WITH_AES_128_GCM_SHA256
 // and AES_256_GCM_SHA384 key derivation with SHA-256 PRF for the
 // 128 suite. PSK is the standard CoAP/IoT mode (RFC 7252 §9).
-// Certificate-based DTLS and DTLS 1.3 are not implemented; use a
-// plugin transport for those.
+// Certificate-based DTLS (ECDHE_ECDSA / ECDHE_RSA, see cert.go) is
+// supported; DTLS 1.3 and client certificates are not.
 //
 // The transport is any net.PacketConn, so it runs over UDP in
 // production and in-memory pipes in tests.
@@ -14,6 +14,8 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -40,6 +42,22 @@ type Config struct {
 	// Random per-process when empty.
 	CookieSecret     []byte
 	HandshakeTimeout time.Duration
+
+	// Certificate mode (ECDHE_ECDSA / ECDHE_RSA with AES-128-GCM).
+	// Server: Certificates[0] is the chain presented to clients. When set,
+	// and the client offers a matching suite, certificates are used
+	// instead of PSK.
+	Certificates []tls.Certificate
+	// Client: when Identity and Key are both empty the client uses
+	// certificate mode and verifies the server against RootCAs and
+	// ServerName. InsecureSkipVerify disables that check (testing only).
+	RootCAs            *x509.CertPool
+	ServerName         string
+	InsecureSkipVerify bool
+
+	// Listener limits (see NewListener). Zero selects the defaults.
+	MaxPeers        int
+	PeerIdleTimeout time.Duration
 }
 
 type record struct {
@@ -326,6 +344,9 @@ func (c *Conn) Close() error {
 	c.closed = true
 	// close_notify alert, encrypted.
 	_ = c.sendRecordLocked(21, 1, []byte{1, 0})
+	if p, ok := c.pc.(*peerConn); ok {
+		p.close() // release the listener's per-peer state
+	}
 	return nil
 }
 

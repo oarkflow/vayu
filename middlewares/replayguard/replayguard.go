@@ -1,6 +1,7 @@
 package replayguard
 
 import (
+	"strings"
 	"strconv"
 	"sync"
 	"time"
@@ -80,7 +81,7 @@ func New(opts ...Option) vayu.Middleware {
 					}
 				}
 			}
-			seen[nonce] = now.Add(cfg.Window)
+			seen[strings.Clone(nonce)] = now.Add(cfg.Window)
 			mu.Unlock()
 			return next(c)
 		}

@@ -1,8 +1,6 @@
 package ipfilter
 
 import (
-	"strings"
-
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/middlewares/base"
 )
@@ -16,8 +14,8 @@ type AllowConfig struct {
 
 type AllowOption func(*AllowConfig)
 
-func AllowIPs(v []string) AllowOption          { return func(c *AllowConfig) { c.IPs = v } }
-func AllowMessage(v string) AllowOption        { return func(c *AllowConfig) { c.Message = v } }
+func AllowIPs(v []string) AllowOption                { return func(c *AllowConfig) { c.IPs = v } }
+func AllowMessage(v string) AllowOption              { return func(c *AllowConfig) { c.Message = v } }
 func AllowSkip(fn func(c vayu.Ctx) bool) AllowOption { return func(c *AllowConfig) { c.Skip = fn } }
 func AllowErrorHandler(fn func(c vayu.Ctx, err error) error) AllowOption {
 	return func(c *AllowConfig) { c.ErrorHandler = fn }
@@ -33,7 +31,7 @@ func IPAllowWithConfig(cfg AllowConfig, opts ...AllowOption) vayu.Middleware {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	ips := cfg.IPs
+	m := mustMatcher(cfg.IPs)
 	msg := cfg.Message
 	if msg == "" {
 		msg = "forbidden"
@@ -47,10 +45,8 @@ func IPAllowWithConfig(cfg AllowConfig, opts ...AllowOption) vayu.Middleware {
 			if cfg.Skipped(c) {
 				return next(c)
 			}
-			for _, ip := range ips {
-				if c.RemoteIP() == ip || strings.HasPrefix(c.RemoteIP(), ip) {
-					return next(c)
-				}
+			if m.match(c.RemoteIP()) {
+				return next(c)
 			}
 			return cfg.Fail(c, vayu.Err(status, msg))
 		}
@@ -66,8 +62,8 @@ type DenyConfig struct {
 
 type DenyOption func(*DenyConfig)
 
-func DenyIPs(v []string) DenyOption           { return func(c *DenyConfig) { c.IPs = v } }
-func DenyMessage(v string) DenyOption         { return func(c *DenyConfig) { c.Message = v } }
+func DenyIPs(v []string) DenyOption                { return func(c *DenyConfig) { c.IPs = v } }
+func DenyMessage(v string) DenyOption              { return func(c *DenyConfig) { c.Message = v } }
 func DenySkip(fn func(c vayu.Ctx) bool) DenyOption { return func(c *DenyConfig) { c.Skip = fn } }
 func DenyErrorHandler(fn func(c vayu.Ctx, err error) error) DenyOption {
 	return func(c *DenyConfig) { c.ErrorHandler = fn }
@@ -83,7 +79,7 @@ func IPDenyWithConfig(cfg DenyConfig, opts ...DenyOption) vayu.Middleware {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	ips := cfg.IPs
+	m := mustMatcher(cfg.IPs)
 	msg := cfg.Message
 	if msg == "" {
 		msg = "forbidden"
@@ -97,10 +93,8 @@ func IPDenyWithConfig(cfg DenyConfig, opts ...DenyOption) vayu.Middleware {
 			if cfg.Skipped(c) {
 				return next(c)
 			}
-			for _, ip := range ips {
-				if c.RemoteIP() == ip || strings.HasPrefix(c.RemoteIP(), ip) {
-					return cfg.Fail(c, vayu.Err(status, msg))
-				}
+			if m.match(c.RemoteIP()) {
+				return cfg.Fail(c, vayu.Err(status, msg))
 			}
 			return next(c)
 		}

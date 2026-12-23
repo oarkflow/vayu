@@ -106,6 +106,11 @@ func (c *quicConnState) tryEarlyDispatch(st *h3Stream) bool {
 		return false
 	}
 	method := strings.ToUpper(h3Header(headers, ":method"))
+	if st.early && !h3EarlySafe(method) {
+		st.handled = true
+		c.respondTooEarly(st)
+		return true
+	}
 	protocol := h3Header(headers, ":protocol")
 	path := h3Header(headers, ":path")
 	if i := strings.Index(path, "?"); i >= 0 {
@@ -165,6 +170,8 @@ func (c *quicConnState) feedEarlyData(st *h3Stream) {
 
 func (c *quicConnState) newWebTransportSession(st *h3Stream) *WebTransportSession {
 	sess := NewWebTransportSession()
+	c.app.CountEvent("webtransport_sessions", 1)
+	sess.conn, sess.id = c, st.id
 	quarterID := st.id / 4
 	sess.sendFn = func(payload []byte) error {
 		data := AppendQUICVarint(nil, quarterID)
@@ -176,12 +183,12 @@ func (c *quicConnState) newWebTransportSession(st *h3Stream) *WebTransportSessio
 		c.flushQueue()
 		return nil
 	}
-	c.mu.Lock()
+	c.wtMu.Lock()
 	if c.wtSessions == nil {
 		c.wtSessions = map[uint64]*WebTransportSession{}
 	}
 	c.wtSessions[st.id] = sess
-	c.mu.Unlock()
+	c.wtMu.Unlock()
 	return sess
 }
 
@@ -192,12 +199,58 @@ func (c *quicConnState) routeWebTransportDatagram(data []byte) bool {
 	if err != nil {
 		return false
 	}
-	c.mu.Lock()
+	c.wtMu.Lock()
 	sess := c.wtSessions[qid*4]
-	c.mu.Unlock()
+	c.wtMu.Unlock()
 	if sess == nil {
 		return false
 	}
 	sess.deliverDatagram(data[n:])
 	return true
+}
+
+// looksLikeWTBidi reports whether a client bidi stream starts with the
+// WEBTRANSPORT_STREAM signal (0x41) rather than an HTTP/3 frame.
+func (c *quicConnState) looksLikeWTBidi(st *h3Stream) bool {
+	if st.id%4 != 0 || len(st.buf) == 0 {
+		return false
+	}
+	typ, _, err := ReadQUICVarint(st.buf)
+	return err == nil && typ == wtStreamBidi
+}
+
+// endWTSessionIfClosed ends a WebTransport session when its CONNECT stream
+// is finished by the client.
+func (c *quicConnState) endWTSessionIfClosed(st *h3Stream) bool {
+	if !st.fin {
+		return false
+	}
+	c.wtMu.Lock()
+	sess := c.wtSessions[st.id]
+	c.wtMu.Unlock()
+	if sess == nil {
+		return false
+	}
+	sess.Close()
+	return true
+}
+
+// h3EarlySafe reports whether a request received in 0-RTT may be processed.
+// 0-RTT data can be replayed by an attacker (RFC 9001 §9.2, RFC 8470), so
+// only safe methods are served; everything else gets 425 Too Early.
+func h3EarlySafe(method string) bool {
+	switch strings.ToUpper(method) {
+	case "GET", "HEAD", "OPTIONS", "QUERY":
+		return true
+	}
+	return false
+}
+
+// respondTooEarly answers 425; a conforming client retries after the handshake.
+func (c *quicConnState) respondTooEarly(st *h3Stream) {
+	c.app.CountEvent("http3_too_early_rejected", 1)
+	hdr := EncodeQPACKHeaders([][2]string{{":status", "425"}, {"content-length", "0"}})
+	c.sendPacket(spaceApp, EncodeQUICFrame(nil, QUICFrame{
+		Type: QUICFrameStreamBase, StreamID: st.id, Data: EncodeH3Frame(nil, H3FrameHeaders, hdr), Fin: true,
+	}))
 }

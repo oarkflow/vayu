@@ -244,13 +244,14 @@ func (r *uringReactor) onAccept(nfd int) {
 		return
 	}
 	_ = syscall.SetNonblock(fd, true)
+	if !r.app.admitConn(conn) {
+		conn.Close()
+		return
+	}
 	uc := &uringConn{fd: fd, conn: conn}
 	r.mu.Lock()
 	r.conns[fd] = uc
 	r.mu.Unlock()
-	r.app.mu.Lock()
-	r.app.active[conn] = true
-	r.app.mu.Unlock()
 	_ = r.submitRecv(uc)
 }
 
@@ -261,9 +262,7 @@ func (r *uringReactor) closeConn(uc *uringConn) {
 	r.mu.Lock()
 	delete(r.conns, uc.fd)
 	r.mu.Unlock()
-	r.app.mu.Lock()
-	delete(r.app.active, uc.conn)
-	r.app.mu.Unlock()
+	r.app.forgetConn(uc.conn)
 	uc.conn.Close()
 }
 
@@ -301,6 +300,7 @@ func (r *uringReactor) serve(uc *uringConn, c *ctx, leftover []byte, keepAlive b
 		return
 	}
 	bw := bufio.NewWriterSize(uc.conn, 8192)
+	keepAlive = keepAlive && !c.wantsClose()
 	if err := r.app.writeResponse(bw, c, keepAlive); err != nil {
 		r.closeConn(uc)
 		return

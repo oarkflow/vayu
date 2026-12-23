@@ -32,6 +32,9 @@ type testQUICClient struct {
 	hsDone     bool
 	respData   []byte
 	respFin    bool
+	streams    map[uint64][]byte // every server STREAM payload by id (in offset order)
+	streamOff  map[uint64]uint64
+	fins       map[uint64]bool
 }
 
 func (cl *testQUICClient) sendPacket(space int, frames []byte) {
@@ -253,6 +256,16 @@ func (cl *testQUICClient) processPacket(pkt []byte, h *QUICLongHeader) {
 				if f.Fin {
 					cl.respFin = true
 				}
+			}
+			if cl.streams == nil {
+				cl.streams, cl.streamOff, cl.fins = map[uint64][]byte{}, map[uint64]uint64{}, map[uint64]bool{}
+			}
+			if f.Offset == cl.streamOff[f.StreamID] { // in-order data only; the test paths are lossless
+				cl.streams[f.StreamID] = append(cl.streams[f.StreamID], f.Data...)
+				cl.streamOff[f.StreamID] += uint64(len(f.Data))
+			}
+			if f.Fin {
+				cl.fins[f.StreamID] = true
 			}
 		case f.Type == QUICFramePing:
 			ackEliciting = true

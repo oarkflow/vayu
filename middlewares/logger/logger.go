@@ -51,8 +51,8 @@ func New(opts ...Option) vayu.Middleware {
 				}
 			}
 			start := time.Now()
-			method := strings.Clone(c.Method())
-			path := strings.Clone(c.Path())
+			method := cleanLog(c.Method())
+			path := cleanLog(c.Path()) // request-controlled: strip control chars to prevent log injection
 			err := next(c)
 			mu.Lock()
 			if cfg.Format == "json" {
@@ -66,4 +66,15 @@ func New(opts ...Option) vayu.Middleware {
 			return err
 		}
 	}
+}
+
+// cleanLog copies s, replacing control characters (CR, LF, ESC, ...) so a
+// crafted request cannot forge log lines or terminal escape sequences.
+func cleanLog(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
 }

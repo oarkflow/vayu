@@ -94,11 +94,30 @@ type WebTransportSession struct {
 	closed     bool
 	OnDatagram func([]byte)
 	sendFn     func([]byte) error // wire send, when bound to H3
+
+	// HTTP/3 binding (streams): set by newWebTransportSession.
+	conn       *quicConnState
+	id         uint64 // CONNECT stream id = session id
+	accepted   bool
+	connectOff uint64
+	bidiCh     chan *WTStream
+	uniCh      chan *WTStream
+	done       chan struct{}
 }
 
-func NewWebTransportSession() *WebTransportSession { return &WebTransportSession{} }
+func NewWebTransportSession() *WebTransportSession {
+	return &WebTransportSession{
+		bidiCh: make(chan *WTStream, wtMaxAcceptBacklog),
+		uniCh:  make(chan *WTStream, wtMaxAcceptBacklog),
+	}
+}
 
 func (s *WebTransportSession) SendDatagram(b []byte) error {
+	if s.conn != nil {
+		if _, err := s.ready(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -132,6 +151,14 @@ func (s *WebTransportSession) Datagrams() [][]byte {
 }
 func (s *WebTransportSession) Close() {
 	s.mu.Lock()
+	already := s.closed
 	s.closed = true
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	done := s.done
 	s.mu.Unlock()
+	if !already {
+		close(done)
+	}
 }

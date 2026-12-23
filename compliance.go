@@ -18,18 +18,19 @@ func (a *App) MountCompliance(profile string) *App {
 		p = ComplianceProfiles["business"]
 		profile = "business"
 	}
-	a.Get("/_vayu/compliance", func(c Ctx) error {
+	guard := adminLoopbackMiddleware()
+	a.Get("/_vayu/compliance", guard(func(c Ctx) error {
 		return c.JSON(Map{"profile": profile, "controls": p, "version": Version})
-	})
-	a.Get("/_vayu/runtime", func(c Ctx) error {
+	}))
+	a.Get("/_vayu/runtime", guard(func(c Ctx) error {
 		return c.JSON(Map{"version": Version, "app": a.cfg.AppName})
-	})
-	a.Get("/_vayu/routes", func(c Ctx) error {
+	}))
+	a.Get("/_vayu/routes", guard(func(c Ctx) error {
 		var routes []Map
 		for _, r := range a.Routes() {
 			routes = append(routes, Map{"method": r.Method, "path": r.Pattern})
 		}
 		return c.JSON(Map{"routes": routes})
-	})
+	}))
 	return a
 }

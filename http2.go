@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -316,6 +317,7 @@ const (
 type h2Stream struct {
 	id         uint32
 	headers    [][2]string
+	trailers   [][2]string
 	body       []byte
 	bodyChan   *chanReader
 	streamed   bool
@@ -326,6 +328,9 @@ type h2Stream struct {
 }
 
 type h2Conn struct {
+	guard   *h2FloodGuard // per-connection abuse budgets
+	tripped atomic.Bool   // guard fired: stop serving this connection
+
 	app  *App
 	conn net.Conn
 	br   *bufio.Reader
@@ -375,6 +380,15 @@ func (h *h2Conn) writeFrame(typ, flags byte, streamID uint32, payload []byte) er
 }
 
 func (h *h2Conn) sendRST(streamID, code uint32) {
+	// MadeYouReset (CVE-2025-8671): a client can provoke unlimited
+	// server-sent resets with malformed frames, each of which frees a stream
+	// slot while the handler keeps running. Budget them like client resets.
+	if h.guard != nil && !h.guard.serverReset() {
+		h.app.CountEvent("h2_flood_server_reset_goaway", 1)
+		h.tripped.Store(true)
+		h.sendGoAway(h2ErrEnhanceYourCalm)
+		return
+	}
 	var p [4]byte
 	binary.BigEndian.PutUint32(p[:], code)
 	_ = h.writeFrame(h2RST, 0, streamID, p[:])
@@ -480,8 +494,13 @@ func (a *App) serveHTTP2Custom(conn net.Conn) {
 	var fragEndStream bool
 	fragPending := false
 	firstFrame := true
+	guard := newH2FloodGuard(&a.cfg)
+	h.guard = guard
 
 	for {
+		if h.tripped.Load() {
+			return
+		}
 		if a.isClosing() {
 			h.sendGoAway(0)
 			return
@@ -504,6 +523,21 @@ func (a *App) serveHTTP2Custom(conn net.Conn) {
 		payload := make([]byte, length)
 		if length > 0 {
 			if _, err := io.ReadFull(br, payload); err != nil {
+				return
+			}
+		}
+		switch {
+		case typ == h2Ping || typ == h2Settings || typ == h2Priority,
+			typ == h2Data && length == 0 && flags&0x1 == 0:
+			if !guard.control() {
+				h.app.CountEvent("h2_flood_control_goaway", 1)
+				h.sendGoAway(h2ErrEnhanceYourCalm)
+				return
+			}
+		case typ == h2RST:
+			if !guard.reset() {
+				h.app.CountEvent("h2_flood_reset_goaway", 1)
+				h.sendGoAway(h2ErrEnhanceYourCalm)
 				return
 			}
 		}
@@ -797,6 +831,71 @@ func (h *h2Conn) applyClientSettings(payload []byte) bool {
 
 // handleHeaderBlock processes a complete HEADERS block: a new stream,
 // or trailers on an open stream. Returns false on connection error.
+// h2FloodGuard bounds frame types that cost the server work or output but
+// carry no useful data: PING and SETTINGS (each answered), PRIORITY, empty
+// DATA frames, and client RST_STREAM (Rapid Reset, CVE-2023-44487). It is a
+// fixed one-second window; legitimate clients stay far below the defaults.
+type h2FloodGuard struct {
+	start        time.Time
+	ctl, rst     int
+	srvRst       int
+	mu           sync.Mutex // sendRST may run from handler goroutines
+	ctlMax, rMax int
+}
+
+func newH2FloodGuard(cfg *Config) *h2FloodGuard {
+	g := &h2FloodGuard{ctlMax: cfg.HTTP2MaxControlFramesPerSec, rMax: cfg.HTTP2MaxResetsPerSec}
+	if g.ctlMax == 0 {
+		g.ctlMax = -1 // off unless configured or Hardened
+	}
+	if g.rMax == 0 {
+		g.rMax = -1
+	}
+	return g
+}
+
+func (g *h2FloodGuard) roll() {
+	if now := time.Now(); now.Sub(g.start) >= time.Second {
+		g.start, g.ctl, g.rst, g.srvRst = now, 0, 0, 0
+	}
+}
+
+// serverReset reports whether one more server-sent RST_STREAM is within budget.
+func (g *h2FloodGuard) serverReset() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.rMax < 0 {
+		return true
+	}
+	g.roll()
+	g.srvRst++
+	return g.srvRst <= g.rMax
+}
+
+// control reports whether one more control frame is within budget.
+func (g *h2FloodGuard) control() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.ctlMax < 0 {
+		return true
+	}
+	g.roll()
+	g.ctl++
+	return g.ctl <= g.ctlMax
+}
+
+// reset reports whether one more client RST_STREAM is within budget.
+func (g *h2FloodGuard) reset() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.rMax < 0 {
+		return true
+	}
+	g.roll()
+	g.rst++
+	return g.rst <= g.rMax
+}
+
 func (h *h2Conn) handleHeaderBlock(streamID uint32, headers [][2]string, endStream bool) bool {
 	st := h.getStream(streamID)
 	if st == nil {
@@ -844,7 +943,7 @@ func (h *h2Conn) handleHeaderBlock(streamID uint32, headers [][2]string, endStre
 			h.deleteStream(streamID)
 			return true
 		}
-		// Trailer fields are validated but not surfaced to handlers.
+		st.trailers = headers // surfaced via Ctx.RequestTrailer(s) once dispatched
 	}
 	if endStream {
 		h.finishStream(st)
@@ -1010,6 +1109,14 @@ func (h *h2Conn) dispatch(st *h2Stream) {
 	defer putCtx(c)
 	c.protocol = "http2"
 	c.body = st.body
+	if len(st.trailers) > 0 && !st.streamed {
+		c.reqTrailers = map[string][]string{}
+		for _, t := range st.trailers {
+			if !forbiddenTrailer[t[0]] {
+				c.reqTrailers[t[0]] = append(c.reqTrailers[t[0]], t[1])
+			}
+		}
+	}
 	if st.bodyChan != nil {
 		c.bodyReader = st.bodyChan
 	}
@@ -1089,7 +1196,7 @@ func (h *h2Conn) dispatch(st *h2Stream) {
 	if hasTrailers {
 		respHeaders = append(respHeaders, [2]string{"trailer", trailerNames(c.trailers)})
 	} else {
-		respHeaders = append(respHeaders, [2]string{"content-length", strconv.Itoa(len(body))})
+		respHeaders = append(respHeaders, [2]string{"content-length", strconv.Itoa(c.lenOr(len(body)))})
 	}
 	flags := byte(0x4) // END_HEADERS
 	if len(body) == 0 && !hasTrailers {

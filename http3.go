@@ -85,6 +85,8 @@ type h3Stream struct {
 	// DATA frames feed earlyBody as they arrive.
 	earlyBody   *chanReader
 	earlyParsed int
+	early       bool      // any data arrived in 0-RTT packets (replayable)
+	wt          *WTStream // set once the stream is bound to a WebTransport session
 }
 
 type quicConnState struct {
@@ -114,24 +116,33 @@ type quicConnState struct {
 	cryptoSendOff [4]uint64
 	pendingCrypto [4][]byte // crypto data waiting for write keys
 
-	udp                *net.UDPConn // connected socket for replies (send path)
-	streams            map[uint64]*h3Stream
-	pendingAppPackets  [][]byte // 1-RTT datagrams received before TLS installs app keys
-	pendingAppBytes    int
-	wtSessions         map[uint64]*WebTransportSession
-	validated          bool
-	bytesRecv          int64
-	bytesSent          int64
-	sendQueue          []queuedPacket
-	closed             bool
-	lastSeen           time.Time
-	hsDone             bool
-	qpack              *qpackDecoder
-	qpackAckedInserts  int
-	qpackDecoderOffset uint64
-	qpackEnc           *qpackEncoder
-	qpackEncoderOffset uint64
-	pathChallenge      []byte
+	udp               *net.UDPConn // connected socket for replies (send path)
+	streams           map[uint64]*h3Stream
+	pendingAppPackets [][]byte // 1-RTT datagrams received before TLS installs app keys
+	pendingAppBytes   int
+	wtSessions        map[uint64]*WebTransportSession
+	// wtMu guards all WebTransport state below. It is deliberately separate
+	// from mu: frame handling already runs with mu held, and re-locking it
+	// there self-deadlocks.
+	wtMu                  sync.Mutex
+	authedNewPN           bool                 // set when a datagram carried an authenticated new 1-RTT packet
+	inEarly               bool                 // current frame arrived in a 0-RTT packet
+	wtOwn                 map[uint64]*WTStream // server-opened bidi streams awaiting peer data
+	wtNextBidi, wtNextUni uint64
+	wtServerStreams       int
+	validated             bool
+	bytesRecv             int64
+	bytesSent             int64
+	sendQueue             []queuedPacket
+	closed                bool
+	lastSeen              time.Time
+	hsDone                bool
+	qpack                 *qpackDecoder
+	qpackAckedInserts     int
+	qpackDecoderOffset    uint64
+	qpackEnc              *qpackEncoder
+	qpackEncoderOffset    uint64
+	pathChallenge         []byte
 
 	// Loss recovery + congestion control (RFC 9002 subset: ACK-range
 	// tracking, PTO retransmission, Reno-style cwnd).
@@ -168,6 +179,7 @@ type h3Server struct {
 	conns       map[string]*quicConnState
 	bySCID      map[string]*quicConnState
 	retrySecret []byte
+	sem         chan struct{} // bounds concurrent datagram handlers
 }
 
 // StartHTTP3 starts an HTTP/3 (QUIC/UDP) listener with cert files.
@@ -215,6 +227,9 @@ func (a *App) StartHTTP3TLS(addr string, tc *tls.Config) error {
 	s := &h3Server{app: a, udp: udp, tlsConfig: cfg,
 		conns: map[string]*quicConnState{}, bySCID: map[string]*quicConnState{},
 		retrySecret: secret}
+	if n := a.cfg.QUICMaxInflight; n > 0 {
+		s.sem = make(chan struct{}, n)
+	}
 	a.mu.Lock()
 	a.addr = udp.LocalAddr().String()
 	a.mu.Unlock()
@@ -266,7 +281,19 @@ func (s *h3Server) readLoop() {
 			return
 		}
 		data := append([]byte{}, buf[:n]...)
-		go s.handleDatagram(remote, data)
+		if s.sem == nil {
+			go s.handleDatagram(remote, data)
+			continue
+		}
+		select {
+		case s.sem <- struct{}{}:
+			go func() {
+				defer func() { <-s.sem }()
+				s.handleDatagram(remote, data)
+			}()
+		default:
+			s.app.CountEvent("http3_datagram_dropped_overload", 1) // shed load instead of spawning without bound
+		}
 	}
 }
 
@@ -277,29 +304,20 @@ func (s *h3Server) handleDatagram(remote *net.UDPAddr, data []byte) {
 	key := remote.String()
 	s.mu.Lock()
 	conn := s.conns[key]
+	migrating := false
 	if conn == nil && len(data) > 9 && data[0]&0x80 == 0 {
-		// Short header: DCID is our server SCID (8 bytes). A known
-		// SCID from a new address is connection migration.
-		if migrated := s.bySCID[string(data[1:9])]; migrated != nil {
-			conn = migrated
-			s.conns[key] = conn
+		// Short header: DCID is our server SCID (8 bytes). A known SCID
+		// from a new address is only a migration *candidate*: the packet
+		// must authenticate before anything about the connection changes,
+		// otherwise a spoofed datagram could redirect the connection.
+		if cand := s.bySCID[string(data[1:9])]; cand != nil {
+			conn = cand
+			migrating = true
 		}
+	} else if conn != nil && conn.remote.String() != key {
+		migrating = true // stale mapping for a path we already migrated away from
 	}
 	s.mu.Unlock()
-	if conn != nil && conn.remote.String() != key {
-		// Migration: update remote, re-validate path.
-		conn.mu.Lock()
-		conn.remote = remote
-		conn.validated = false
-		conn.bytesRecv = 0
-		conn.bytesSent = 0
-		challenge := make([]byte, 8)
-		_, _ = rand.Read(challenge)
-		conn.pathChallenge = challenge
-		frames := EncodeQUICFrame(nil, QUICFrame{Type: 0x1a, Data: challenge})
-		conn.sendPacket(spaceApp, frames)
-		conn.mu.Unlock()
-	}
 	if conn == nil {
 		// Must start with a long-header Initial.
 		h, err := ParseQUICLongHeader(data)
@@ -310,8 +328,21 @@ func (s *h3Server) handleDatagram(remote *net.UDPAddr, data []byte) {
 			s.sendVersionNegotiation(remote, h)
 			return
 		}
+		if len(data) < 1200 {
+			return // RFC 9000 §14.1: client Initials are padded to 1200 bytes
+		}
+		s.mu.Lock()
+		nconns := len(s.conns)
+		s.mu.Unlock()
+		maxConns := s.app.cfg.QUICMaxConns
+		if maxConns > 0 && nconns >= maxConns {
+			s.app.CountEvent("http3_conn_limit_dropped", 1)
+			return
+		}
 		var origDCID []byte
-		if s.app.cfg.QUICRetry {
+		// Retry is mandatory when configured, and switched on automatically
+		// once the table is half full (state-exhaustion defense).
+		if s.app.cfg.QUICRetry || (maxConns > 0 && nconns >= maxConns/2) {
 			if len(h.Token) == 0 {
 				s.sendRetry(remote, h)
 				return
@@ -337,11 +368,34 @@ func (s *h3Server) handleDatagram(remote *net.UDPAddr, data []byte) {
 		s.mu.Unlock()
 	}
 	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	conn.lastSeen = time.Now()
-	conn.bytesRecv += int64(len(data))
+	conn.authedNewPN = false
 	conn.processDatagram(data)
+	migrate := migrating && conn.authedNewPN
+	if !migrating || migrate {
+		conn.lastSeen = time.Now()
+		conn.bytesRecv += int64(len(data))
+	}
+	if migrate {
+		// Authenticated packet from a new address: migrate and re-validate
+		// the path, sending at most 3x what we receive until it is.
+		conn.remote = remote
+		conn.validated = false
+		conn.bytesRecv = int64(len(data))
+		conn.bytesSent = 0
+		challenge := make([]byte, 8)
+		_, _ = rand.Read(challenge)
+		conn.pathChallenge = challenge
+		conn.sendPacket(spaceApp, EncodeQUICFrame(nil, QUICFrame{Type: 0x1a, Data: challenge}))
+	}
 	conn.flushQueue()
+	conn.mu.Unlock()
+	if migrate {
+		// Lock order is s.mu before conn.mu elsewhere, so update the map
+		// only after releasing conn.mu.
+		s.mu.Lock()
+		s.conns[key] = conn
+		s.mu.Unlock()
+	}
 }
 
 func (s *h3Server) sendVersionNegotiation(remote *net.UDPAddr, h *QUICLongHeader) {
@@ -386,6 +440,7 @@ func encodeTransportParams(origDCID, serverSCID []byte) []byte {
 func (s *h3Server) newConn(remote *net.UDPAddr, h *QUICLongHeader) *quicConnState {
 	serverSCID := make([]byte, 8)
 	_, _ = rand.Read(serverSCID)
+	s.app.CountEvent("http3_connections", 1)
 	c := &quicConnState{
 		app: s.app, server: s, remote: remote,
 		origDCID: h.DCID, clientSCID: h.SCID, serverSCID: serverSCID,
@@ -523,7 +578,8 @@ func (c *quicConnState) sendControlStream() {
 	setting(0x07, 0)                               // QPACK blocked streams = 0
 	setting(0x06, 65536)                           // max field section size
 	setting(0x08, 1)                               // ENABLE_CONNECT_PROTOCOL (WebTransport)
-	setting(0x2b603742, 16)                        // WT_MAX_SESSIONS
+	setting(0x2b603742, 16)                        // WT_MAX_SESSIONS (draft-02)
+	setting(0xc671706a, 16)                        // WT_MAX_SESSIONS (later drafts)
 	setting(0x33, 1)                               // H3_DATAGRAM
 	var data []byte
 	data = AppendQUICVarint(data, 0x00) // control stream type
@@ -890,6 +946,9 @@ func (c *quicConnState) processPacket(pkt []byte, h *QUICLongHeader) {
 		}
 		return
 	}
+	if space == spaceApp && (c.pnLargest[space] < 0 || int64(pn) > c.pnLargest[space]) {
+		c.authedNewPN = true // authenticated, never-seen packet number: safe basis for path migration
+	}
 	if c.pnLargest[space] < 0 || int64(pn) > c.pnLargest[space] {
 		c.pnLargest[space] = int64(pn)
 	}
@@ -969,7 +1028,9 @@ func (c *quicConnState) handleFrame(space int, f QUICFrame) {
 			c.drainTLSEvents()
 		}
 	case f.Type >= QUICFrameStreamBase && f.Type <= 0x0f:
+		c.inEarly = space == spaceEarly
 		c.handleStreamData(f)
+		c.inEarly = false
 	case f.Type == 0x30 || f.Type == 0x31: // DATAGRAM
 		if c.routeWebTransportDatagram(f.Data) {
 			// delivered to a WebTransport session
@@ -1007,6 +1068,16 @@ func (c *quicConnState) handleStreamData(f QUICFrame) {
 	if st == nil {
 		st = &h3Stream{id: f.StreamID, chunks: map[uint64][]byte{}, uniType: -1}
 		c.streams[f.StreamID] = st
+		if f.StreamID%4 == 1 { // server-initiated bidi: a WebTransport stream we opened
+			c.wtMu.Lock()
+			if ws := c.wtOwn[f.StreamID]; ws != nil {
+				st.wt, st.handled = ws, true
+			}
+			c.wtMu.Unlock()
+		}
+	}
+	if c.inEarly {
+		st.early = true
 	}
 	if len(f.Data) > 0 {
 		st.chunks[f.Offset] = f.Data
@@ -1061,6 +1132,10 @@ func (c *quicConnState) handleStreamData(f QUICFrame) {
 			}
 			st.buf = nil
 		}
+		if st.typeRead && uint64(st.uniType) == wtStreamUni {
+			c.handleWTStream(st, true)
+			return
+		}
 		if st.typeRead && st.uniType == 0x02 && len(st.buf) > 0 {
 			// QPACK encoder stream instructions.
 			data := st.buf
@@ -1069,6 +1144,14 @@ func (c *quicConnState) handleStreamData(f QUICFrame) {
 				c.sendQPACKInsertAck()
 			}
 		}
+		return
+	}
+	if st.wt != nil || c.looksLikeWTBidi(st) {
+		if c.handleWTStream(st, false) {
+			return
+		}
+	}
+	if c.endWTSessionIfClosed(st) {
 		return
 	}
 	if c.tryStartH3WebSocket(st) {
@@ -1127,6 +1210,10 @@ func (c *quicConnState) handleRequest(st *h3Stream) {
 			body = append(body, payload...)
 		}
 	}
+	if st.early && !h3EarlySafe(h3Header(headers, ":method")) {
+		c.respondTooEarly(st)
+		return
+	}
 	ctx := getCtx(c.app)
 	ctx.protocol = "http3"
 	ctx.body = body
@@ -1174,6 +1261,20 @@ func (c *quicConnState) handleRequest(st *h3Stream) {
 
 // respondH3 builds and sends the H3 response for a dispatched ctx.
 func (c *quicConnState) respondH3(ctx *ctx, st *h3Stream) {
+	c.wtMu.Lock()
+	sess := c.wtSessions[st.id]
+	c.wtMu.Unlock()
+	if sess != nil {
+		sess.mu.Lock()
+		accepted, off := sess.accepted, sess.connectOff
+		sess.mu.Unlock()
+		if accepted {
+			// The 200 already went out; the handler returning ends the session.
+			_ = c.sendStreamFrame(st.id, off, nil, true)
+			sess.Close()
+			return
+		}
+	}
 	// Build response HEADERS + DATA.
 	respHeaders := [][2]string{{":status", strconv.Itoa(ctx.status)}}
 	hasCT := ctx.contentType != ""
@@ -1196,7 +1297,7 @@ func (c *quicConnState) respondH3(ctx *ctx, st *h3Stream) {
 		respHeaders = append(respHeaders, [2]string{"content-type", "text/plain; charset=utf-8"})
 	}
 	respHeaders = append(respHeaders,
-		[2]string{"content-length", strconv.Itoa(ctx.respLen())})
+		[2]string{"content-length", strconv.Itoa(ctx.lenOr(ctx.respLen()))})
 	var data []byte
 	if c.qpackEnc != nil {
 		instr, block := c.qpackEnc.encode(respHeaders)

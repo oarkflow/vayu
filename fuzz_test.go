@@ -5,6 +5,7 @@ package vayu
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -85,4 +86,37 @@ func FuzzWorkflowJSON(f *testing.F) {
 		app := New()
 		_, _ = app.LoadWorkflowJSON(data)
 	})
+}
+
+// ---- v8 hardening: remaining wire parsers ----
+
+func FuzzWebSocketFrames(f *testing.F) {
+	f.Add([]byte{0x81, 0x85, 1, 2, 3, 4, 'h' ^ 1, 'e' ^ 2, 'l' ^ 3, 'l' ^ 4, 'o' ^ 1})
+	f.Add([]byte{0x89, 0x00})
+	f.Add([]byte{0x01, 0x00, 0x80, 0x00})
+	f.Add([]byte{0x88, 0x02, 0x03, 0xe8})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ws := &WSConn{r: bytes.NewReader(data), w: io.Discard, maxMsg: 1 << 20}
+		for i := 0; i < 16; i++ {
+			if _, _, err := ws.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+}
+
+func FuzzHPACKDecode(f *testing.F) {
+	f.Add([]byte{0x82, 0x86, 0x84, 0x41, 0x0f, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm'})
+	f.Add([]byte{0x3f, 0xe1, 0x1f})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		d := &hpackDecoder{maxSize: 4096}
+		_, _ = d.decode(data, 64<<10)
+		_, _ = d.decode(data, 64<<10) // dynamic-table state carried over
+	})
+}
+
+func FuzzGRPCFrame(f *testing.F) {
+	f.Add(EncodeGRPCFrame([]byte("hello")))
+	f.Add([]byte{0, 0xff, 0xff, 0xff, 0xff})
+	f.Fuzz(func(t *testing.T, data []byte) { _, _ = DecodeGRPCFrame(data) })
 }

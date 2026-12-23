@@ -31,6 +31,8 @@ type clientHello struct {
 	cookie  []byte
 	ciphers []uint16
 	raw     []byte
+	msgSeq  uint16
+	ext     helloExt
 }
 
 func parseClientHello(m handshakeMsg) (*clientHello, error) {
@@ -38,7 +40,7 @@ func parseClientHello(m handshakeMsg) (*clientHello, error) {
 	if len(b) < 2+32+1 {
 		return nil, errors.New("dtls: short ClientHello")
 	}
-	ch := &clientHello{random: append([]byte{}, b[2:34]...), raw: m.raw}
+	ch := &clientHello{random: append([]byte{}, b[2:34]...), raw: m.raw, msgSeq: m.msgSeq}
 	pos := 34
 	sidLen := int(b[pos])
 	pos += 1 + sidLen
@@ -57,6 +59,7 @@ func parseClientHello(m handshakeMsg) (*clientHello, error) {
 	for i := 0; i+1 < csLen && pos+i+1 < len(b); i += 2 {
 		ch.ciphers = append(ch.ciphers, binary.BigEndian.Uint16(b[pos+i:]))
 	}
+	ch.ext = parseHelloExtensions(b, pos+csLen)
 	return ch, nil
 }
 
@@ -124,6 +127,9 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 	// Continue both sequences for the authenticated server flight.
 	conn := &Conn{pc: pc, remote: remote, isServer: true, keyLen: 16}
 	conn.epochSeq[0] = 1
+	if cfg.certMode() && (hasU16(ch.ciphers, CipherECDHE_ECDSA_AES128_GCM_SHA256) || hasU16(ch.ciphers, CipherECDHE_RSA_AES128_GCM_SHA256)) {
+		return serverCertFlight(pc, conn, cfg, ch, buf)
+	}
 	// Cipher selection.
 	cipherSuite, keyLen := uint16(0), 0
 	for _, cs := range ch.ciphers {
@@ -272,6 +278,9 @@ func finishedVerify(master []byte, label string, transcript [][]byte) []byte {
 
 // ClientHandshake runs the client side to remote.
 func ClientHandshake(pc net.PacketConn, remote net.Addr, cfg Config) (*Conn, error) {
+	if cfg.Identity == "" && len(cfg.Key) == 0 {
+		return clientCertHandshake(pc, remote, cfg)
+	}
 	_ = pc.SetReadDeadline(time.Now().Add(cfg.timeout()))
 	defer pc.SetReadDeadline(time.Time{})
 	clientRandom := make([]byte, 32)
@@ -399,3 +408,5 @@ func ClientHandshake(pc net.PacketConn, remote net.Addr, cfg Config) (*Conn, err
 		}
 	}
 }
+
+func hmacEqual(a, b []byte) bool { return hmac.Equal(a, b) }

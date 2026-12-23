@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -76,15 +77,30 @@ func (a *App) waitShutdown() {
 		<-a.done
 		return
 	}
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	if upgradeSignal != nil {
+		signal.Notify(sig, upgradeSignal)
+	}
 	defer signal.Stop(sig)
-	select {
-	case <-a.done:
-	case <-sig:
-		ctx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
-		_ = a.Shutdown(ctx)
-		cancel()
+	for {
+		select {
+		case <-a.done:
+			return
+		case s := <-sig:
+			if upgradeSignal != nil && s == upgradeSignal {
+				// Zero-downtime upgrade: start the new process, and only
+				// once it is accepting drain this one. On failure keep serving.
+				if err := a.Upgrade(); err != nil {
+					a.Logger().Error("upgrade failed; continuing to serve", Map{"error": err.Error()})
+					continue
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), a.cfg.ShutdownGrace)
+			_ = a.Shutdown(ctx)
+			cancel()
+			return
+		}
 	}
 }
 
@@ -158,15 +174,23 @@ func (a *App) StartTLSConfig(addr string, tc *tls.Config) error {
 	if err := a.startup(); err != nil {
 		return err
 	}
+	// Never serve below TLS 1.2, whatever the caller's config says (a zero
+	// MinVersion would otherwise fall back to the library default).
+	tc = tc.Clone()
+	if tc.MinVersion < tls.VersionTLS12 {
+		tc.MinVersion = tls.VersionTLS12
+	}
 	if len(tc.NextProtos) == 0 {
 		tc.NextProtos = []string{"h2", "http/1.1"}
 	}
-	ln, err := tls.Listen("tcp", addr, tc)
+	raw, err := a.listenTCP(addr)
 	if err != nil {
 		return err
 	}
+	ln := tls.NewListener(raw, tc)
 	a.registerListener(ln)
 	go a.acceptLoop(ln, tc)
+	signalUpgradeReady()
 	return nil
 }
 
@@ -189,31 +213,20 @@ func (a *App) acceptLoop(ln net.Listener, tc *tls.Config) {
 			time.Sleep(5 * time.Millisecond)
 			continue
 		}
-		if a.cfg.MaxConns > 0 {
-			a.mu.Lock()
-			full := len(a.active) >= a.cfg.MaxConns
-			a.mu.Unlock()
-			if full {
-				// Shed load: 503 + close rather than queue unboundedly.
-				_, _ = conn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n"))
-				conn.Close()
-				continue
-			}
+		if !a.admitConn(conn) {
+			// Shed load: 503 + close rather than queue unboundedly.
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n"))
+			conn.Close()
+			continue
 		}
 		a.conns.Add(1)
-		a.mu.Lock()
-		a.active[conn] = true
-		a.mu.Unlock()
 		for _, fn := range a.hooks.OnConnection {
 			fn(conn)
 		}
 		go func() {
 			defer a.conns.Done()
-			defer func() {
-				a.mu.Lock()
-				delete(a.active, conn)
-				a.mu.Unlock()
-			}()
+			defer a.forgetConn(conn)
 			a.serveConn(conn, tc != nil)
 		}()
 	}
@@ -227,7 +240,11 @@ func (a *App) serveConn(conn net.Conn, isTLS bool) {
 	if isTLS {
 		tlsConn, ok := conn.(*tls.Conn)
 		if ok {
-			_ = conn.SetDeadline(time.Now().Add(a.cfg.ReadTimeout))
+			hs := a.cfg.ReadTimeout
+			if a.cfg.ReadHeaderTimeout > 0 && (hs <= 0 || a.cfg.ReadHeaderTimeout < hs) {
+				hs = a.cfg.ReadHeaderTimeout // a stalled handshake is as costly as stalled headers
+			}
+			_ = conn.SetDeadline(time.Now().Add(hs))
 			if err := tlsConn.Handshake(); err != nil {
 				return
 			}
@@ -245,7 +262,14 @@ func (a *App) serveConn(conn net.Conn, isTLS bool) {
 // ---- HTTP/1.1 fast path ----
 
 func (a *App) serveHTTP1(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 8192)
+	// expect starts true: the h2c Peek below performs the first request's first read.
+	hr := &headReader{conn: conn, hdr: a.cfg.ReadHeaderTimeout, expect: true}
+	var src io.Reader = conn
+	if hr.hdr > 0 {
+		src = hr // only pay for the wrapper when a header budget is configured
+	}
+	br := bufio.NewReaderSize(src, 8192)
+	var arena []byte // per-connection head arena, reused by every request on this conn
 	// h2c prior-knowledge detection
 	if peek, err := br.Peek(3); err == nil && string(peek) == "PRI" && a.cfg.Protocols&HTTP2 != 0 {
 		a.serveHTTP2Custom(&peekConn{Conn: conn, r: br})
@@ -253,23 +277,46 @@ func (a *App) serveHTTP1(conn net.Conn) {
 	}
 	bw := bufio.NewWriterSize(conn, 8192)
 	var deadlineSet time.Time
-	for {
-		if a.isClosing() {
+	for first := true; ; first = false {
+		// While draining, a connection that was accepted just before the
+		// listener closed still gets its first request served (with
+		// Connection: close); only idle keep-alive connections are dropped.
+		if a.isClosing() && !first {
 			return
 		}
 		// Refresh deadlines coarsely (syscall per request is costly);
 		// 5s granularity is fine for idle/write timeouts.
-		if time.Since(deadlineSet) > 5*time.Second {
+		if !hr.armed && time.Since(deadlineSet) > 5*time.Second {
 			_ = conn.SetReadDeadline(time.Now().Add(a.cfg.IdleTimeout))
 			_ = conn.SetWriteDeadline(time.Now().Add(a.cfg.WriteTimeout + a.cfg.IdleTimeout))
 			deadlineSet = time.Now()
 		}
-		c, keepAlive, err := a.readRequest(conn, br)
+		// The head budget is armed by headReader on the first read of a
+		// request (see there); nothing extra runs on the hot path.
+		if !first {
+			hr.expect, hr.started = true, false
+		}
+		c, keepAlive, err := a.readRequestArena(conn, br, &arena)
+		hr.expect = false
 		if err != nil {
-			if err != io.EOF && !errors.Is(err, net.ErrClosed) {
+			var ne net.Error
+			switch {
+			case errors.Is(err, errIdleTimeout):
+				return // idle keep-alive connection timed out: close quietly
+			case errors.As(err, &ne) && ne.Timeout():
+				a.CountEvent("h1_read_timeouts", 1)
+				_, _ = bw.WriteString("HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				_ = bw.Flush()
+			case err != io.EOF && !errors.Is(err, net.ErrClosed):
 				writeSimpleError(bw, err)
 			}
 			return
+		}
+		if hr.armed {
+			// Head received; the body keeps the pre-existing read budget.
+			_ = conn.SetReadDeadline(time.Now().Add(a.cfg.IdleTimeout))
+			hr.armed = false
+			deadlineSet = time.Now()
 		}
 		c.bufReader = br
 		c.flushFn = func(b []byte) error {
@@ -283,6 +330,8 @@ func (a *App) serveHTTP1(conn net.Conn) {
 			// SSE/WS handlers already wrote to the wire.
 			return
 		}
+		keepAlive = keepAlive && !c.wantsClose()
+		keepAlive = keepAlive && !a.isClosing()
 		if err := a.writeResponse(bw, c, keepAlive); err != nil {
 			return
 		}
@@ -309,9 +358,46 @@ func writeSimpleError(bw *bufio.Writer, err error) {
 }
 
 func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
+	var arena []byte
+	return a.readRequestArena(conn, br, &arena)
+}
+
+// readRequestArena parses one request. *arenaBuf is a per-connection scratch
+// buffer reused across requests so the hot path does not allocate for the
+// head; it is only rewritten when the next request on the connection starts,
+// i.e. after the previous request (and its ctx) is finished.
+func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte) (*ctx, bool, error) {
 	// Request line.
+	// bufio's ReadSlice results are only valid until the next read, and a
+	// later fill slides the buffer over earlier lines. Every head line is
+	// therefore copied into a per-request arena that is never rewritten, so
+	// the strings derived from it (path, params, header values) stay valid
+	// for the life of the request regardless of TCP segmentation.
+	if cap(*arenaBuf) == 0 {
+		*arenaBuf = make([]byte, 0, 2048)
+	}
+	arena := (*arenaBuf)[:0]
+	keep := func(b []byte) []byte {
+		if cap(arena)-len(arena) < len(b) {
+			n := 2 * len(b)
+			if n < 1024 {
+				n = 1024
+			}
+			// Never reallocate in place: earlier lines still alias the old
+			// backing array, which must stay intact for this request.
+			arena = make([]byte, 0, n)
+			*arenaBuf = arena
+		}
+		start := len(arena)
+		arena = append(arena, b...)
+		return arena[start:len(arena):len(arena)]
+	}
 	line, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
 	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() && br.Buffered() == 0 {
+			return nil, false, errIdleTimeout // nothing of a new request arrived: not a slow client
+		}
 		return nil, false, err
 	}
 	if len(line) == 0 { // tolerate a leading blank line
@@ -320,6 +406,7 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 			return nil, false, err
 		}
 	}
+	line = keep(line)
 	sp1 := bytes.IndexByte(line, ' ')
 	if sp1 <= 0 {
 		return nil, false, Err(400, "bad request line")
@@ -392,6 +479,7 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 		if err != nil {
 			return nil, false, err
 		}
+		hl = keep(hl)
 		total += len(hl)
 		if total > a.cfg.MaxHeaderBytes {
 			return nil, false, Err(431, "headers too large")
@@ -465,17 +553,17 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 	}
 	switch {
 	case chunked:
-		body, err := readChunked(br, a.cfg.MaxBodyBytes)
+		body, trailers, err := readChunkedTrailers(br, a.cfg.MaxBodyBytes, a.bodyPacer(conn))
 		if err != nil {
 			return nil, false, err
 		}
-		c.body = body
+		c.body, c.reqTrailers = body, trailers
 	case contentLength > 0:
 		if contentLength > a.cfg.MaxBodyBytes {
 			return nil, false, Err(413, "body too large")
 		}
 		c.body = make([]byte, contentLength)
-		if _, err := io.ReadFull(br, c.body); err != nil {
+		if err := readFullPaced(br, c.body, a.bodyPacer(conn)); err != nil {
 			return nil, false, err
 		}
 	}
@@ -542,41 +630,82 @@ func readLineBytes(br *bufio.Reader, max int) ([]byte, error) {
 	return line[:end], nil
 }
 
+// forbiddenTrailer lists fields that must not be honored as trailers
+// (RFC 9110 section 6.5.1): framing, routing, auth and cache control.
+var forbiddenTrailer = map[string]bool{
+	"content-length": true, "transfer-encoding": true, "host": true, "connection": true,
+	"te": true, "trailer": true, "upgrade": true, "expect": true, "authorization": true,
+	"cookie": true, "set-cookie": true, "proxy-authorization": true, "content-encoding": true,
+	"content-type": true, "content-range": true, "cache-control": true, "max-forwards": true,
+	"range": true, "if-match": true, "if-none-match": true, "if-modified-since": true,
+	"if-unmodified-since": true, "if-range": true, "keep-alive": true,
+}
+
+const maxRequestTrailers = 64
+
 func readChunked(br *bufio.Reader, max int64) ([]byte, error) {
+	body, _, err := readChunkedTrailers(br, max, nil)
+	return body, err
+}
+
+// readChunkedTrailers reads a chunked body and returns its trailer fields
+// (lower-cased names, forbidden fields dropped).
+func readChunkedTrailers(br *bufio.Reader, max int64, pace func(int)) ([]byte, map[string][]string, error) {
 	var body []byte
 	for {
+		if pace != nil {
+			pace(1024)
+		}
 		line, err := readLine(br, 8192)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		sizeStr := strings.SplitN(line, ";", 2)[0]
 		size, err := strconv.ParseInt(strings.TrimSpace(sizeStr), 16, 64)
 		if err != nil || size < 0 {
-			return nil, Err(400, "bad chunk size")
+			return nil, nil, Err(400, "bad chunk size")
 		}
 		if size == 0 {
-			// trailers until blank line
-			for {
+			var trailers map[string][]string
+			for n := 0; ; n++ {
 				tl, err := readLine(br, 8192)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if tl == "" {
-					return body, nil
+					return body, trailers, nil
 				}
+				if n >= maxRequestTrailers {
+					return nil, nil, Err(431, "too many trailer fields")
+				}
+				name, val, ok := strings.Cut(tl, ":")
+				name = strings.ToLower(strings.TrimSpace(name))
+				if !ok || name == "" || strings.ContainsAny(name, " \t") {
+					return nil, nil, Err(400, "bad trailer field")
+				}
+				if forbiddenTrailer[name] {
+					continue
+				}
+				if trailers == nil {
+					trailers = map[string][]string{}
+				}
+				trailers[name] = append(trailers[name], strings.TrimSpace(val))
 			}
 		}
 		if int64(len(body))+size > max {
-			return nil, Err(413, "body too large")
+			return nil, nil, Err(413, "body too large")
 		}
 		start := len(body)
 		body = append(body, make([]byte, size)...)
-		if _, err := io.ReadFull(br, body[start:]); err != nil {
-			return nil, err
+		if err := readFullPaced(br, body[start:], pace); err != nil {
+			return nil, nil, err
 		}
-		// trailing CRLF
-		if _, err := readLine(br, 8192); err != nil {
-			return nil, err
+		// The chunk must end with a bare CRLF; anything else is a framing
+		// error, not something to skip (request smuggling).
+		if end, err := readLine(br, 8192); err != nil {
+			return nil, nil, err
+		} else if end != "" {
+			return nil, nil, Err(400, "bad chunk terminator")
 		}
 	}
 }
@@ -718,7 +847,7 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 		return err
 	}
 	buf = append(buf, "Content-Length: "...)
-	buf = strconv.AppendInt(buf, int64(c.respLen()), 10)
+	buf = strconv.AppendInt(buf, int64(c.lenOr(c.respLen())), 10)
 	buf = append(buf, "\r\n\r\n"...)
 	if !c.headOnly {
 		buf = c.appendRespBody(buf)
@@ -825,4 +954,70 @@ func internHeaderKeyBytes(b []byte) string {
 		return v
 	}
 	return strings.ToLower(string(b))
+}
+
+const bodyPaceChunk = 32 << 10
+
+// bodyPaceGrace is the fixed allowance per body chunk (a var so tests can shrink it).
+var bodyPaceGraceNS atomic.Int64
+
+func init() { bodyPaceGraceNS.Store(int64(5 * time.Second)) }
+
+var errIdleTimeout = errors.New("vayu: idle connection timed out")
+
+// bodyPacer returns a function that arms conn's read deadline for the next n
+// body bytes: a fixed 5s allowance plus n at MinBodyRate. nil when disabled.
+func (a *App) bodyPacer(conn net.Conn) func(int) {
+	rate := a.cfg.MinBodyRate
+	if rate <= 0 || conn == nil {
+		return nil // off unless configured or Hardened
+	}
+	return func(n int) {
+		d := time.Duration(bodyPaceGraceNS.Load()) + time.Duration(n)*time.Second/time.Duration(rate)
+		_ = conn.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
+// readFullPaced is io.ReadFull that re-arms the deadline before each chunk.
+func readFullPaced(br *bufio.Reader, buf []byte, pace func(int)) error {
+	for len(buf) > 0 {
+		n := len(buf)
+		if n > bodyPaceChunk {
+			n = bodyPaceChunk
+		}
+		if pace != nil {
+			pace(n)
+		}
+		if _, err := io.ReadFull(br, buf[:n]); err != nil {
+			return err
+		}
+		buf = buf[n:]
+	}
+	return nil
+}
+
+var crlfcrlf = []byte("\r\n\r\n")
+
+// headReader enforces ReadHeaderTimeout without a per-request Peek or extra
+// syscalls: when the first read of a request does not already contain the
+// whole head (no CRLFCRLF), it arms a hard deadline for the rest. A head
+// that arrives in one read, the normal case, costs one bytes.Contains.
+type headReader struct {
+	conn    net.Conn
+	hdr     time.Duration
+	expect  bool // next successful read is the start of a request
+	started bool // this request has received at least one byte
+	armed   bool // the header deadline is currently set
+}
+
+func (h *headReader) Read(p []byte) (int, error) {
+	n, err := h.conn.Read(p)
+	if n > 0 && h.expect {
+		h.expect, h.started = false, true
+		if h.hdr > 0 && !bytes.Contains(p[:n], crlfcrlf) {
+			_ = h.conn.SetReadDeadline(time.Now().Add(h.hdr))
+			h.armed = true
+		}
+	}
+	return n, err
 }

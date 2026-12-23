@@ -57,10 +57,25 @@ func (a *App) MountHealth() *App {
 	return a
 }
 
-// MountStats registers admin runtime stats + pprof under prefix.
+// MountStats registers runtime stats + pprof under prefix. Like MountAdmin it
+// answers only loopback clients; behind a local reverse proxy every client
+// looks like loopback, so use MountStatsWithAuth there.
 func (a *App) MountStats(prefix string) *App {
+	return a.mountStats(prefix, adminLoopbackMiddleware())
+}
+
+// MountStatsWithAuth exposes stats behind a caller-supplied authentication
+// middleware, for remote access.
+func (a *App) MountStatsWithAuth(prefix string, auth Middleware) *App {
+	if auth == nil {
+		panic("vayu: MountStatsWithAuth requires an authentication middleware")
+	}
+	return a.mountStats(prefix, auth)
+}
+
+func (a *App) mountStats(prefix string, guard Middleware) *App {
 	prefix = "/" + strings.Trim(prefix, "/")
-	a.Get(prefix+"/stats", func(c Ctx) error {
+	a.Get(prefix+"/stats", guard(func(c Ctx) error {
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		return c.JSONMap(Map{
@@ -73,13 +88,13 @@ func (a *App) MountStats(prefix string) *App {
 			"routes":      len(a.Routes()),
 			"plugins":     a.Plugins(),
 		})
-	})
-	a.Get(prefix+"/pprof/heap", func(c Ctx) error {
+	}))
+	a.Get(prefix+"/pprof/heap", guard(func(c Ctx) error {
 		var buf bytes.Buffer
 		_ = pprof.WriteHeapProfile(&buf)
 		c.Set("Content-Type", "application/octet-stream")
 		return c.SendBytes(buf.Bytes())
-	})
+	}))
 	return a
 }
 

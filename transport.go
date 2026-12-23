@@ -2,7 +2,6 @@ package vayu
 
 import (
 	"fmt"
-	"net"
 	"sync"
 )
 
@@ -70,12 +69,13 @@ func init() {
 				return nil
 			}
 		}
-		ln, err := net.Listen("tcp", addr)
+		ln, err := app.listenTCP(addr)
 		if err != nil {
 			return err
 		}
 		app.registerListener(ln)
 		go app.acceptLoop(ln, nil)
+		signalUpgradeReady()
 		return nil
 	}})
 	RegisterTransport(TransportFunc{"epoll", func(app *App, addr string) error {

@@ -1,6 +1,7 @@
 package coalesce
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/oarkflow/vayu"
@@ -61,7 +62,7 @@ func New(opts ...Option) vayu.Middleware {
 				return nil
 			}
 			cl := &call{done: make(chan struct{})}
-			inflight[key] = cl
+			inflight[strings.Clone(key)] = cl
 			mu.Unlock()
 			err := next(c)
 			cl.body = append([]byte{}, c.ResponseBody()...)

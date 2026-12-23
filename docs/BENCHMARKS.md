@@ -1,5 +1,33 @@
 # Benchmarks
 
+## v8.1: after the security hardening (Apple M-series, 10 cores, loopback)
+
+Harness: `bench/run.sh` (JSON GET `/`, 50 keep-alive connections, 8 s, 4
+alternating rounds; load generator and servers on the same machine).
+
+| Framework | mean req/s | p99 |
+|---|---|---|
+| fh (oarkflow) | ~90,400 | ~3.0 ms |
+| **Vayu** | **~85,200** | ~3.1 ms |
+| Fiber v3.8.0 | ~64,400 | ~5.6 ms |
+
+Same-binary A/B against the pre-hardening code (rotated order, 5 rounds):
+orig ~84.0k vs current ~81.1k req/s, within run-to-run noise (the
+variance between identical runs here is +/-5%). An earlier iteration of the
+header-timeout change cost ~7% (a per-request `Peek`); it was replaced by a
+reader wrapper that adds no per-request syscalls.
+
+Profiles (rotated A/B, 6 rounds, same binary layout, JSON GET, goroutine
+transport): original pre-hardening code ~83.4k req/s, current default
+(lean) ~85.3k, `Hardened: true` ~81.5k (about 4-5% below lean). Hardening
+is opt-in; the default path allocates nothing extra per request (head arena
+is reused per connection).
+
+Caveats: single machine, load generator competing for the same CPUs, one
+workload, goroutine transport. Not a statement about other hardware, TLS,
+HTTP/2/3, large payloads or latency under saturation. Run `bench/run.sh` on
+dedicated hardware before quoting numbers.
+
 ## v2.3.0: vayu/json vs encoding/json (all wins)
 
 | Benchmark | vayu/json | stdlib | allocs |

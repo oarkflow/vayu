@@ -3,6 +3,106 @@
 Honest status against docs/ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.
 
+## v8 hardening (implemented + tested)
+
+- Fixed retained-request-string aliasing (pinned data, dedup, replayguard,
+  coalesce, ratelimit, slidingwindow, tenantlimit).
+- QPACK integer bound (remote panic found by fuzzing).
+- timeout middleware closes the connection after a 504 so an abandoned
+  handler can never see reused read-buffer bytes; servers honor a
+  handler-set `Connection: close` on every H1 engine.
+- ipfilter: exact IP / CIDR / whole-octet matching (was substring prefix:
+  allowlist `10.0.0.1` admitted `10.0.0.100`).
+- JWTSign: negative ttl yields an expired token, not a non-expiring one.
+- New fuzz targets: WebSocket, HPACK, gRPC frame, MQTT, CoAP, DTLS.
+- Security middleware test suite (middlewares/security_test.go).
+- Pre-existing HTTP/1.1 bug fixed: a request head split across TCP segments
+  could corrupt header/path strings (bufio buffer slide under zero-copy
+  views). Heads are now copied into a per-request arena
+  (`head_segmentation_test.go`).
+- CORS rewritten (single echoed origin + `Vary`, wildcard+credentials
+  rejected, real preflights now reach the middleware chain).
+- `ReadHeaderTimeout` (default 10s, 408) and `UpgradeTimeout` (slowloris).
+- HTTP/2 flood defenses: PING/SETTINGS/PRIORITY/empty-DATA and RST_STREAM
+  budgets (Rapid Reset, CVE-2023-44487) -> GOAWAY ENHANCE_YOUR_CALM;
+  `Config.HTTP2MaxControlFramesPerSec`, `HTTP2MaxResetsPerSec`.
+- Request trailers: HTTP/1.1 chunked and HTTP/2 (non-streamed bodies) via
+  `c.RequestTrailer(s)`; forbidden fields filtered, count capped.
+- Static files: ETag/Last-Modified, 304, single Range/If-Range/416, HEAD,
+  sendfile on H1, dotfile denial (`fileserve_test.go`).
+- DTLS 1.2 certificate suites ECDHE_ECDSA/RSA (P-256, AES-128-GCM-SHA256),
+  handshake fragmentation, stateless HelloVerifyRequest, multi-peer
+  `dtls.Listener` with caps and idle reaping; CoAP-over-DTLS serves peers
+  concurrently. Verified against OpenSSL (`examples/dtls-cert/test.sh`).
+- Zero-downtime upgrade: `App.Upgrade()` / SIGUSR2 re-execs with the
+  listener fd inherited; old process drains (`upgrade_test.go`, 6x650
+  requests, 0 failures). Unix, goroutine transport only.
+- WebTransport streams: client- and server-opened bidi/uni streams plus
+  datagrams (`webtransport_streams_test.go`, real QUIC handshake with the
+  in-repo client). Not yet validated against a browser.
+- Observability: `vayu_in_flight_requests`, `vayu_draining`,
+  `vayu_protocol_events_total{event}` (`App.CountEvent`) for WebSocket
+  upgrades, HTTP/3 connections, WebTransport sessions, H2 flood GOAWAYs,
+  H1 read timeouts.
+- `Config.WebSocketMaxMessageBytes` (default 16 MiB) and
+  `WSConn.SetMaxMessage`.
+- CI (`.github/workflows`), reproducible release tool with SHA256SUMS,
+  CycloneDX SBOM and ed25519 signing (`cmd/vayu-release`, stdlib only).
+- Docs: `THREAT_MODEL.md`, `OPERATIONS.md`; validation scripts in
+  `scripts/validate/`.
+
+### Performance profile vs hardened profile (v8.2)
+
+Vayu runs the leanest path by default. Every defensive network limit is
+**opt-in**, either one at a time or all together with `Config{Hardened: true}`:
+
+| Setting | Default | `Hardened` |
+|---|---|---|
+| `ReadHeaderTimeout` | off | 10s |
+| `MaxConns` / `MaxConnsPerIP` | unlimited | 100000 / unlimited |
+| `MinBodyRate` | off | 1 KiB/s |
+| `HTTP2MaxControlFramesPerSec`, `HTTP2MaxResetsPerSec` | off | 1000, 200 |
+| `QUICMaxConns`, `QUICMaxInflight` | unlimited | 10000, 4096 |
+| `WebSocketCheckOrigin` (or any `WebSocketAllowedOrigins`) | off | on |
+| default-deny auth (`hardenerFn`) | off | on |
+
+Metrics, event counters and logging are opt-in too: `CountEvent` is a no-op
+until `MountMetrics`/`MetricsMiddleware` is used; no access log runs unless
+the logger middleware is added. Protocol-correctness fixes are always on and
+cost nothing measurable (HTTP/1 head arena, authenticate-before-migrate,
+1200-byte QUIC Initial minimum, 0-RTT 425 when 0-RTT is enabled, loopback-only
+guards on explicitly mounted admin/stats routes).
+Example: `examples/hardened`. Throughput with defaults is at parity with the
+pre-hardening code (see BENCHMARKS.md).
+
+### Security gap closure (v8.1, implemented + tested; opt-in, see above)
+
+- WebSocket `Origin` check against cross-site hijacking
+  (`WebSocketAllowedOrigins`).
+- Bounded connection admission on every transport (`MaxConns`,
+  `MaxConnsPerIP`).
+- HTTP/3 0-RTT replay protection (425 for unsafe methods).
+- QUIC: authenticate-before-migrate (a forged packet previously redirected
+  the connection), 1200-byte Initial minimum, `QUICMaxConns` + adaptive
+  Retry, bounded datagram handlers.
+- HTTP/2 MadeYouReset budget for server-sent RST_STREAM.
+- Minimum body data rate (`MinBodyRate`); fixed a regression where the
+  header timeout also capped legitimate slow uploads.
+- TLS 1.2 floor and bounded handshake on `StartTLSConfig`.
+- Stats/pprof, `/_vayu/*` and `/admin` are loopback-only by default.
+- Metrics route labels bounded; log lines sanitized.
+- `SECURITY.md`, reproducible-build CI job.
+
+### Known limits of the v8 work
+
+- DTLS: no retransmission, no client certificates, no DTLS 1.3, only
+  P-256 / AES-128-GCM-SHA256.
+- Trailers are not surfaced for streamed bodies or the reactor H1 engines.
+- Upgrade does not cover the reactor/cells transports or Windows.
+- Not validated on real hosts: HTTP/3 and WebTransport vs browsers/curl/
+  quic-go, kqueue/IOCP/io_uring reactors at load, live ACME, long soak.
+  Use `scripts/validate/`.
+
 ## Implemented and tested
 
 - **Zero dependencies**: `go.mod` has no `require` lines; stdlib only.
@@ -19,7 +119,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   prior-knowledge, HPACK, flow control both directions, stream-state
   validation, header/body limits, max concurrent streams, deadlines
   (raw-frame tests in `http2_test.go`, TLS integration test, curl
-  h2c smoke). Inbound trailers validated, not surfaced; no push.
+  h2c smoke). Inbound trailers validated and surfaced (non-streamed bodies); no push.
 - **WebSocket**: RFC 6455 handshake/frames, masking enforcement,
   fragmentation reassembly, ping/pong, close, message size limit.
 - **SSE**: events, comments/heartbeat, Last-Event-ID, chunked + H2 flush.

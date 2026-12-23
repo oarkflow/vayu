@@ -45,55 +45,82 @@ const Version = "7.1.0"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
-	AppName                   string
-	Protocols                 Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
-	MaxHeaderBytes            int       // default 64 KiB
-	MaxBodyBytes              int64     // default 10 MiB
-	ReadTimeout               time.Duration
-	WriteTimeout              time.Duration
-	IdleTimeout               time.Duration
-	ShutdownGrace             time.Duration
-	ServerHeader              string        // default "Vayu"; set "-" to omit
-	AltSvc                    string        // optional Alt-Svc header value
-	QUICRetry                 bool          // require Retry address validation for HTTP/3
-	QUICMaxEarlyData          int           // >0 enables 0-RTT session tickets
-	QPACKCapacity             int           // QPACK dynamic table capacity (0 = static only)
-	MaxConns                  int           // max concurrent TCP connections (0 = unlimited)
-	MaxInFlight               int64         // max concurrent in-flight requests (0 = unlimited)
-	MaxGoroutines             int           // max goroutines before 503 load shedding (0 = unlimited)
-	MaxHeapBytes              uint64        // max HeapAlloc bytes before 503 load shedding (0 = unlimited)
-	ResourceCheckInterval     time.Duration // sampling window for goroutines/heap (default 250ms)
-	HTTP2MaxConcurrentStreams int           // max concurrent HTTP/2 streams per connection (default 250)
-	StreamRequestBody         bool          // dispatch after headers; handler streams via BodyReader()
-	OCSPStaple                []byte        // DER OCSP response stapled to TLS cert
-	ECHKeys                   []byte        // ECH config list
-	ECHPrivateKey             []byte        // ECH private key (DER)
-	Cells                     int           // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
-	Transport                 string        // extensible transport name (RegisterTransport); empty = platform default
-	Reactor                   string        // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
-	ReactorInline             bool          // run handlers on reactor goroutine (fast, handlers must not block)
-	CaseSensitive             bool          // routing case sensitivity (default true paths, methods always)
-	StrictRouting             bool          // trailing slash strict (default: /a == /a/)
-	ErrorHandler              func(c Ctx, err error) error
-	DisableDate               bool
-	Banner                    string // custom startup banner (empty = default)
-	DisableStartupMessage     bool   // silence banner on Listen
-	DisableSignals            bool   // don't trap SIGINT/SIGTERM in Listen
-	Hardened                  bool   // one-flag hardened security (default-deny auth etc.)
-	AuthSecret                string // secret for hardened sessions/JWT
-	EnvFile                   string // .env path loaded at startup (e.g. ".env")
-	EnvReload                 bool   // reload entire app when .env changes
-	Defaults                  Map            // config tree defaults (dot notation, FromEnv leaves)
-	Authorizer                Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
-	RuleEngine                RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
-	Broker                    Broker         // interchangeable background broker (default BuiltinBroker)
-	TCPGuard                  TCPGuard       // interchangeable security/business-rule guard (default BuiltinTCPGuard)
-	TemplateEngine            TemplateEngine // interchangeable template engine (e.g. SPL)
-	DisableHTTP1              bool           // disable HTTP/1.1
-	DisableHTTP2              bool           // disable HTTP/2
-	DisableWebSocket          bool           // disable WebSocket upgrades
-	DisableSSE                bool           // disable Server-Sent Events
-	EnableHTTP3               bool           // enable HTTP/3 (QUIC)
+	AppName        string
+	Protocols      Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
+	MaxHeaderBytes int       // default 64 KiB
+	MaxBodyBytes   int64     // default 10 MiB
+	ReadTimeout    time.Duration
+	// MinBodyRate is the minimum average request-body throughput in bytes/s
+	// (0 = 1024, negative = off). Each 32 KiB of body must arrive within 5s plus
+	// its share at this rate, so a slow-POST trickle is cut off while slow but
+	// steady uploads are not.
+	MinBodyRate                 int // 0 = off (1024 under Hardened)
+	WebSocketCheckOrigin        bool // reject cross-origin WebSocket upgrades (implied by Hardened or a non-empty WebSocketAllowedOrigins)
+	ReadHeaderTimeout           time.Duration // max time to receive a full request head once its first byte arrives (0 = off, 10s under Hardened)
+	WriteTimeout                time.Duration
+	IdleTimeout                 time.Duration
+	ShutdownGrace               time.Duration
+	UpgradeTimeout              time.Duration // how long Upgrade waits for the new process to become ready (default 30s)
+	ServerHeader                string        // default "Vayu"; set "-" to omit
+	AltSvc                      string        // optional Alt-Svc header value
+	QUICMaxConns                int           // max concurrent QUIC connections (0 = unlimited, 10000 under Hardened); Retry turns on automatically at half
+	QUICMaxInflight             int           // max concurrent QUIC datagram handlers (0 = unbounded, 4096 under Hardened)
+	QUICRetry                   bool          // require Retry address validation for HTTP/3
+	QUICMaxEarlyData            int           // >0 enables 0-RTT session tickets
+	QPACKCapacity               int           // QPACK dynamic table capacity (0 = static only)
+	MaxConns                    int           // max concurrent TCP connections (0 = unlimited, 100000 under Hardened)
+	MaxConnsPerIP               int           // max concurrent connections per source IP (0 = unlimited; set behind no proxy)
+	MaxInFlight                 int64         // max concurrent in-flight requests (0 = unlimited)
+	MaxGoroutines               int           // max goroutines before 503 load shedding (0 = unlimited)
+	MaxHeapBytes                uint64        // max HeapAlloc bytes before 503 load shedding (0 = unlimited)
+	ResourceCheckInterval       time.Duration // sampling window for goroutines/heap (default 250ms)
+	HTTP2MaxConcurrentStreams   int           // max concurrent HTTP/2 streams per connection (default 250)
+	HTTP2MaxControlFramesPerSec int           // PING/SETTINGS/PRIORITY/empty-DATA frames per second before GOAWAY (default 1000; <0 disables)
+	HTTP2MaxResetsPerSec        int           // client RST_STREAM frames per second before GOAWAY, the Rapid Reset guard (default 200; <0 disables)
+	StreamRequestBody           bool          // dispatch after headers; handler streams via BodyReader()
+	OCSPStaple                  []byte        // DER OCSP response stapled to TLS cert
+	ECHKeys                     []byte        // ECH config list
+	ECHPrivateKey               []byte        // ECH private key (DER)
+	Cells                       int           // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Transport                   string        // extensible transport name (RegisterTransport); empty = platform default
+	Reactor                     string        // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
+	ReactorInline               bool          // run handlers on reactor goroutine (fast, handlers must not block)
+	CaseSensitive               bool          // routing case sensitivity (default true paths, methods always)
+	StrictRouting               bool          // trailing slash strict (default: /a == /a/)
+	ErrorHandler                func(c Ctx, err error) error
+	DisableDate                 bool
+	Banner                      string         // custom startup banner (empty = default)
+	DisableStartupMessage       bool           // silence banner on Listen
+	DisableSignals              bool           // don't trap SIGINT/SIGTERM in Listen
+	// Hardened turns on the whole defensive profile in one switch: default-deny
+	// auth (see hardenerFn) plus the network limits below at their recommended
+	// values (ReadHeaderTimeout 10s, MaxConns 100000, MinBodyRate 1 KiB/s,
+	// HTTP/2 flood budgets, QUICMaxConns/QUICMaxInflight, WebSocket origin
+	// check). Without it every one of those is OFF and the server runs the
+	// leanest path. Individual fields always win: set a positive value to
+	// enable one limit alone, or a negative value to switch it off under
+	// Hardened.
+	Hardened                    bool
+	AuthSecret                  string         // secret for hardened sessions/JWT
+	EnvFile                     string         // .env path loaded at startup (e.g. ".env")
+	EnvReload                   bool           // reload entire app when .env changes
+	Defaults                    Map            // config tree defaults (dot notation, FromEnv leaves)
+	Authorizer                  Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
+	RuleEngine                  RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
+	Broker                      Broker         // interchangeable background broker (default BuiltinBroker)
+	TCPGuard                    TCPGuard       // interchangeable security/business-rule guard (default BuiltinTCPGuard)
+	TemplateEngine              TemplateEngine // interchangeable template engine (e.g. SPL)
+	DisableHTTP1                bool           // disable HTTP/1.1
+	DisableHTTP2                bool           // disable HTTP/2
+	DisableWebSocket            bool           // disable WebSocket upgrades
+	// WebSocketAllowedOrigins lists browser Origins (scheme://host[:port])
+	// allowed to open WebSockets in addition to same-origin. "*" allows any
+	// origin (disables the CSWSH check). Requests without an Origin header
+	// (non-browser clients) are always allowed.
+	WebSocketAllowedOrigins  []string
+	WebSocketMaxMessageBytes int64 // max inbound WebSocket message/frame (default 16 MiB)
+	DisableSSE               bool  // disable Server-Sent Events
+	EnableHTTP3              bool  // enable HTTP/3 (QUIC)
 }
 
 func (cfg *Config) defaults() {
@@ -120,6 +147,9 @@ func (cfg *Config) defaults() {
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 10 << 20
+	}
+	if cfg.Hardened {
+		cfg.applyHardenedDefaults()
 	}
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 30 * time.Second
@@ -167,6 +197,7 @@ func Err(status int, msg string) error { return &HTTPError{Status: status, Messa
 
 // App is the server application.
 type App struct {
+	upgradeLn          net.Listener // raw primary TCP listener, handed to a new process by Upgrade
 	cfg                Config
 	router             *router
 	middleware         []Middleware
@@ -230,6 +261,9 @@ type App struct {
 	listeners       []net.Listener
 	conns           sync.WaitGroup
 	active          map[net.Conn]bool
+	ipConns         map[string]int
+	connIP          map[net.Conn]string
+	rejectedConns   int64
 	closing         bool
 	addr            string
 	done            chan struct{}
@@ -253,6 +287,7 @@ type App struct {
 	dbs             map[string]*sql.DB
 	errorWorkflow   string
 	metricsOnce     sync.Once
+	metricsOn       atomic.Bool // set by MountMetrics/MetricsMiddleware
 	metrics         *metrics
 	tracer          Tracer
 	creds           *credentialStore
@@ -418,6 +453,15 @@ func (a *App) dispatch(c *ctx) {
 		if len(allow) > 0 {
 			c.Set("Allow", strings.Join(allow, ", "))
 			if c.method == "OPTIONS" {
+				// A CORS preflight must pass through global middleware (CORS
+				// itself, rate limits, ...) or browsers never see the headers.
+				if len(a.middleware) > 0 && c.Get("Origin") != "" && c.Get("Access-Control-Request-Method") != "" {
+					h := a.chain(func(c Ctx) error { c.Status(204); return nil }, nil)
+					if err := a.runHandler(c, h); err != nil {
+						a.fail(c, err)
+					}
+					return
+				}
 				c.Status(204)
 				return
 			}
@@ -695,6 +739,8 @@ type ctx struct {
 	written     bool
 	streaming   bool
 	headOnly    bool
+	headLen     int64 // Content-Length to advertise for HEAD without a body
+	hasHeadLen  bool
 
 	// transport hooks
 	conn          net.Conn
@@ -704,16 +750,17 @@ type ctx struct {
 	streamStarted bool
 	streamEnded   bool
 
-	vars     map[string]any
-	outputs  map[string]any
-	flowPort string
-	ws       *WSConn
-	h3wsR    io.Reader
-	h3wsW    io.Writer
-	trailers map[string][]string
-	locals   map[string]any
-	stateMu  *sync.Mutex
-	nrec     *nodeRec // node-scoped data/context (workflow engine)
+	vars        map[string]any
+	outputs     map[string]any
+	flowPort    string
+	ws          *WSConn
+	h3wsR       io.Reader
+	h3wsW       io.Writer
+	trailers    map[string][]string // response trailers
+	reqTrailers map[string][]string // request trailers (lower-case names)
+	locals      map[string]any
+	stateMu     *sync.Mutex
+	nrec        *nodeRec // node-scoped data/context (workflow engine)
 }
 
 var ctxPool sync.Pool
@@ -725,6 +772,19 @@ func getCtx(app *App) *ctx {
 		return c
 	}
 	return newCtx(app)
+}
+
+// wantsClose reports whether the handler asked to end the connection
+// after this response ("Connection: close"). Middleware such as timeout
+// uses it so a connection is never reused while an abandoned handler
+// may still reference its read buffer.
+func (c *ctx) wantsClose() bool {
+	for _, v := range c.respHeader["Connection"] {
+		if strings.EqualFold(strings.TrimSpace(v), "close") {
+			return true
+		}
+	}
+	return false
 }
 
 func putCtx(c *ctx) {
@@ -1320,3 +1380,44 @@ func (r *Route) SkipAuth() *Route {
 
 // AppName returns configured app name.
 func (a *App) AppName() string { return a.cfg.AppName }
+
+// RequestTrailer returns the first request trailer value for name
+// (case-insensitive). Trailers arrive after the body, so they are only
+// available when the body was buffered (the default); with
+// StreamRequestBody they are not surfaced.
+func (c *ctx) RequestTrailer(name string) string {
+	if vs := c.reqTrailers[strings.ToLower(name)]; len(vs) > 0 {
+		return vs[0]
+	}
+	return ""
+}
+
+// RequestTrailers returns all request trailers keyed by lower-case name.
+func (c *ctx) RequestTrailers() map[string][]string { return c.reqTrailers }
+
+// applyHardenedDefaults fills every unset network limit with its recommended
+// value. Explicit values (including negative = off) are left alone.
+func (cfg *Config) applyHardenedDefaults() {
+	if cfg.ReadHeaderTimeout == 0 {
+		cfg.ReadHeaderTimeout = 10 * time.Second
+	}
+	if cfg.MaxConns == 0 {
+		cfg.MaxConns = defaultMaxConns
+	}
+	if cfg.MinBodyRate == 0 {
+		cfg.MinBodyRate = 1024
+	}
+	if cfg.HTTP2MaxControlFramesPerSec == 0 {
+		cfg.HTTP2MaxControlFramesPerSec = 1000
+	}
+	if cfg.HTTP2MaxResetsPerSec == 0 {
+		cfg.HTTP2MaxResetsPerSec = 200
+	}
+	if cfg.QUICMaxConns == 0 {
+		cfg.QUICMaxConns = 10000
+	}
+	if cfg.QUICMaxInflight == 0 {
+		cfg.QUICMaxInflight = 4096
+	}
+	cfg.WebSocketCheckOrigin = true
+}

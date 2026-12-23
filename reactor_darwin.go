@@ -121,13 +121,14 @@ func (r *kqueueReactor) acceptAll() {
 			conn.Close()
 			continue
 		}
+		if !r.app.admitConn(conn) {
+			conn.Close()
+			continue
+		}
 		kc := &kqueueConn{fd: fd, conn: conn}
 		r.mu.Lock()
 		r.conns[fd] = kc
 		r.mu.Unlock()
-		r.app.mu.Lock()
-		r.app.active[conn] = true
-		r.app.mu.Unlock()
 		ev := syscall.Kevent_t{
 			Ident:  uint64(fd),
 			Filter: syscall.EVFILT_READ,
@@ -146,9 +147,7 @@ func (r *kqueueReactor) closeConn(kc *kqueueConn) {
 	r.mu.Lock()
 	delete(r.conns, kc.fd)
 	r.mu.Unlock()
-	r.app.mu.Lock()
-	delete(r.app.active, kc.conn)
-	r.app.mu.Unlock()
+	r.app.forgetConn(kc.conn)
 	kc.conn.Close()
 }
 
@@ -207,6 +206,7 @@ func (r *kqueueReactor) serve(kc *kqueueConn, c *ctx, leftover []byte, keepAlive
 		return
 	}
 	bw := bufio.NewWriterSize(kc.conn, 8192)
+	keepAlive = keepAlive && !c.wantsClose()
 	if err := r.app.writeResponse(bw, c, keepAlive); err != nil {
 		r.closeConn(kc)
 		return
