@@ -60,6 +60,7 @@ func (a *App) runWithHandlerTimeout(c *ctx, h Handler) error {
 	if a.cfg.HandlerTimeout <= 0 {
 		return a.runHandler(c, h)
 	}
+	timeoutCtx := c.cloneForTimeout()
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
@@ -67,12 +68,14 @@ func (a *App) runWithHandlerTimeout(c *ctx, h Handler) error {
 				done <- Err(500, "Internal Server Error")
 			}
 		}()
-		done <- h(c)
+		done <- h(timeoutCtx)
 	}()
 	select {
 	case err := <-done:
+		c.syncFromTimeoutContext(timeoutCtx)
 		return err
 	case <-time.After(a.cfg.HandlerTimeout):
+		c.abandoned = true
 		return Err(504, "handler timeout")
 	}
 }

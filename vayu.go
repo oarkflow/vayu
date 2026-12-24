@@ -791,6 +791,7 @@ type ctx struct {
 	locals      map[string]any
 	stateMu     *sync.Mutex
 	nrec        *nodeRec // node-scoped data/context (workflow engine)
+	abandoned   bool     // timeout detached context; never return to ctxPool
 }
 
 var ctxPool sync.Pool
@@ -818,7 +819,7 @@ func (c *ctx) wantsClose() bool {
 }
 
 func putCtx(c *ctx) {
-	if c.streaming || c.ws != nil || (c.reqCtx != nil && c.reqCtx.Err() == context.DeadlineExceeded) {
+	if c.abandoned || c.streaming || c.ws != nil || (c.reqCtx != nil && c.reqCtx.Err() == context.DeadlineExceeded) {
 		return
 	}
 	mu := c.stateMu
@@ -891,6 +892,78 @@ func (c *ctx) Clone() Ctx {
 	cp.conn, cp.flushFn, cp.ws = nil, nil, nil
 	cp.streaming, cp.written = false, true
 	return &cp
+}
+
+// cloneForTimeout creates an independent context for a handler goroutine that
+// has exceeded the configured timeout. The original context is then not pooled
+// or mutated by the detached goroutine.
+func (c *ctx) cloneForTimeout() *ctx {
+	cp := c.Clone().(*ctx)
+	cp.written = false
+	cp.abandoned = false
+	cp.stateMu = &sync.Mutex{}
+	cp.conn, cp.bufReader, cp.flushFn, cp.ws = nil, nil, nil, nil
+	cp.params = append([]param(nil), c.params...)
+	cp.body = append([]byte(nil), c.body...)
+	cp.respBody = append([]byte(nil), c.respBody...)
+	cp.bodyStr = c.bodyStr
+	cp.jsonBuf = append([]byte(nil), c.jsonBuf...)
+	cp.jsonBuilder = nil
+	cp.headers = cloneStringSliceMap(c.headers)
+	cp.respHeader = cloneStringSliceMap(c.respHeader)
+	cp.trailers = cloneStringSliceMap(c.trailers)
+	cp.reqTrailers = cloneStringSliceMap(c.reqTrailers)
+	cp.ext = cloneAnyMap(c.ext)
+	cp.vars = cloneAnyMap(c.vars)
+	cp.outputs = cloneAnyMap(c.outputs)
+	cp.locals = cloneAnyMap(c.locals)
+	if c.query != nil {
+		cp.query = make(url.Values, len(c.query))
+		for k, vs := range c.query {
+			cp.query[k] = append([]string(nil), vs...)
+		}
+	}
+	return cp
+}
+
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, vs := range src {
+		dst[k] = append([]string(nil), vs...)
+	}
+	return dst
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// syncFromTimeoutContext merges a completed timeout-clone response back into
+// the original context before dispatch continues.
+func (c *ctx) syncFromTimeoutContext(src *ctx) {
+	c.status = src.status
+	c.contentType = src.contentType
+	c.respHeader = cloneStringSliceMap(src.respHeader)
+	c.respBody = append(c.respBody[:0], src.respBody...)
+	c.bodyStr = src.bodyStr
+	c.written = src.written
+	c.streaming = src.streaming
+	c.headOnly = src.headOnly
+	c.headLen = src.headLen
+	c.hasHeadLen = src.hasHeadLen
+	c.trailers = cloneStringSliceMap(src.trailers)
+	c.jsonData = src.jsonData
+	c.jsonOK = src.jsonOK
 }
 
 // SetTrailer sets a response trailer (HTTP/2/H3; gRPC status etc).
