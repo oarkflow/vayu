@@ -1,6 +1,6 @@
 # Enterprise Complete Example
 
-Full production-ready Vayu application wiring auth, RBAC, security middlewares, observability, webhooks, and graceful shutdown.
+Full production-ready Vayu application wiring auth, RBAC, security mw, observability, webhooks, and graceful shutdown.
 
 ## Features Demonstrated
 - **Auth & Identity**:

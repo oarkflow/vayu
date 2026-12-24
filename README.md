@@ -5,7 +5,7 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v7.1.0. See [docs/STATUS.md](docs/STATUS.md) for exactly what
+> Status: v7.2.0. See [docs/STATUS.md](docs/STATUS.md) for exactly what
 > is implemented and tested vs. what is on the roadmap (HTTP/3/QUIC,
 > io_uring cell reactor, visual workflow editor). The full target
 > architecture is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -101,7 +101,7 @@ Outbound requests block private and local network addresses by default; trusted
 workflow nodes can explicitly set `allowPrivateAddresses: true` when internal
 targets are required.
 
-**Middleware** — all under `middlewares/` (core-hosted sessions/
+**Middleware** — all under `mw/` (core-hosted sessions/
 observability/idempotency/wasm also wrapped there): Logger, Recover,
 CORS, RequestID, SecureHeaders/SecurityHeaders/Helmet, Compress,
 RateLimit/PerIPRateLimit, AuthBearer/AuthAPIKey/AuthFunc/BasicAuth/
@@ -178,7 +178,7 @@ tests (`protocols_test.go`, run under `-race`):
 
 - Docs moved to docs/ (API, ARCHITECTURE, BENCHMARKS, STABILITY,
   STATUS); README stays root. Go package files stay root by Go
-  rule (same package); subpackages: middlewares/, json/, cmd/,
+  rule (same package); subpackages: mw/, json/, cmd/,
   examples/, deploy/, docs/.
 - H3 BodyReader parity when StreamRequestBody (wire still
   collects DATA before dispatch; documented).
@@ -353,11 +353,11 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   PerIPRateLimit, BotGuard, Chaos, AdaptiveConcurrency, Rewrite,
   WWW/TrailingSlash redirects, MethodOverride, NoCache (dropped its
   base config), ResponseTime, RealIP, VersionMiddleware. Table-driven
-  tests prove Skip + Enabled(false) bypass for 40 middlewares.
+  tests prove Skip + Enabled(false) bypass for 40 mw.
   ErrorHandler now used via `cfg.fail` wherever a middleware produces
   its own error (incl. PerIPRateLimit message, BasicAuth); Compress
   honors `Types` content-type filter.
-- **Previously bare middlewares now configurable:** AuthBearer /
+- **Previously bare mw now configurable:** AuthBearer /
   AuthAPIKey / AuthFunc (`AuthBearerWithConfig` etc.: header, scheme,
   message, status, challenge, locals key; original signatures kept),
   RequirePermission (locals key/message/status), CircuitBreaker
@@ -368,13 +368,13 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   Plus status/message/header fields added across existing configs
   (Helmet/SecureHeaders header values, CSRF safe-methods/auth-headers,
   adaptive thresholds, redirect scheme/prefix, version headers...).
-- **Core middlewares configurable:** `vayu.Idempotency(opts...)`
+- **Core mw configurable:** `vayu.Idempotency(opts...)`
   (header, exempt methods, replay header, key fn), `WasmTransform`
   (memory offset, messages, statuses), `MetricsMiddleware` /
   `TracingMiddleware` / `RequestLogger` / `PrometheusMiddleware` /
   `SpanTracingMiddleware` (headers, metric names, skip paths),
   `Sessions(cfg, opts...)` (all fields + Skip/Enabled).
-- **Config tree expanded:** `middlewares.Configure(app)` now covers
+- **Config tree expanded:** `mw.Configure(app)` now covers
   every middleware with scalar parameters (logger format, recover
   message, secure/security headers, compress, timeout, cache control,
   basic-auth realm, JWT header/scheme, response cache, helmet, IP
@@ -383,10 +383,10 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   permission, chaos, adaptive, coalesce, rewrite/redirect statuses,
   method override, body limit, no-cache, response time, real IP,
   version, idempotency, sessions, i18n, metering, skip-auth, circuit
-  breaker, audit log) under `middlewares.<snake_name>.<field>`, each
+  breaker, audit log) under `mw.<snake_name>.<field>`, each
   honoring `.enabled`; call-site options override. Non-scalar params
   (users, rules, functions, stores, token lists) stay at call site.
-- **Version single source of truth:** `vayu.Version` = "7.1.0" (SBOM
+- **Version single source of truth:** `vayu.Version` = "7.2.0" (SBOM
   previously hardcoded 3.4.0, MCP 3.1.0; CLI/banner/docs now agree).
 - Bug fix found by new tests: `Ctx.HasResponseHeader` stayed true on
   pooled contexts after first use (broke repeat Compress).
@@ -397,9 +397,9 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   MethodOverride (header/form), BodyLimit, NoCache, ResponseTime,
   RealIP (+WithConfig), VersionMiddleware, Chaos, AdaptiveConcurrency,
   Coalesce (key fn/methods), BotGuard (blocklist), APIKeyAuth (header),
-  RequireAuth (message/redirect). ALL middlewares now configurable.
-- Config-tree layer: `middlewares.Configure(app)` reads
-  middlewares.* from config/middlewares.go + .env (CSRF, RequestID,
+  RequireAuth (message/redirect). ALL mw now configurable.
+- Config-tree layer: `mw.Configure(app)` reads
+  mw.* from config/mw.go + .env (CSRF, RequestID,
   RateLimit, CORS); call-site options override. Option tests included.
 
 ## What's new in v4.4 (middleware config phase 2)
@@ -445,14 +445,14 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   template swap; invalid .env/templates keep previous config, app
   stays up. Example in examples/env, verified live.
 
-## What's new in v3.9 (middlewares folder + naming cleanup)
+## What's new in v3.9 (mw folder + naming cleanup)
 
-- ALL middlewares moved to `middlewares/` package
-  (`github.com/oarkflow/vayu/middlewares`): core, security, harden,
+- ALL mw moved to `mw/` package
+  (`github.com/oarkflow/vayu/mw`): core, security, harden,
   resilience, rewrite/versioning, CSRF + wrappers for
   sessions/observability. Importing it enables Config{Hardened:true}.
-  Usage: `app.Use(middlewares.CORS())`,
-  `app.Get("/login", middlewares.Skip(h))`.
+  Usage: `app.Use(mw.CORS())`,
+  `app.Get("/login", mw.Skip(h))`.
 - Naming cleanup everywhere: v2-v13 test files renamed by feature
   (quic/http3/qpack/nodes/observability/...), Logger2->StructuredLogger,
   Tracer2->SpanTracer, Metrics2->PrometheusMiddleware, SLogger->SimpleLogger.

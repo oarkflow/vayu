@@ -5,6 +5,7 @@ package vayu
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"fmt"
 	"io"
@@ -41,21 +42,22 @@ const (
 
 // Version is the Vayu release version (single source of truth:
 // SBOM, MCP manifest, CLI and banner all read it).
-const Version = "7.1.0"
+const Version = "7.2.0"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
-	AppName        string
-	Protocols      Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
-	MaxHeaderBytes int       // default 64 KiB
-	MaxBodyBytes   int64     // default 10 MiB
-	ReadTimeout    time.Duration
+	AppName              string
+	DisablePanicRecovery bool      // opt-out: handler panics propagate (default recover -> 500)
+	Protocols            Protocols // default HTTP1|HTTP2|WebSocketProto|SSEProto
+	MaxHeaderBytes       int       // default 64 KiB
+	MaxBodyBytes         int64     // default 10 MiB
+	ReadTimeout          time.Duration
 	// MinBodyRate is the minimum average request-body throughput in bytes/s
 	// (0 = 1024, negative = off). Each 32 KiB of body must arrive within 5s plus
 	// its share at this rate, so a slow-POST trickle is cut off while slow but
 	// steady uploads are not.
-	MinBodyRate                 int // 0 = off (1024 under Hardened)
-	WebSocketCheckOrigin        bool // reject cross-origin WebSocket upgrades (implied by Hardened or a non-empty WebSocketAllowedOrigins)
+	MinBodyRate                 int           // 0 = off (1024 under Hardened)
+	WebSocketCheckOrigin        bool          // reject cross-origin WebSocket upgrades (implied by Hardened or a non-empty WebSocketAllowedOrigins)
 	ReadHeaderTimeout           time.Duration // max time to receive a full request head once its first byte arrives (0 = off, 10s under Hardened)
 	WriteTimeout                time.Duration
 	IdleTimeout                 time.Duration
@@ -89,9 +91,9 @@ type Config struct {
 	StrictRouting               bool          // trailing slash strict (default: /a == /a/)
 	ErrorHandler                func(c Ctx, err error) error
 	DisableDate                 bool
-	Banner                      string         // custom startup banner (empty = default)
-	DisableStartupMessage       bool           // silence banner on Listen
-	DisableSignals              bool           // don't trap SIGINT/SIGTERM in Listen
+	Banner                      string // custom startup banner (empty = default)
+	DisableStartupMessage       bool   // silence banner on Listen
+	DisableSignals              bool   // don't trap SIGINT/SIGTERM in Listen
 	// Hardened turns on the whole defensive profile in one switch: default-deny
 	// auth (see hardenerFn) plus the network limits below at their recommended
 	// values (ReadHeaderTimeout 10s, MaxConns 100000, MinBodyRate 1 KiB/s,
@@ -100,19 +102,19 @@ type Config struct {
 	// leanest path. Individual fields always win: set a positive value to
 	// enable one limit alone, or a negative value to switch it off under
 	// Hardened.
-	Hardened                    bool
-	AuthSecret                  string         // secret for hardened sessions/JWT
-	EnvFile                     string         // .env path loaded at startup (e.g. ".env")
-	EnvReload                   bool           // reload entire app when .env changes
-	Defaults                    Map            // config tree defaults (dot notation, FromEnv leaves)
-	Authorizer                  Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
-	RuleEngine                  RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
-	Broker                      Broker         // interchangeable background broker (default BuiltinBroker)
-	TCPGuard                    TCPGuard       // interchangeable security/business-rule guard (default BuiltinTCPGuard)
-	TemplateEngine              TemplateEngine // interchangeable template engine (e.g. SPL)
-	DisableHTTP1                bool           // disable HTTP/1.1
-	DisableHTTP2                bool           // disable HTTP/2
-	DisableWebSocket            bool           // disable WebSocket upgrades
+	Hardened         bool
+	AuthSecret       string         // secret for hardened sessions/JWT
+	EnvFile          string         // .env path loaded at startup (e.g. ".env")
+	EnvReload        bool           // reload entire app when .env changes
+	Defaults         Map            // config tree defaults (dot notation, FromEnv leaves)
+	Authorizer       Authorizer     // interchangeable RBAC/ABAC/ReBAC authorizer
+	RuleEngine       RuleEngine     // interchangeable rule/policy engine (default BuiltinRuleEngine)
+	Broker           Broker         // interchangeable background broker (default BuiltinBroker)
+	TCPGuard         TCPGuard       // interchangeable security/business-rule guard (default BuiltinTCPGuard)
+	TemplateEngine   TemplateEngine // interchangeable template engine (e.g. SPL)
+	DisableHTTP1     bool           // disable HTTP/1.1
+	DisableHTTP2     bool           // disable HTTP/2
+	DisableWebSocket bool           // disable WebSocket upgrades
 	// WebSocketAllowedOrigins lists browser Origins (scheme://host[:port])
 	// allowed to open WebSockets in addition to same-origin. "*" allows any
 	// origin (disables the CSWSH check). Requests without an Origin header
@@ -121,6 +123,19 @@ type Config struct {
 	WebSocketMaxMessageBytes int64 // max inbound WebSocket message/frame (default 16 MiB)
 	DisableSSE               bool  // disable Server-Sent Events
 	EnableHTTP3              bool  // enable HTTP/3 (QUIC)
+	// fh-parity configuration (zero values preserve prior behaviour,
+	// except SecureByDefault which is opt-in).
+	HandlerTimeout          time.Duration     // max handler execution (0=off; handler runs in goroutine, 504 on expiry)
+	TLSHandshakeTimeout     time.Duration     // max TLS handshake (0=ReadHeader/ReadTimeout fallback)
+	MaxHeaderCount          int               // max header fields (0=off)
+	MaxRequestLineSize      int               // max request-line bytes (0=MaxHeaderBytes)
+	DisableH2C              bool              // disable h2c prior-knowledge
+	DisableKeepAlive        bool              // close connection after each response
+	NotFoundHandler         Handler           // custom 404 (runs inside global middleware)
+	MethodNotAllowedHandler Handler           // custom 405 (Allow header set first)
+	AllowedHosts            []string          // host allowlist, "*.example.com" wildcard (empty=all)
+	SecureByDefault         bool              // default security headers on every response
+	RequestHeadHandler      func(c Ctx) error // called after headers, before body read (H1); error rejects
 }
 
 func (cfg *Config) defaults() {
@@ -437,6 +452,13 @@ func (a *App) dispatch(c *ctx) {
 	}
 	a.inFlightReqs.Add(1)
 	defer a.inFlightReqs.Add(-1)
+	a.applySecureDefaults(c)
+	if !a.hostAllowed(c.host) {
+		if err := a.runGlobal(c, func(c Ctx) error { return Err(403, "host not allowed") }); err != nil {
+			a.fail(c, err)
+		}
+		return
+	}
 	if len(a.hooks.OnRequest) > 0 || len(a.hooks.OnResponse) > 0 {
 		start := time.Now()
 		for _, fn := range a.hooks.OnRequest {
@@ -455,14 +477,9 @@ func (a *App) dispatch(c *ctx) {
 			if c.method == "OPTIONS" {
 				// A CORS preflight must pass through global middleware (CORS
 				// itself, rate limits, ...) or browsers never see the headers.
-				if len(a.middleware) > 0 && c.Get("Origin") != "" && c.Get("Access-Control-Request-Method") != "" {
-					h := a.chain(func(c Ctx) error { c.Status(204); return nil }, nil)
-					if err := a.runHandler(c, h); err != nil {
-						a.fail(c, err)
-					}
-					return
+				if err := a.runGlobal(c, func(c Ctx) error { c.Status(204); return nil }); err != nil {
+					a.fail(c, err)
 				}
-				c.Status(204)
 				return
 			}
 			for _, fn := range a.hooks.OnMethodNotAllowed {
@@ -470,7 +487,13 @@ func (a *App) dispatch(c *ctx) {
 					return
 				}
 			}
-			a.fail(c, Err(405, "Method Not Allowed"))
+			h := a.cfg.MethodNotAllowedHandler
+			if h == nil {
+				h = func(c Ctx) error { return Err(405, "Method Not Allowed") }
+			}
+			if err := a.runGlobal(c, h); err != nil {
+				a.fail(c, err)
+			}
 			return
 		}
 		for _, fn := range a.hooks.OnNotFound {
@@ -478,7 +501,13 @@ func (a *App) dispatch(c *ctx) {
 				return
 			}
 		}
-		a.fail(c, Err(404, "Not Found"))
+		h := a.cfg.NotFoundHandler
+		if h == nil {
+			h = func(c Ctx) error { return Err(404, "Not Found") }
+		}
+		if err := a.runGlobal(c, h); err != nil {
+			a.fail(c, err)
+		}
 		return
 	}
 	c.params = params
@@ -504,7 +533,7 @@ func (a *App) dispatch(c *ctx) {
 			return
 		}
 	}
-	if err := a.runHandler(c, route.handler); err != nil {
+	if err := a.runWithHandlerTimeout(c, route.handler); err != nil {
 		a.fail(c, err)
 		return
 	}
@@ -529,7 +558,7 @@ func (a *App) dispatch(c *ctx) {
 }
 
 func (a *App) runHandler(c *ctx, h Handler) (err error) {
-	if len(a.hooks.OnPanic) == 0 {
+	if a.cfg.DisablePanicRecovery {
 		return h(c)
 	}
 	defer func() {
@@ -715,6 +744,7 @@ type ctx struct {
 	ext       map[string]any
 	authority string // CONNECT target
 	remoteIP  string
+	tlsState  *tls.ConnectionState
 
 	params    []param
 	paramBuf  [8]param
@@ -1060,9 +1090,17 @@ func (c *ctx) Cookie(name string) string {
 	return ""
 }
 
+func cookieEscape(v string) string {
+	r := strings.NewReplacer(";", "%3B", ",", "%2C", " ", "%20", "\r", "", "\n", "", "\x00", "", `"`, "%22")
+	return r.Replace(v)
+}
+
 // SetCookie sets a response cookie.
 func (c *ctx) SetCookie(name, value string, maxAge int) {
-	v := fmt.Sprintf("%s=%s; Path=/; HttpOnly; SameSite=Lax", name, value)
+	if !validHeaderName(name) {
+		return
+	}
+	v := fmt.Sprintf("%s=%s; Path=/; HttpOnly; SameSite=Lax", name, cookieEscape(value))
 	if maxAge != 0 {
 		v += fmt.Sprintf("; Max-Age=%d", maxAge)
 	}
@@ -1129,8 +1167,28 @@ func (c *ctx) Status(code int) Ctx { c.status = code; return c }
 // StatusCode returns the current response status.
 func (c *ctx) StatusCode() int { return c.status }
 
-// Set sets a response header.
+// validHeaderField rejects CR/LF/NUL and invalid name chars (injection).
+func validHeaderName(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if c <= 32 || c >= 127 || strings.IndexByte(`()<>@,;:\"[]?={}`, c) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+func validHeaderValue(v string) bool {
+	return !strings.ContainsAny(v, "\r\n\x00")
+}
+
+// Set sets a response header. Invalid name/value (CR/LF/NUL) dropped.
 func (c *ctx) Set(key, value string) Ctx {
+	if !validHeaderName(key) || !validHeaderValue(value) {
+		return c
+	}
 	if key == "Content-Type" {
 		c.contentType = value
 		return c
@@ -1139,8 +1197,11 @@ func (c *ctx) Set(key, value string) Ctx {
 	return c
 }
 
-// Append appends a response header value.
+// Append appends a response header value. Invalid dropped.
 func (c *ctx) Append(key, value string) Ctx {
+	if !validHeaderName(key) || !validHeaderValue(value) {
+		return c
+	}
 	k := canonicalHeaderKey(key)
 	c.respHeader[k] = append(c.respHeader[k], value)
 	return c
@@ -1329,7 +1390,7 @@ func (a *App) HandleDatagram(h func(remote string, data []byte, send func([]byte
 	return a
 }
 
-// ---- Exported helpers for the middlewares subpackage ----
+// ---- Exported helpers for the mw subpackage ----
 
 func (c *ctx) SetPath(p string)         { c.path = p }
 func (c *ctx) SetMethod(m string)       { c.method = m }
@@ -1363,13 +1424,13 @@ func isSkipHandler(h Handler) bool {
 	return ok
 }
 
-// Hardener hook: middlewares package registers hardened-mode setup
-// so Config{Hardened:true} works when middlewares is imported.
+// Hardener hook: mw package registers hardened-mode setup
+// so Config{Hardened:true} works when mw is imported.
 var hardenerFn func(a *App, secret string)
 
 func RegisterHardener(fn func(a *App, secret string)) { hardenerFn = fn }
 
-// RandomToken returns a random hex token (used by middlewares).
+// RandomToken returns a random hex token (used by mw).
 func RandomToken() string { return randomToken() }
 
 // SkipAuth marks this route public (auth skipped in hardened mode).

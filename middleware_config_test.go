@@ -99,7 +99,7 @@ func TestCoreMiddlewareSkipEnabledAndHeaders(t *testing.T) {
 		app5.RequestLogger(RequestLoggerEnabled(false)))
 	app5.Get("/", func(c Ctx) error { return c.SendString("ok") })
 	if resp := app5.Test(coreGet("/", nil)); resp.Status != 200 {
-		t.Fatalf("core disabled middlewares: %d", resp.Status)
+		t.Fatalf("core disabled mw: %d", resp.Status)
 	}
 	// Sessions options + disabled (no cookie when disabled).
 	app6 := New()

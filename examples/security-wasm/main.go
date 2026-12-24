@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 )
 
 //go:embed static/index.html static/app.js
@@ -86,19 +86,19 @@ func newSecurityApp() (*vayu.App, []byte) {
 		log.Fatalf("build static manifest: %v", err)
 	}
 
-	ipRep := middlewares.NewIPReputationStore(5, 10*time.Minute)
+	ipRep := mw.NewIPReputationStore(5, 10*time.Minute)
 
 	app.Use(
-		middlewares.Recover(),
-		middlewares.RequestID(),
-		middlewares.CorrelationID(),
+		mw.Recover(),
+		mw.RequestID(),
+		mw.CorrelationID(),
 		app.RequestLogger(vayu.RequestLoggerFormat("stdout"), vayu.RequestLoggerTimeFormat(time.DateTime)),
-		middlewares.Timeout(5*time.Second),
-		middlewares.LoadShed(middlewares.LoadShedMaxInFlight(2000)),
-		middlewares.IPReputation(ipRep),
-		middlewares.EarlyData(),
-		middlewares.Decompress(middlewares.DecompressMaxBytes(2<<20)),
-		middlewares.SecurityHeaders(middlewares.SecurityHeadersConfig{
+		mw.Timeout(5*time.Second),
+		mw.LoadShed(mw.LoadShedMaxInFlight(2000)),
+		mw.IPReputation(ipRep),
+		mw.EarlyData(),
+		mw.Decompress(mw.DecompressMaxBytes(2<<20)),
+		mw.SecurityHeaders(mw.SecurityHeadersConfig{
 			CSP: manifest.CSP,
 		}),
 		vayu.WasmSecurity(vayu.WasmSecurityConfig{
@@ -167,12 +167,12 @@ func newSecurityApp() (*vayu.App, []byte) {
 	})
 
 	app.Route("POST", "/webhooks/stripe").
-		Use(middlewares.WebhookVerify("whsec_demo"), middlewares.ReplayGuard()).
+		Use(mw.WebhookVerify("whsec_demo"), mw.ReplayGuard()).
 		Then(func(c vayu.Ctx) error {
 			return c.JSON(vayu.Map{"received": true})
 		})
 
-	middlewares.MountPprof(app)
+	mw.MountPprof(app)
 	return app, wasmBytes
 }
 
@@ -275,7 +275,7 @@ func buildPolicyWasm() []byte {
 		// s = (s ^ (s >> 13)) * 0xc2b2ae35
 		b.Write([]byte{0x20, 0x05})
 		emitI32Const(b, 13)
-		b.Write([]byte{0x76, 0x73}) // shr_u, xor
+		b.Write([]byte{0x76, 0x73})  // shr_u, xor
 		emitI32Const(b, -0x3d4d51cb) // 0xc2b2ae35
 		b.Write([]byte{0x6c, 0x22, 0x05})
 		// s = s ^ (s >> 16)

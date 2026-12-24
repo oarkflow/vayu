@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/oarkflow/authz v0.0.9
 	github.com/oarkflow/vayu v0.0.0
-	github.com/oarkflow/vayu/middlewares/authz v0.0.0
+	github.com/oarkflow/vayu/mw/authz v0.0.0
 )
 
 require (
@@ -15,5 +15,5 @@ require (
 
 replace (
 	github.com/oarkflow/vayu => ../..
-	github.com/oarkflow/vayu/middlewares/authz => ../../middlewares/authz
+	github.com/oarkflow/vayu/mw/authz => ../../mw/authz
 )

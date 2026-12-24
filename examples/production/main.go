@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 )
 
 func main() {
@@ -23,12 +23,12 @@ func main() {
 		IdleTimeout:  60 * time.Second,
 		AltSvc:       `h3=":8443"; ma=86400`,
 	})
-	app.Use(middlewares.Logger(), middlewares.Recover(), middlewares.RequestID(), middlewares.SecureHeaders())
+	app.Use(mw.Logger(), mw.Recover(), mw.RequestID(), mw.SecureHeaders())
 	app.Get("/", func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{"status": "ok", "protocol": c.Protocol()})
 	})
 	app.Health("/healthz")
-	app.MountAdminWithAuth("/admin", middlewares.AuthBearer(os.Getenv("ADMIN_TOKEN")))
+	app.MountAdminWithAuth("/admin", mw.AuthBearer(os.Getenv("ADMIN_TOKEN")))
 
 	if err := app.StartHTTP3(":8443", "cert.pem", "key.pem"); err != nil {
 		log.Printf("http3 disabled: %v", err)

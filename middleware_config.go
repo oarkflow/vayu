@@ -3,8 +3,8 @@ package vayu
 import "time"
 
 // MiddlewareBaseConfig is shared by every core-hosted middleware config:
-// Skip predicate, ErrorHandler, Enabled toggle. The middlewares package
-// has the same shape (middlewares.BaseConfig) for its middlewares.
+// Skip predicate, ErrorHandler, Enabled toggle. The mw package
+// has the same shape (mw.BaseConfig) for its mw.
 type MiddlewareBaseConfig struct {
 	Skip         func(c Ctx) bool
 	ErrorHandler func(c Ctx, err error) error

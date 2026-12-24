@@ -35,7 +35,7 @@ func (fn AuthorizerFunc) Authorize(req AuthzRequest) (bool, error) {
 }
 
 // RoleChecker is implemented by lightweight role-permission stores (such as
-// middlewares/rbac.RBAC) that evaluate Can(role, perm).
+// mw/rbac.RBAC) that evaluate Can(role, perm).
 type RoleChecker interface {
 	Can(role, perm string) bool
 }

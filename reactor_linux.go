@@ -248,6 +248,17 @@ func (r *reactor) onReadable(ec *epollConn) {
 			r.tryDispatch(ec)
 			return
 		}
+		// h2c prior-knowledge: hand connection to custom H2 server.
+		if len(ec.buf) >= 3 && string(ec.buf[:3]) == "PRI" && r.app.cfg.Protocols&HTTP2 != 0 && !r.app.cfg.DisableH2C {
+			buf := append([]byte{}, ec.buf...)
+			_ = syscall.EpollCtl(r.epfd, syscall.EPOLL_CTL_DEL, ec.fd, nil)
+			r.mu.Lock()
+			delete(r.conns, ec.fd)
+			r.mu.Unlock()
+			_ = syscall.SetNonblock(ec.fd, false)
+			go r.app.serveHTTP2Custom(&bufferedConn{Conn: ec.conn, buf: buf})
+			return
+		}
 		// Complete request? Dispatch without an extra EAGAIN read.
 		if r.tryDispatch(ec) {
 			return

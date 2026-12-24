@@ -161,9 +161,9 @@ func (d *WebhookDispatcher) deliver(ev WebhookEvent) {
 	for attempt := 1; attempt <= d.cfg.MaxRetries+1; attempt++ {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		hdrs := map[string][]string{
-			"Content-Type":      {"application/json"},
-			"X-Webhook-ID":      {ev.ID},
-			"X-Webhook-Event":   {ev.Event},
+			"Content-Type":        {"application/json"},
+			"X-Webhook-ID":        {ev.ID},
+			"X-Webhook-Event":     {ev.Event},
 			"X-Webhook-Timestamp": {ts},
 		}
 		if ev.Secret != "" {

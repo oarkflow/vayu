@@ -31,7 +31,7 @@ All limits marked (H) are off by default and enabled together by
 | HTTP/3 0-RTT | only GET/HEAD/OPTIONS/QUERY served from early data; others get 425 (replay defense) | `http3_early.go` |
 | HTTP/2 resets | client RST_STREAM and server-sent RST_STREAM (MadeYouReset) budgets | `http2.go` |
 | Admin surfaces | `MountStats`, `/_vayu/*`, `/admin` loopback only; `...WithAuth` variants for remote | `ops.go`, `compliance.go` |
-| Observability | route labels are matched patterns only; log paths stripped of control characters | `observability.go`, `middlewares/logger` |
+| Observability | route labels are matched patterns only; log paths stripped of control characters | `observability.go`, `mw/logger` |
 | Static files | dotfiles denied, path cleaned, single Range only | `fileserve.go` |
 
 ## Known attacker-relevant behaviors

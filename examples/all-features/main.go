@@ -11,8 +11,8 @@ import (
 	oa "github.com/oarkflow/authz"
 	"github.com/oarkflow/authz/pkg/stores"
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
-	mwauthz "github.com/oarkflow/vayu/middlewares/authz"
+	"github.com/oarkflow/vayu/mw"
+	mwauthz "github.com/oarkflow/vayu/mw/authz"
 )
 
 type CreateUser struct {
@@ -29,8 +29,8 @@ func main() {
 	app := vayu.New(vayu.Config{AppName: "all-features"})
 
 	// Security + observability middleware
-	app.Use(middlewares.SecurityHeaders(middlewares.SecurityHeadersConfig{}))
-	app.Use(middlewares.BotGuard())
+	app.Use(mw.SecurityHeaders(mw.SecurityHeadersConfig{}))
+	app.Use(mw.BotGuard())
 	app.Use(app.PrometheusMiddleware())
 	app.Use(app.SpanTracingMiddleware())
 	app.Use(app.RequestLogger())
@@ -40,7 +40,7 @@ func main() {
 		Store: vayu.MemorySessionStore(), Secret: "demo-secret", Rolling: true,
 	}))
 
-	keys := middlewares.NewAPIKeyStore()
+	keys := mw.NewAPIKeyStore()
 	fmt.Println("demo API key:", keys.Create("demo"))
 
 	authzEngine := oa.NewEngine(
@@ -68,7 +68,7 @@ func main() {
 	vayu.PostT(app, "/users", func(c vayu.Ctx, req CreateUser) (User, error) {
 		return User{ID: 1, Name: req.Name, Email: req.Email}, nil
 	})
-	app.Route("GET", "/admin").Use(middlewares.APIKeyAuth(keys)).Then(func(c vayu.Ctx) error {
+	app.Route("GET", "/admin").Use(mw.APIKeyAuth(keys)).Then(func(c vayu.Ctx) error {
 		return c.JSONMap(vayu.Map{"owner": c.Locals("api_owner")})
 	})
 	app.Get("/boom", func(c vayu.Ctx) error {
@@ -93,7 +93,7 @@ func main() {
 		return "world", nil
 	})
 	app.MountGraphQL("/graphql")
-	middlewares.Flags(app).Set("new-ui", 50)
+	mw.Flags(app).Set("new-ui", 50)
 	app.Room("lobby").Join("demo", func(data any) { fmt.Println("room:", data) })
 
 	// Discovery / ops
@@ -101,8 +101,8 @@ func main() {
 	app.MountMCP("/mcp")
 	app.MountPrometheus("/metrics")
 	app.MountHealth()
-	middlewares.MountSecurityTxt(app, "mailto:security@example.com")
-	middlewares.MountOIDCDiscovery(app, "http://localhost:3000")
+	mw.MountSecurityTxt(app, "mailto:security@example.com")
+	mw.MountOIDCDiscovery(app, "http://localhost:3000")
 	app.Get("/sdk.ts", func(c vayu.Ctx) error {
 		return c.SendString(app.GenerateTypeScriptSDK("http://localhost:3000"))
 	})
@@ -114,7 +114,7 @@ func main() {
 		c.SetEncryptedCookie("prefs", "dark-mode", "demo-secret", vayu.CookieOptions{HTTPOnly: true})
 		return c.JSONMap(vayu.Map{"count": count + 1, "new": sess.IsNew()})
 	})
-	app.Get("/sbom", func(c vayu.Ctx) error { return c.JSON(middlewares.SBOM(app)) })
+	app.Get("/sbom", func(c vayu.Ctx) error { return c.JSON(mw.SBOM(app)) })
 
 	_ = time.Now
 	log.Fatal(app.Listen(":3000"))

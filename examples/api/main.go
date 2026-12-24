@@ -5,12 +5,12 @@ import (
 	"log"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 )
 
 func main() {
 	app := vayu.New(vayu.Config{AppName: "api-example"})
-	app.Use(middlewares.Logger(), middlewares.Recover(), middlewares.CORS(), middlewares.RequestID())
+	app.Use(mw.Logger(), mw.Recover(), mw.CORS(), mw.RequestID())
 
 	app.Get("/", func(c vayu.Ctx) error { return c.SendString("Hello, Vayu!") })
 	app.Health("/healthz")
@@ -44,7 +44,7 @@ func main() {
 	})
 	// Pipeline route with auth.
 	app.Route("DELETE", "/api/v1/users/:id").
-		Use(middlewares.AuthBearer("secret-token")).
+		Use(mw.AuthBearer("secret-token")).
 		Then(func(c vayu.Ctx) error { return c.NoContent() })
 
 	app.MountOpenAPI("/openapi.json", "API Example", "1.0.0")

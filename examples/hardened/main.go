@@ -1,8 +1,9 @@
 // Performance profile vs hardened profile.
 //
 // Run: go run ./examples/hardened            (lean, no defensive limits)
-//      go run ./examples/hardened -hardened  (all network limits on)
-//      go run ./examples/hardened -hardened -no-conn-cap
+//
+//	go run ./examples/hardened -hardened  (all network limits on)
+//	go run ./examples/hardened -hardened -no-conn-cap
 //
 // Metrics are opt-in too: with -metrics the server exposes /metrics, without it
 // the event counters cost nothing.

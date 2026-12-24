@@ -10,7 +10,7 @@ import (
 
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/json"
-	"github.com/oarkflow/vayu/middlewares/webhook"
+	"github.com/oarkflow/vayu/mw/webhook"
 )
 
 func TestEnterpriseAuthSecurityAndMiddlewares(t *testing.T) {

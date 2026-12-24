@@ -94,6 +94,7 @@ type trieNode struct {
 	static   map[string]*trieNode
 	param    *trieNode
 	paramKey string
+	paramOpt bool
 	constr   string
 	re       *regexp.Regexp
 	wild     *trieNode
@@ -184,8 +185,19 @@ func parseSegment(seg string) (kind, name, constr string) {
 	}
 	if strings.HasPrefix(seg, ":") {
 		rest := seg[1:]
+		opt := strings.HasSuffix(rest, "?")
+		if opt {
+			rest = strings.TrimSuffix(rest, "?")
+		}
 		if i := strings.Index(rest, "<"); i >= 0 && strings.HasSuffix(rest, ">") {
-			return "param", rest[:i], rest[i+1 : len(rest)-1]
+			name := rest[:i]
+			if opt {
+				name += "?"
+			}
+			return "param", name, rest[i+1 : len(rest)-1]
+		}
+		if opt {
+			rest += "?"
 		}
 		return "param", rest, ""
 	}
@@ -231,11 +243,10 @@ func (r *router) add(route *Route) {
 		case "param":
 			if node.param == nil {
 				node.param = &trieNode{}
-				node.paramKey = name
+				node.paramKey = strings.TrimSuffix(name, "?")
+				node.paramOpt = strings.HasSuffix(name, "?")
 				node.constr = constr
-				if strings.HasPrefix(constr, "regex:") {
-					node.re = regexp.MustCompile("^(?:" + constr[6:] + ")$")
-				}
+				node.re = compileConstraint(constr)
 			}
 			node = node.param
 		case "wild":
@@ -262,6 +273,39 @@ func normPath(p string, strict bool) string {
 	return p
 }
 
+var knownConstraints = map[string]bool{
+	"": true, "int": true, "uint": true, "uuid": true,
+	"alpha": true, "slug": true, "alphanum": true, "float": true,
+}
+
+// compileConstraint validates at registration; unknown -> panic.
+// Bare regex like <[0-9]+> and <regex:...> both supported.
+func compileConstraint(constr string) *regexp.Regexp {
+	if knownConstraints[constr] {
+		return nil
+	}
+	pat := constr
+	if len(pat) > 6 && pat[:6] == "regex:" {
+		pat = pat[6:]
+	} else if isBareWord(pat) {
+		panic("vayu: unknown route constraint <" + constr + ">")
+	}
+	re, err := regexp.Compile("^(?:" + pat + ")$")
+	if err != nil {
+		panic("vayu: invalid route constraint <" + constr + ">: " + err.Error())
+	}
+	return re
+}
+func isBareWord(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return s != ""
+}
+
 func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 	switch constr {
 	case "":
@@ -269,8 +313,32 @@ func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 	case "int":
 		_, err := strconv.ParseInt(v, 10, 64)
 		return err == nil
+	case "uint":
+		if v == "" {
+			return false
+		}
+		for i := 0; i < len(v); i++ {
+			if v[i] < '0' || v[i] > '9' {
+				return false
+			}
+		}
+		_, err := strconv.ParseUint(v, 10, 64)
+		return err == nil
 	case "uuid":
-		return len(v) == 36 && v[8] == '-' && v[13] == '-' && v[18] == '-' && v[23] == '-'
+		if len(v) != 36 {
+			return false
+		}
+		for i := 0; i < 36; i++ {
+			c := v[i]
+			if i == 8 || i == 13 || i == 18 || i == 23 {
+				if c != '-' {
+					return false
+				}
+			} else if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
 	case "alpha":
 		for _, ch := range v {
 			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z') {
@@ -278,6 +346,16 @@ func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 			}
 		}
 		return v != ""
+	case "alphanum":
+		for _, ch := range v {
+			if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9') {
+				return false
+			}
+		}
+		return v != ""
+	case "float":
+		_, err := strconv.ParseFloat(v, 64)
+		return err == nil
 	case "slug":
 		for _, ch := range v {
 			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
@@ -289,7 +367,7 @@ func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 		if re != nil {
 			return re.MatchString(v)
 		}
-		return true
+		return false
 	}
 }
 
@@ -369,6 +447,10 @@ func matchNode(n *trieNode, segs []string, i int, params *[]param) *trieNode {
 	if i == len(segs) {
 		if len(n.routes) > 0 {
 			return n
+		}
+		if n.param != nil && n.paramOpt && len(n.param.routes) > 0 {
+			*params = append(*params, param{n.paramKey, ""})
+			return n.param
 		}
 		if n.wild != nil && len(n.wild.routes) > 0 {
 			*params = append(*params, param{n.wildKey, ""})

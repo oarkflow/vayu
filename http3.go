@@ -1290,7 +1290,9 @@ func (c *quicConnState) respondH3(ctx *ctx, st *h3Stream) {
 			continue
 		}
 		for _, v := range vs {
-			respHeaders = append(respHeaders, [2]string{lk, v})
+			if validHeaderName(lk) && validHeaderValue(v) {
+				respHeaders = append(respHeaders, [2]string{lk, v})
+			}
 		}
 	}
 	if !hasCT && ctx.respLen() > 0 {

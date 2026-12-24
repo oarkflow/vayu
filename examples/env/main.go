@@ -6,7 +6,7 @@ import (
 	"log"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 
 	_ "github.com/oarkflow/vayu/examples/env/config" // config/app.go, database.go, cache.go, ...
 )
@@ -15,9 +15,9 @@ func main() {
 	app := vayu.New(vayu.Config{
 		EnvFile: ".env", EnvReload: true,
 	})
-	// Middleware defaults from config/middlewares.go + .env;
+	// Middleware defaults from config/mw.go + .env;
 	// call-site options would override the tree.
-	mw := middlewares.Configure(app)
+	mw := mw.Configure(app)
 	app.Use(mw.RequestID(), mw.Logger(), mw.Recover(), mw.ResponseTime())
 
 	app.Get("/", func(c vayu.Ctx) error {

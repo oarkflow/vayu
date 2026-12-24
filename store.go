@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oarkflow/vayu/stores"
@@ -124,6 +125,7 @@ func (cfg SessionConfig) skipped(c Ctx) bool {
 // Session is a rich session object.
 type Session struct {
 	ID      string
+	created time.Time
 	data    map[string]any
 	flash   map[string]any
 	store   Store
@@ -190,8 +192,30 @@ func (s *Session) save() {
 	if s.cfg.IdleTTL > 0 {
 		ttl = s.cfg.IdleTTL
 	}
-	payload := sessionPayload{Data: s.data, Flash: s.flash, Seen: time.Now()}
+	created := s.created
+	if created.IsZero() {
+		created = time.Now()
+		s.created = created
+	}
+	// Absolute TTL: never extend beyond created+TTL.
+	if remain := time.Until(created.Add(s.cfg.TTL)); remain < ttl {
+		ttl = remain
+	}
+	if ttl <= 0 {
+		s.store.Delete("sess:" + s.ID)
+		return
+	}
+	payload := sessionPayload{Data: s.data, Flash: s.flash, Created: created, Seen: time.Now()}
 	StoreSetJSON(s.store, "sess:"+s.ID, payload, ttl)
+}
+
+var sessionLocks sync.Map // id -> *sync.Mutex
+
+func lockSession(id string) func() {
+	mu, _ := sessionLocks.LoadOrStore(id, &sync.Mutex{})
+	m := mu.(*sync.Mutex)
+	m.Lock()
+	return m.Unlock
 }
 
 // Sessions middleware: loads/creates session, saves after handler,
@@ -232,21 +256,29 @@ func (a *App) Sessions(cfg SessionConfig, opts ...SessionOption) Middleware {
 			if id != "" {
 				var payload sessionPayload
 				if StoreGetJSON(store, "sess:"+id, &payload) {
-					sess.ID = id
-					sess.data = payload.Data
-					sess.flash = payload.Flash
-					if sess.data == nil {
-						sess.data = map[string]any{}
+					if !payload.Created.IsZero() && time.Since(payload.Created) > cfg.TTL {
+						store.Delete("sess:" + id)
+					} else {
+						sess.ID = id
+						sess.created = payload.Created
+						sess.data = payload.Data
+						sess.flash = payload.Flash
+						if sess.data == nil {
+							sess.data = map[string]any{}
+						}
 					}
 				}
 			}
 			if sess.ID == "" {
 				sess.ID = randomToken()
+				sess.created = time.Now()
 				sess.isNew = true
 				sess.dirty = true
 			}
 			cc.session = sess
+			unlock := lockSession(sess.ID)
 			err := next(c)
+			unlock()
 			sess.save()
 			opts := CookieOptions{
 				HTTPOnly: true, Secure: cfg.Secure, SameSite: cfg.SameSite,

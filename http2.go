@@ -2,6 +2,7 @@ package vayu
 
 import (
 	"bufio"
+	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
@@ -331,12 +332,13 @@ type h2Conn struct {
 	guard   *h2FloodGuard // per-connection abuse budgets
 	tripped atomic.Bool   // guard fired: stop serving this connection
 
-	app  *App
-	conn net.Conn
-	br   *bufio.Reader
-	bw   *bufio.Writer
-	mu   sync.Mutex // serializes frame writes
-	dec  *hpackDecoder
+	app      *App
+	conn     net.Conn
+	tlsState *tls.ConnectionState
+	br       *bufio.Reader
+	bw       *bufio.Writer
+	mu       sync.Mutex // serializes frame writes
+	dec      *hpackDecoder
 
 	condMu              sync.Mutex
 	cond                *sync.Cond
@@ -452,6 +454,10 @@ func (a *App) serveHTTP2Custom(conn net.Conn) {
 		clientMaxFrame:      h2AdvertisedMaxFrame,
 		streams:             map[uint32]*h2Stream{},
 		connRecvWin:         h2AdvertisedWindow,
+	}
+	if tc, ok := conn.(*tls.Conn); ok {
+		st := tc.ConnectionState()
+		h.tlsState = &st
 	}
 	h.cond = sync.NewCond(&h.condMu)
 	defer func() {
@@ -1108,6 +1114,9 @@ func (h *h2Conn) dispatch(st *h2Stream) {
 	c := getCtx(h.app)
 	defer putCtx(c)
 	c.protocol = "http2"
+	if h.tlsState != nil {
+		c.tlsState = h.tlsState
+	}
 	c.body = st.body
 	if len(st.trailers) > 0 && !st.streamed {
 		c.reqTrailers = map[string][]string{}
@@ -1189,7 +1198,9 @@ func (h *h2Conn) dispatch(st *h2Stream) {
 			continue // framing is ours; a stale length would corrupt the stream
 		}
 		for _, v := range vs {
-			respHeaders = append(respHeaders, [2]string{lk, v})
+			if validHeaderName(lk) && validHeaderValue(v) {
+				respHeaders = append(respHeaders, [2]string{lk, v})
+			}
 		}
 	}
 	hasTrailers := len(c.trailers) > 0 && len(body) >= 0 && status != 204 && status != 304
@@ -1274,3 +1285,17 @@ type peekConn struct {
 }
 
 func (p *peekConn) Read(b []byte) (int, error) { return p.r.Read(b) }
+
+type bufferedConn struct {
+	net.Conn
+	buf []byte
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	if len(b.buf) > 0 {
+		n := copy(p, b.buf)
+		b.buf = b.buf[n:]
+		return n, nil
+	}
+	return b.Conn.Read(p)
+}

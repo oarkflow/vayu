@@ -15,9 +15,9 @@ import (
 	"github.com/oarkflow/authz/pkg/stores"
 	oarktpl "github.com/oarkflow/template"
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
-	mwauthz "github.com/oarkflow/vayu/middlewares/authz"
-	"github.com/oarkflow/vayu/middlewares/rbac"
+	"github.com/oarkflow/vayu/mw"
+	mwauthz "github.com/oarkflow/vayu/mw/authz"
+	"github.com/oarkflow/vayu/mw/rbac"
 )
 
 type LoginReq struct {
@@ -67,15 +67,15 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 	)
 
 	app := vayu.New(vayu.Config{
-		AppName:               "vayu-enterprise",
-		MaxConns:              10000,
-		MaxInFlight:           4000,
-		MaxGoroutines:         8000,
-		MaxHeapBytes:          1 << 30,
-		ReadTimeout:           10 * time.Second,
-		WriteTimeout:          20 * time.Second,
-		IdleTimeout:           60 * time.Second,
-		ShutdownGrace:         15 * time.Second,
+		AppName:        "vayu-enterprise",
+		MaxConns:       10000,
+		MaxInFlight:    4000,
+		MaxGoroutines:  8000,
+		MaxHeapBytes:   1 << 30,
+		ReadTimeout:    10 * time.Second,
+		WriteTimeout:   20 * time.Second,
+		IdleTimeout:    60 * time.Second,
+		ShutdownGrace:  15 * time.Second,
 		MaxHeaderBytes: 64 << 10,
 		MaxBodyBytes:   4 << 20,
 	}).UseLogger(logger).SetErrorOptions(vayu.ErrorOptions{
@@ -122,12 +122,12 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 	})
 	app.SetAuthorizer(mwauthz.New(authzEngine, mwauthz.WithDefaultTenant("acme")))
 
-	apiKeys := middlewares.NewAPIKeyStore()
+	apiKeys := mw.NewAPIKeyStore()
 	serviceAPIKey := apiKeys.Create("service-worker")
 
-	lockout := middlewares.NewLockout(3, time.Minute, 5*time.Minute)
-	blacklist := middlewares.NewTokenBlacklist()
-	ipRep := middlewares.NewIPReputationStore(10, 15*time.Minute)
+	lockout := mw.NewLockout(3, time.Minute, 5*time.Minute)
+	blacklist := mw.NewTokenBlacklist()
+	ipRep := mw.NewIPReputationStore(10, 15*time.Minute)
 
 	// Outbound webhook dispatcher drained automatically on Shutdown
 	webhooks := vayu.NewWebhookDispatcher(vayu.WebhookDispatcherConfig{
@@ -160,21 +160,21 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 
 	// Global security, observability & resilience stack
 	app.Use(
-		middlewares.Recover(),
-		middlewares.RequestID(),
-		middlewares.CorrelationID(),
+		mw.Recover(),
+		mw.RequestID(),
+		mw.CorrelationID(),
 		app.RequestLogger(vayu.RequestLoggerFormat("stdout"), vayu.RequestLoggerTimeFormat(time.DateTime)),
-		middlewares.Timeout(5*time.Second),
-		middlewares.LoadShed(middlewares.LoadShedMaxInFlight(4000)),
-		middlewares.SlidingWindowLimit(500, time.Minute),
-		middlewares.IPReputation(ipRep),
-		middlewares.EarlyData(),
-		middlewares.FetchMetadata(),
-		middlewares.CORS(),
-		middlewares.SecurityHeaders(middlewares.SecurityHeadersConfig{}),
-		middlewares.Decompress(middlewares.DecompressMaxBytes(4<<20)),
-		middlewares.Compress(),
-		middlewares.SlowLog(500*time.Millisecond, func(method, path string, dur time.Duration) {
+		mw.Timeout(5*time.Second),
+		mw.LoadShed(mw.LoadShedMaxInFlight(4000)),
+		mw.SlidingWindowLimit(500, time.Minute),
+		mw.IPReputation(ipRep),
+		mw.EarlyData(),
+		mw.FetchMetadata(),
+		mw.CORS(),
+		mw.SecurityHeaders(mw.SecurityHeadersConfig{}),
+		mw.Decompress(mw.DecompressMaxBytes(4<<20)),
+		mw.Compress(),
+		mw.SlowLog(500*time.Millisecond, func(method, path string, dur time.Duration) {
 			app.ActiveLogger().Warn("slow request", vayu.Map{"method": method, "path": path, "dur": dur.String()})
 		}),
 	)
@@ -183,9 +183,9 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 	app.Health("/healthz")
 	app.MountMetrics("/metrics")
 	app.MountOpenAPI("/openapi.json", "Vayu Enterprise API", "1.0.0")
-	middlewares.MountSecurityTxt(app, "security@example.com")
-	middlewares.MountOIDCDiscovery(app, "https://auth.example.com")
-	middlewares.MountPprof(app)
+	mw.MountSecurityTxt(app, "security@example.com")
+	mw.MountOIDCDiscovery(app, "https://auth.example.com")
+	mw.MountPprof(app)
 
 	// Auth endpoints: Login with brute-force lockout + JWT issuance, Logout with token revocation
 	vayu.HandlePost(app, "/auth/login", func(c vayu.Ctx, req LoginReq) (LoginRes, error) {
@@ -197,7 +197,7 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 			return LoginRes{}, vayu.NewError("unauthorized", "invalid credentials")
 		}
 		lockout.Success(req.Username)
-		tok, err := middlewares.JWTSign(jwtSecret, vayu.Map{
+		tok, err := mw.JWTSign(jwtSecret, vayu.Map{
 			"sub":  req.Username,
 			"role": "admin",
 		}, time.Hour)
@@ -218,7 +218,7 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 	}
 
 	app.Route("POST", "/auth/logout").
-		Use(rejectRevoked, middlewares.JWTAuth(jwtSecret)).
+		Use(rejectRevoked, mw.JWTAuth(jwtSecret)).
 		Then(func(c vayu.Ctx) error {
 			auth := c.Get("Authorization")
 			if len(auth) > 7 {
@@ -240,10 +240,10 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 
 	// Protected API v1 group: JWT + Blacklist + Role extraction + Tenant + RequestHash + Conditional ETag
 	api := app.Group("/api/v1",
-		rejectRevoked, middlewares.JWTAuth(jwtSecret), extractRole,
-		middlewares.Tenant(middlewares.TenantRequired(true)),
-		middlewares.RequestHash(true),
-		middlewares.Conditional(),
+		rejectRevoked, mw.JWTAuth(jwtSecret), extractRole,
+		mw.Tenant(mw.TenantRequired(true)),
+		mw.RequestHash(true),
+		mw.Conditional(),
 	)
 	api.Get("/invoices", rbac.RequirePermission(nil, "invoices:read")(func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{
@@ -253,11 +253,11 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 	}))
 	app.Route("POST", "/api/v1/invoices").
 		Use(
-			rejectRevoked, middlewares.JWTAuth(jwtSecret), extractRole,
-			middlewares.Tenant(middlewares.TenantRequired(true)),
+			rejectRevoked, mw.JWTAuth(jwtSecret), extractRole,
+			mw.Tenant(mw.TenantRequired(true)),
 			rbac.RequirePermission(nil, "invoices:write"),
-			middlewares.RequestDedup(30*time.Second),
-			middlewares.Policy(func(c vayu.Ctx) (bool, string) {
+			mw.RequestDedup(30*time.Second),
+			mw.Policy(func(c vayu.Ctx) (bool, string) {
 				return c.Locals("tenant") != "blocked-tenant", "tenant suspended by policy"
 			}),
 		).
@@ -279,14 +279,14 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 
 	// Service-to-service endpoint protected by API Key
 	app.Route("GET", "/internal/status").
-		Use(middlewares.APIKeyAuth(apiKeys)).
+		Use(mw.APIKeyAuth(apiKeys)).
 		Then(func(c vayu.Ctx) error {
 			return c.JSON(vayu.Map{"service": c.Locals("api_owner"), "status": "healthy"})
 		})
 
 	// Inbound webhook protected by HMAC-SHA256 + ReplayGuard
 	app.Route("POST", "/webhooks/events").
-		Use(middlewares.WebhookVerify("whsec_enterprise"), middlewares.ReplayGuard()).
+		Use(mw.WebhookVerify("whsec_enterprise"), mw.ReplayGuard()).
 		Then(func(c vayu.Ctx) error {
 			return c.JSON(vayu.Map{"accepted": true})
 		})

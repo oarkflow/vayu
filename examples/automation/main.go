@@ -23,8 +23,8 @@ import (
 	oarktpl "github.com/oarkflow/template"
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/json"
-	"github.com/oarkflow/vayu/middlewares/logger"
-	mwrecover "github.com/oarkflow/vayu/middlewares/recover"
+	"github.com/oarkflow/vayu/mw/logger"
+	mwrecover "github.com/oarkflow/vayu/mw/recover"
 )
 
 //go:embed workflows/*.bcl

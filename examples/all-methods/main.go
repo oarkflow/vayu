@@ -5,12 +5,12 @@ import (
 	"log"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 )
 
 func main() {
 	app := vayu.New()
-	app.Use(middlewares.Logger(), middlewares.Recover())
+	app.Use(mw.Logger(), mw.Recover())
 
 	echo := func(c vayu.Ctx) error {
 		return c.JSON(vayu.Map{"method": c.Method(), "path": c.Path(),

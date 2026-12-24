@@ -693,7 +693,7 @@ nothing. v7.0.0 implements P0+P1+P2:
 
 Honest remaining limits (unchanged from v6.x unless noted):
 root package still contains most adapters (kernel/codecs/stores/
-middlewares/json are extracted; a full physical split of every
+mw/json are extracted; a full physical split of every
 adapter into subpackages would break the public API further and
 is not claimed), H3 early dispatch, CoAP DTLS plugin-only,
 io_uring multishot + external H3 interop need real hardware,

@@ -23,12 +23,15 @@ status/body and exits nonzero. These are smoke checks, not exhaustive tests.
 | `env` | `http://127.0.0.1:3000` | configured greeting, rendered template and config endpoint; env file reload is manual |
 | `dtls-cert` | `udp://127.0.0.1:5685` | CoAP over DTLS 1.2 with a certificate; `test.sh` verifies with OpenSSL |
 | `webtransport` | `https://127.0.0.1:4433/wt` | WebTransport echo (streams + datagrams); needs `cert.pem`/`key.pem`; browser client in `main.go` |
+| `gap-fixes` | `http://127.0.0.1:8087` | optional params, route constraints, custom 404/405 inside middleware, host allowlist, secure headers, handler timeout, hashed basic auth |
 | `hardened` | `http://127.0.0.1:8090` | lean vs `-hardened` profile, per-limit overrides, opt-in `-metrics` |
 | `http3` | `https://127.0.0.1:8443` | HTTP/3 GET and QUERY; requires generated `cert.pem`/`key.pem` and curl built with HTTP/3 support |
 | `pages` | `http://127.0.0.1:8081` | rendered page and successful/invalid subscription submissions |
 | `plugin` | `http://127.0.0.1:8080` | host route and plugin-installed route; response hook output appears in the server terminal |
 | `production` | `https://127.0.0.1:8443` | HTTPS health/root and unauthenticated admin rejection; valid admin check runs when `ADMIN_TOKEN` is set |
+| `signed-sessions` | `http://127.0.0.1:8088` | signature accept, replay, tamper and stale rejection (Go client mode); session absolute TTL |
 | `tcp-udp` | `http://127.0.0.1:8085` | HTTP plus TCP greeting/echo and UDP echo; requires Python 3 |
+| `webhooks` | `http://127.0.0.1:8089` | signed inbound webhooks (reject, accept, duplicate), subscription validation, outbound retry and dead-letter; run with `-allow-private` |
 | `workflow` | `http://127.0.0.1:8083` | authorization rejection, successful DAG response, both JSON workflow branches and execution list |
 
 `http3` and `production` need the development TLS certificate described in

@@ -100,17 +100,17 @@ func TestWasmSecurityRequestAndResponse(t *testing.T) {
 	// Code section:
 	// func 0: local.get 0, i32.load8_u 0 0, i32.const 'D' (68 = DELETE), i32.eq, if (i32) i32.const 403 else i32.const 0 end, end
 	f0 := []byte{
-		0x00,                   // 0 locals
-		0x20, 0x00,             // local.get 0
-		0x2d, 0x00, 0x00,       // i32.load8_u align=0 offset=0
-		0x41, 0x44,             // i32.const 'D' (68)
-		0x46,                   // i32.eq
-		0x04, 0x7f,             // if (result i32)
-		0x41, 0x93, 0x03,       // i32.const 403 (SLEB: 0x93 0x03)
-		0x05,                   // else
-		0x41, 0x00,             // i32.const 0
-		0x0b,                   // end if
-		0x0b,                   // end func
+		0x00,       // 0 locals
+		0x20, 0x00, // local.get 0
+		0x2d, 0x00, 0x00, // i32.load8_u align=0 offset=0
+		0x41, 0x44, // i32.const 'D' (68)
+		0x46,       // i32.eq
+		0x04, 0x7f, // if (result i32)
+		0x41, 0x93, 0x03, // i32.const 403 (SLEB: 0x93 0x03)
+		0x05,       // else
+		0x41, 0x00, // i32.const 0
+		0x0b, // end if
+		0x0b, // end func
 	}
 	// func 1: local.get 1 (ptr), i32.load8_u 0 0, i32.const 'S' (83), i32.eq, if (i32) i32.const 403 else i32.const 0 end, end
 	f1 := []byte{

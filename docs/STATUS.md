@@ -1,4 +1,4 @@
-# Vayu v7.1.0 — Implementation Status
+# Vayu v7.2.0 — Implementation Status
 
 Honest status against docs/ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.
@@ -15,7 +15,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   allowlist `10.0.0.1` admitted `10.0.0.100`).
 - JWTSign: negative ttl yields an expired token, not a non-expiring one.
 - New fuzz targets: WebSocket, HPACK, gRPC frame, MQTT, CoAP, DTLS.
-- Security middleware test suite (middlewares/security_test.go).
+- Security middleware test suite (mw/security_test.go).
 - Pre-existing HTTP/1.1 bug fixed: a request head split across TCP segments
   could corrupt header/path strings (bufio buffer slide under zero-copy
   views). Heads are now copied into a per-request arena
@@ -135,12 +135,12 @@ pre-hardening code (see BENCHMARKS.md).
   components via named templates, static files with ETag + traversal
   protection, forms, redirects, cookies.
 - **API**: OpenAPI generation, management/admin API, outbound HTTPCall.
-- **Middleware**: full pack under `middlewares/` + core sessions/
+- **Middleware**: full pack under `mw/` + core sessions/
   observability/idempotency/wasm. Every middleware: config struct +
   functional options + honored Skip/Enabled/ErrorHandler, and
-  `middlewares.Configure(app)` config-tree defaults
-  (`middlewares.<name>.<field>`, call-site options override).
-  Skip/Enabled bypass proven by table-driven tests (40 middlewares);
+  `mw.Configure(app)` config-tree defaults
+  (`mw.<name>.<field>`, call-site options override).
+  Skip/Enabled bypass proven by table-driven tests (40 mw);
   config-tree application + override tested. See README v4.6 notes
   for the audit that found and fixed earlier gaps.
 - **Robust client** (v5.3, audit-fixed v5.4): parallel DoAll
@@ -295,7 +295,7 @@ pre-hardening code (see BENCHMARKS.md).
 - Benchmark parity with Fiber is one JSON micro-workload on a shared
   VM; no universal "fastest" claim.
 
-## v7.1.0 Exchange Kernel
+## v7.2.0 Exchange Kernel
 
 - P0 wiring: middleware-order, plugin-compat and capability
   validation run at startup; extensions start/stop with the app;

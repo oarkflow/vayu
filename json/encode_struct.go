@@ -218,7 +218,7 @@ func compileIsEmpty(t reflect.Type) isEmptyFunc {
 }
 
 var (
-	appenderType = reflect.TypeOf((*Appender)(nil)).Elem()
+	appenderType        = reflect.TypeOf((*Appender)(nil)).Elem()
 	mapStringAnyType    = reflect.TypeOf((map[string]any)(nil))
 	mapStringStringType = reflect.TypeOf((map[string]string)(nil))
 	sliceStringType     = reflect.TypeOf(([]string)(nil))

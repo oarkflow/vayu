@@ -159,7 +159,7 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 	}
 	bodyStart := headEnd + 4
 	if chunked {
-		body, used, done, derr := decodeChunkedBytes(buf[bodyStart:], a.cfg.MaxBodyBytes)
+		body, trailers, used, done, derr := decodeChunkedBytes(buf[bodyStart:], a.cfg.MaxBodyBytes)
 		if derr != nil {
 			return nil, 0, false, false, derr
 		}
@@ -167,6 +167,7 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 			return nil, 0, false, false, nil
 		}
 		c.body = body
+		c.reqTrailers = trailers
 		consumed = bodyStart + used
 	} else if contentLength > 0 {
 		if contentLength > a.cfg.MaxBodyBytes {
@@ -186,37 +187,56 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 	return c, consumed, keepAlive, true, nil
 }
 
-func decodeChunkedBytes(buf []byte, max int64) (body []byte, used int, done bool, err error) {
+func decodeChunkedBytes(buf []byte, max int64) (body []byte, trailers map[string][]string, used int, done bool, err error) {
 	pos := 0
 	for {
 		nl := bytes.Index(buf[pos:], []byte("\r\n"))
 		if nl < 0 {
-			return nil, 0, false, nil
+			return nil, nil, 0, false, nil
 		}
 		sizeStr := strings.SplitN(string(buf[pos:pos+nl]), ";", 2)[0]
 		size, perr := strconv.ParseInt(strings.TrimSpace(sizeStr), 16, 64)
 		if perr != nil || size < 0 {
-			return nil, 0, false, Err(400, "bad chunk size")
+			return nil, nil, 0, false, Err(400, "bad chunk size")
 		}
 		pos += nl + 2
 		if size == 0 {
-			// optional trailers end with blank line
-			if bytes.HasPrefix(buf[pos:], []byte("\r\n")) {
-				return body, pos + 2, true, nil
+			nTrailers := 0
+			for {
+				eol := bytes.Index(buf[pos:], []byte("\r\n"))
+				if eol < 0 {
+					return nil, nil, 0, false, nil
+				}
+				if eol == 0 {
+					return body, trailers, pos + 2, true, nil
+				}
+				line := string(buf[pos : pos+eol])
+				pos += eol + 2
+				if trailers == nil {
+					trailers = map[string][]string{}
+				}
+				nTrailers++
+				if nTrailers > 64 {
+					return nil, nil, 0, false, Err(431, "too many trailers")
+				}
+				if i := strings.IndexByte(line, ':'); i > 0 {
+					name := strings.ToLower(strings.TrimSpace(line[:i]))
+					if !forbiddenTrailer[name] {
+						trailers[name] = append(trailers[name], strings.TrimSpace(line[i+1:]))
+					}
+				}
 			}
-			end := bytes.Index(buf[pos:], []byte("\r\n\r\n"))
-			if end < 0 {
-				return nil, 0, false, nil
-			}
-			return body, pos + end + 4, true, nil
 		}
 		if int64(len(body))+size > max {
-			return nil, 0, false, Err(413, "body too large")
+			return nil, nil, 0, false, Err(413, "body too large")
 		}
 		if int64(len(buf)-pos) < size+2 {
-			return nil, 0, false, nil
+			return nil, nil, 0, false, nil
+		}
+		if buf[pos+int(size)] != '\r' || buf[pos+int(size)+1] != '\n' {
+			return nil, nil, 0, false, Err(400, "bad chunk terminator")
 		}
 		body = append(body, buf[pos:pos+int(size)]...)
-		pos += int(size) + 2 // data + CRLF
+		pos += int(size) + 2
 	}
 }

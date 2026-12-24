@@ -2,6 +2,8 @@ package vayu
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"mime/multipart"
 	"time"
@@ -26,6 +28,8 @@ type ExchangeContext interface {
 	SetExt(key string, v any)
 	Authority() string
 	RemoteIP() string
+	TLSState() *tls.ConnectionState
+	ClientCertificates() []*x509.Certificate
 	Context() context.Context
 	SetContext(ctx context.Context)
 }

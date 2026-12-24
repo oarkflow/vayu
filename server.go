@@ -141,8 +141,8 @@ func (a *App) Start(addr string) error {
 	if name == "" {
 		name = a.cfg.Reactor
 	}
-	if a.cfg.StreamRequestBody || a.hasStreamingRoutes() {
-		name = "goroutine" // streaming body needs per-conn reader
+	if a.cfg.StreamRequestBody || a.hasStreamingRoutes() || a.cfg.MaxConnsPerIP > 0 || a.cfg.ReadHeaderTimeout > 0 || a.cfg.MinBodyRate > 0 || a.cfg.RequestHeadHandler != nil {
+		name = "goroutine" // per-conn limits/deadlines/head-gate need goroutine engine
 	}
 	if name != "" && name != "goroutine" {
 		if t, ok := lookupTransport(name); ok {
@@ -241,7 +241,9 @@ func (a *App) serveConn(conn net.Conn, isTLS bool) {
 		tlsConn, ok := conn.(*tls.Conn)
 		if ok {
 			hs := a.cfg.ReadTimeout
-			if a.cfg.ReadHeaderTimeout > 0 && (hs <= 0 || a.cfg.ReadHeaderTimeout < hs) {
+			if a.cfg.TLSHandshakeTimeout > 0 {
+				hs = a.cfg.TLSHandshakeTimeout
+			} else if a.cfg.ReadHeaderTimeout > 0 && (hs <= 0 || a.cfg.ReadHeaderTimeout < hs) {
 				hs = a.cfg.ReadHeaderTimeout // a stalled handshake is as costly as stalled headers
 			}
 			_ = conn.SetDeadline(time.Now().Add(hs))
@@ -392,7 +394,14 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 		arena = append(arena, b...)
 		return arena[start:len(arena):len(arena)]
 	}
-	line, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
+	maxLine := a.cfg.MaxHeaderBytes
+	if a.cfg.MaxRequestLineSize > 0 {
+		maxLine = a.cfg.MaxRequestLineSize
+	}
+	line, err := readLineBytes(br, maxLine)
+	if err == nil && a.cfg.MaxRequestLineSize > 0 && len(line) > a.cfg.MaxRequestLineSize {
+		return nil, false, Err(414, "request line too large")
+	}
 	if err != nil {
 		var ne net.Error
 		if errors.As(err, &ne) && ne.Timeout() && br.Buffered() == 0 {
@@ -427,6 +436,10 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	c.method = method
 	c.protocol = "http1"
 	c.conn = conn
+	if tc, ok := conn.(*tls.Conn); ok {
+		st := tc.ConnectionState()
+		c.tlsState = &st
+	}
 	if method == "CONNECT" {
 		c.authority = target
 		c.path = "/"
@@ -473,7 +486,8 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	total := len(line)
 	var contentLength int64 = -1
 	chunked := false
-	keepAlive := version == "HTTP/1.1"
+	keepAlive := version == "HTTP/1.1" && !a.cfg.DisableKeepAlive
+	headerCount := 0
 	for {
 		hl, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
 		if err != nil {
@@ -486,6 +500,10 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 		}
 		if len(hl) == 0 {
 			break
+		}
+		headerCount++
+		if a.cfg.MaxHeaderCount > 0 && headerCount > a.cfg.MaxHeaderCount {
+			return nil, false, Err(431, "too many headers")
 		}
 		i := bytes.IndexByte(hl, ':')
 		if i <= 0 {
@@ -526,6 +544,11 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	}
 	if chunked && contentLength >= 0 {
 		return nil, false, Err(400, "both chunked and content-length") // anti-smuggling
+	}
+	if a.cfg.RequestHeadHandler != nil {
+		if err := a.cfg.RequestHeadHandler(c); err != nil {
+			return nil, false, err
+		}
 	}
 	if strings.EqualFold(c.Get("Expect"), "100-continue") {
 		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
@@ -794,10 +817,16 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 		buf = append(buf, "\r\n"...)
 	}
 	for k, vs := range c.respHeader {
+		if !validHeaderName(k) {
+			continue
+		}
 		if k == "Content-Type" {
 			hasCT = true
 		}
 		for _, v := range vs {
+			if !validHeaderValue(v) {
+				continue
+			}
 			buf = append(buf, k...)
 			buf = append(buf, ": "...)
 			buf = append(buf, v...)

@@ -74,7 +74,7 @@ inside filter/map.
 
 ## Middleware (v4.6.0)
 
-All in `github.com/oarkflow/vayu/middlewares` unless noted. Every
+All in `github.com/oarkflow/vayu/mw` unless noted. Every
 middleware takes a config struct and/or functional options and honors
 Skip / Enabled(false) / ErrorHandler:
 
@@ -93,9 +93,9 @@ Core: `vayu.Idempotency`, `vayu.WasmTransform`,
 `app.Sessions/MetricsMiddleware/TracingMiddleware/RequestLogger/
 PrometheusMiddleware/SpanTracingMiddleware` (all options-configurable).
 
-Config tree: `mw := middlewares.Configure(app)` then `mw.Logger()`,
+Config tree: `mw := mw.Configure(app)` then `mw.Logger()`,
 `mw.Compress()`, `mw.AuthBearer(tokens...)`, `mw.Idempotency()`, ...
-reading `middlewares.<snake_name>.<field>` from config/middlewares.go
+reading `mw.<snake_name>.<field>` from config/mw.go
 + .env (incl. `.enabled`); call-site options override.
 `vayu.Version` is the release version string.
 

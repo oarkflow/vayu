@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/oarkflow/vayu"
-	"github.com/oarkflow/vayu/middlewares"
+	"github.com/oarkflow/vayu/mw"
 )
 
 type user struct {
@@ -40,23 +40,23 @@ func main() {
 		AuthSecret: "change-me-in-production-use-env",
 	})
 	app.MountHealth()
-	middlewares.SkipRoute(app, "GET", "/healthz")
+	mw.SkipRoute(app, "GET", "/healthz")
 
-	app.Get("/", middlewares.Skip(func(c vayu.Ctx) error {
+	app.Get("/", mw.Skip(func(c vayu.Ctx) error {
 		return c.HTML(`<h1>Vayu Auth</h1><a href="/login">Login</a> <a href="/register">Register</a>`)
 	}))
 
 	// --- Register ---
-	app.Get("/register", middlewares.Skip(func(c vayu.Ctx) error {
+	app.Get("/register", mw.Skip(func(c vayu.Ctx) error {
 		return c.HTML(`<form method="POST" action="/register">
 <input type="hidden" name="_csrf" value="` + c.Locals("csrf").(string) + `">
 <input name="name" placeholder="Name"><input name="email" placeholder="Email">
 <input name="password" type="password" placeholder="Password">
 <button>Register</button></form>`)
 	}))
-	app.Post("/register", middlewares.Skip(func(c vayu.Ctx) error {
+	app.Post("/register", mw.Skip(func(c vayu.Ctx) error {
 		name, email, pw := c.FormValue("name"), c.FormValue("email"), c.FormValue("password")
-		if err := (middlewares.PasswordPolicy{MinLength: 8, RequireDigit: true}).Validate(pw); err != nil {
+		if err := (mw.PasswordPolicy{MinLength: 8, RequireDigit: true}).Validate(pw); err != nil {
 			return vayu.Err(400, err.Error())
 		}
 		mu.Lock()
@@ -65,17 +65,17 @@ func main() {
 			return vayu.Err(409, "email already registered")
 		}
 		seq++
-		u := &user{ID: seq, Email: email, Name: name, Password: middlewares.HashPassword(pw)}
+		u := &user{ID: seq, Email: email, Name: name, Password: mw.HashPassword(pw)}
 		users[email] = u
-		middlewares.LoginUser(c, u.ID) // regenerates session ID
+		mw.LoginUser(c, u.ID) // regenerates session ID
 		c.Sess().Set("name", name)
 		c.Sess().Flash("notice", "Welcome, "+name)
 		return c.Redirect("/me")
 	}))
 
 	// --- Login ---
-	lockout := middlewares.NewLockout(5, 5*time.Minute, 15*time.Minute)
-	app.Get("/login", middlewares.Skip(func(c vayu.Ctx) error {
+	lockout := mw.NewLockout(5, 5*time.Minute, 15*time.Minute)
+	app.Get("/login", mw.Skip(func(c vayu.Ctx) error {
 		return c.HTML(`<form method="POST" action="/login">
 <input type="hidden" name="_csrf" value="` + c.Locals("csrf").(string) + `">
 <input name="email" placeholder="Email">
@@ -83,7 +83,7 @@ func main() {
 <label><input type="checkbox" name="remember"> Remember me</label>
 <button>Login</button></form>`)
 	}))
-	app.Post("/login", middlewares.Skip(func(c vayu.Ctx) error {
+	app.Post("/login", mw.Skip(func(c vayu.Ctx) error {
 		email, pw := c.FormValue("email"), c.FormValue("password")
 		if err := lockout.Check(email); err != nil {
 			return err
@@ -91,12 +91,12 @@ func main() {
 		mu.Lock()
 		u := users[email]
 		mu.Unlock()
-		if u == nil || !middlewares.CheckPassword(pw, u.Password) {
+		if u == nil || !mw.CheckPassword(pw, u.Password) {
 			lockout.Fail(email)
 			return vayu.Err(401, "invalid credentials")
 		}
 		lockout.Success(email)
-		middlewares.LoginUser(c, u.ID)
+		mw.LoginUser(c, u.ID)
 		c.Sess().Set("name", u.Name)
 		if c.FormValue("remember") != "" {
 			// encrypted remember-me cookie, 30 days
@@ -108,17 +108,17 @@ func main() {
 
 	// --- Protected (default-deny covers these automatically) ---
 	app.Get("/me", func(c vayu.Ctx) error {
-		return c.HTML("<h1>Hello " + middlewares.SanitizeHTML(c.Sess().Get("name").(string)) +
+		return c.HTML("<h1>Hello " + mw.SanitizeHTML(c.Sess().Get("name").(string)) +
 			`</h1><a href="/api/profile">API profile</a>`)
 	})
 	app.Get("/api/profile", func(c vayu.Ctx) error {
 		return c.JSONMap(vayu.Map{
-			"user_id": middlewares.CurrentUser(c), "name": c.Sess().Get("name"),
+			"user_id": mw.CurrentUser(c), "name": c.Sess().Get("name"),
 			"auth": c.Locals("auth_method"),
 		})
 	})
 	app.Post("/logout", func(c vayu.Ctx) error {
-		middlewares.LogoutUser(c)
+		mw.LogoutUser(c)
 		return c.Redirect("/")
 	})
 

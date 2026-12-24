@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -189,11 +190,20 @@ type ValidationError struct {
 
 func (e *ValidationError) Error() string { return e.Field + ": " + e.Rule }
 
-// Validate checks `validate` struct tags: required, email, min=N,
-// max=N, len=N, oneof=a|b|c, url, numeric.
+// Validate checks `validate` struct tags (fh-like rule set).
+// Rules: required, email, min, max, len, oneof, gte, gt, lte, lt,
+// url, uri, uuid, alpha, alphanum, numeric, ip, ipv4, ipv6, cidr,
+// datetime[=layout], eqfield, nefield, gtfield, ltfield,
+// required_if=Field value, required_with, required_without,
+// startswith, endswith, contains, boolean, hexcolor, hostname,
+// semver, base64, json, ascii, printascii, multibyte, isdefault,
+// omitempty, dive (skipped marker). Unknown rule is an error.
 func Validate(v any) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Pointer {
+		if rv.IsNil() {
+			return nil
+		}
 		rv = rv.Elem()
 	}
 	if rv.Kind() != reflect.Struct {
@@ -201,46 +211,284 @@ func Validate(v any) error {
 	}
 	t := rv.Type()
 	var errs []string
+	fieldVal := func(name string) (reflect.Value, bool) {
+		f := rv.FieldByName(name)
+		return f, f.IsValid()
+	}
 	for i := 0; i < t.NumField(); i++ {
 		tag := t.Field(i).Tag.Get("validate")
-		if tag == "" {
+		if tag == "" || tag == "-" {
 			continue
 		}
 		fv := rv.Field(i)
 		name := t.Field(i).Name
-		for _, rule := range strings.Split(tag, ",") {
+		rules := splitValidateRules(tag)
+		skipEmpty := false
+		for _, r := range rules {
+			if r == "omitempty" {
+				skipEmpty = true
+			}
+		}
+		if skipEmpty && fv.IsZero() {
+			continue
+		}
+		for _, rule := range rules {
 			rule = strings.TrimSpace(rule)
-			switch {
-			case rule == "required":
+			if rule == "" || rule == "omitempty" || rule == "dive" {
+				continue
+			}
+			key, arg, _ := strings.Cut(rule, "=")
+			sval := ""
+			if fv.Kind() == reflect.String {
+				sval = fv.String()
+			}
+			num := numVal(fv)
+			length := float64(0)
+			switch fv.Kind() {
+			case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
+				length = float64(fv.Len())
+			default:
+				length = num
+			}
+			fail := func() { errs = append(errs, name+": "+key) }
+			// empty optional fields skip format rules
+			formatRule := map[string]bool{"email": true, "url": true, "uri": true, "uuid": true, "alpha": true, "alphanum": true, "numeric": true, "ip": true, "ipv4": true, "ipv6": true, "cidr": true, "datetime": true, "hostname": true, "hexcolor": true, "semver": true, "base64": true, "json": true}
+			if formatRule[key] && fv.Kind() == reflect.String && sval == "" {
+				continue
+			}
+			switch key {
+			case "required":
 				if fv.IsZero() {
-					errs = append(errs, name+": required")
+					fail()
 				}
-			case rule == "email":
-				s := fv.String()
-				if s != "" && (!strings.Contains(s, "@") || !strings.Contains(s, ".")) {
-					errs = append(errs, name+": email")
+			case "isdefault":
+				if !fv.IsZero() {
+					fail()
 				}
-			case strings.HasPrefix(rule, "min="):
-				n, _ := strconv.ParseFloat(rule[4:], 64)
-				if numVal(fv) < n || (fv.Kind() == reflect.String && float64(len(fv.String())) < n) {
-					errs = append(errs, name+": min")
+			case "email":
+				if !strings.Contains(sval, "@") || !strings.Contains(sval[strings.Index(sval, "@"):], ".") {
+					fail()
 				}
-			case strings.HasPrefix(rule, "max="):
-				n, _ := strconv.ParseFloat(rule[4:], 64)
-				if numVal(fv) > n || (fv.Kind() == reflect.String && float64(len(fv.String())) > n) {
-					errs = append(errs, name+": max")
+			case "min":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length < n {
+					fail()
 				}
-			case strings.HasPrefix(rule, "oneof="):
-				opts := strings.Split(rule[6:], "|")
+			case "max":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length > n {
+					fail()
+				}
+			case "len":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length != n {
+					fail()
+				}
+			case "gte":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length < n {
+					fail()
+				}
+			case "gt":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length <= n {
+					fail()
+				}
+			case "lte":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length > n {
+					fail()
+				}
+			case "lt":
+				n, err := strconv.ParseFloat(arg, 64)
+				if err != nil || length >= n {
+					fail()
+				}
+			case "oneof":
 				ok := false
-				for _, o := range opts {
-					if fv.String() == o {
+				for _, o := range strings.Split(arg, "|") {
+					if fmt.Sprint(fv.Interface()) == o {
 						ok = true
 					}
 				}
 				if !ok {
-					errs = append(errs, name+": oneof")
+					fail()
 				}
+			case "url", "uri":
+				u, err := url.Parse(sval)
+				if err != nil || u.Scheme == "" || (key == "url" && u.Host == "") {
+					fail()
+				}
+			case "uuid":
+				if !validUUID(sval) {
+					fail()
+				}
+			case "alpha":
+				if sval == "" || strings.IndexFunc(sval, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') }) >= 0 {
+					fail()
+				}
+			case "alphanum":
+				if sval == "" || strings.IndexFunc(sval, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') }) >= 0 {
+					fail()
+				}
+			case "numeric":
+				if _, err := strconv.ParseFloat(sval, 64); err != nil {
+					fail()
+				}
+			case "ip":
+				if net.ParseIP(sval) == nil {
+					fail()
+				}
+			case "ipv4":
+				ip := net.ParseIP(sval)
+				if ip == nil || ip.To4() == nil {
+					fail()
+				}
+			case "ipv6":
+				ip := net.ParseIP(sval)
+				if ip == nil || ip.To4() != nil {
+					fail()
+				}
+			case "cidr":
+				if _, _, err := net.ParseCIDR(sval); err != nil {
+					fail()
+				}
+			case "datetime":
+				layout := arg
+				if layout == "" {
+					layout = time.RFC3339
+				}
+				if _, err := time.Parse(layout, sval); err != nil {
+					fail()
+				}
+			case "eqfield", "nefield", "gtfield", "ltfield", "gtefield", "ltefield":
+				other, ok := fieldVal(arg)
+				if !ok {
+					errs = append(errs, name+": unknown field "+arg)
+					break
+				}
+				ov := numVal(other)
+				if fv.Kind() == reflect.String && other.Kind() == reflect.String {
+					eq := sval == other.String()
+					if (key == "eqfield" && !eq) || (key == "nefield" && eq) {
+						fail()
+					}
+					break
+				}
+				switch key {
+				case "eqfield":
+					if num != ov {
+						fail()
+					}
+				case "nefield":
+					if num == ov {
+						fail()
+					}
+				case "gtfield":
+					if num <= ov {
+						fail()
+					}
+				case "ltfield":
+					if num >= ov {
+						fail()
+					}
+				case "gtefield":
+					if num < ov {
+						fail()
+					}
+				case "ltefield":
+					if num > ov {
+						fail()
+					}
+				}
+			case "required_if":
+				parts := strings.Fields(arg)
+				if len(parts) >= 2 {
+					if other, ok := fieldVal(parts[0]); ok && fmt.Sprint(other.Interface()) == parts[1] && fv.IsZero() {
+						fail()
+					}
+				} else {
+					errs = append(errs, name+": required_if needs Field value")
+				}
+			case "required_with":
+				if other, ok := fieldVal(arg); ok && !other.IsZero() && fv.IsZero() {
+					fail()
+				}
+			case "required_without":
+				if other, ok := fieldVal(arg); ok && other.IsZero() && fv.IsZero() {
+					fail()
+				}
+			case "startswith":
+				if !strings.HasPrefix(sval, arg) {
+					fail()
+				}
+			case "endswith":
+				if !strings.HasSuffix(sval, arg) {
+					fail()
+				}
+			case "contains":
+				if !strings.Contains(sval, arg) {
+					fail()
+				}
+			case "excludes":
+				if strings.Contains(sval, arg) {
+					fail()
+				}
+			case "boolean":
+				if fv.Kind() != reflect.Bool && sval != "true" && sval != "false" {
+					fail()
+				}
+			case "hexcolor":
+				if len(sval) < 4 || sval[0] != '#' {
+					fail()
+				} else if _, err := strconv.ParseUint(sval[1:], 16, 64); err != nil {
+					fail()
+				}
+			case "hostname":
+				if sval == "" || strings.ContainsAny(sval, " _/") || !strings.Contains(sval, ".") {
+					fail()
+				}
+			case "semver":
+				p := strings.Split(strings.TrimPrefix(sval, "v"), ".")
+				if len(p) != 3 {
+					fail()
+				} else {
+					for _, x := range p {
+						if _, err := strconv.Atoi(x); err != nil {
+							fail()
+							break
+						}
+					}
+				}
+			case "base64":
+				if _, err := base64.StdEncoding.DecodeString(sval); err != nil {
+					fail()
+				}
+			case "json":
+				var js any
+				if err := stdjson.Unmarshal([]byte(sval), &js); err != nil {
+					fail()
+				}
+			case "ascii":
+				for _, r := range sval {
+					if r > 127 {
+						fail()
+						break
+					}
+				}
+			case "printascii":
+				for _, r := range sval {
+					if r < 32 || r > 126 {
+						fail()
+						break
+					}
+				}
+			case "multibyte":
+				if len(sval) == len([]rune(sval)) {
+					fail()
+				}
+			default:
+				errs = append(errs, name+": unknown validation rule "+key)
 			}
 		}
 	}
@@ -248,6 +496,32 @@ func Validate(v any) error {
 		return Err(422, "validation failed: "+strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func splitValidateRules(tag string) []string {
+	// datetime layout may contain commas; keep simple split except
+	// re-join fragments that look like layout continuations is out
+	// of scope: use RFC3339 or comma-free layouts.
+	return strings.Split(tag, ",")
+}
+
+func validUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, ch := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if ch != '-' {
+				return false
+			}
+		default:
+			if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func numVal(fv reflect.Value) float64 {
@@ -275,6 +549,9 @@ type CookieOptions struct {
 }
 
 func (c *ctx) SetCookieOpts(name, value string, o CookieOptions) {
+	if !validHeaderName(name) || !validHeaderValue(o.Path) || !validHeaderValue(o.Domain) || !validHeaderValue(o.SameSite) {
+		return
+	}
 	var b strings.Builder
 	b.WriteString(name + "=" + url.QueryEscape(value))
 	if o.MaxAge != 0 {
@@ -503,15 +780,43 @@ func Proxy(target string) Handler {
 	}
 }
 
-// IP returns client IP honoring trusted proxies (X-Forwarded-For).
+// IP returns client IP honoring trusted proxies: peer must be in
+// trusted list (IP or CIDR), then walk XFF from right skipping trusted.
 func (c *ctx) IP(trustedProxies ...string) string {
-	if len(trustedProxies) > 0 {
-		if xff := c.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			return strings.TrimSpace(parts[0])
+	if len(trustedProxies) == 0 || !ipTrusted(c.remoteIP, trustedProxies) {
+		return c.remoteIP
+	}
+	xff := c.Get("X-Forwarded-For")
+	if xff == "" {
+		return c.remoteIP
+	}
+	parts := strings.Split(xff, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		ip := strings.TrimSpace(parts[i])
+		if ip == "" || ipTrusted(ip, trustedProxies) {
+			continue
+		}
+		return ip
+	}
+	return strings.TrimSpace(parts[0])
+}
+
+func ipTrusted(ip string, trusted []string) bool {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return false
+	}
+	for _, t := range trusted {
+		t = strings.TrimSpace(t)
+		if strings.Contains(t, "/") {
+			if _, network, err := net.ParseCIDR(t); err == nil && network.Contains(parsed) {
+				return true
+			}
+		} else if tp := net.ParseIP(t); tp != nil && tp.Equal(parsed) {
+			return true
 		}
 	}
-	return c.remoteIP
+	return false
 }
 
 // Idempotency middleware: replays stored response for Idempotency-Key.

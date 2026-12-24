@@ -501,16 +501,16 @@ func WasmHandshakeHandler(store *WasmSessionStore) Handler {
 // payload encryption/decryption, anti-replay, and anti-MITM verification.
 type WasmClientAuthConfig struct {
 	MiddlewareBaseConfig
-	Module           *WasmModule
-	Runtime          *WasmRuntime
-	Sessions         *WasmSessionStore // required: ephemeral ECDH session keys (zero static secrets)
-	SetKeyExport     string            // default "set_session_key(k0, k1, k2, k3)"
-	CryptExport      string            // default "xor_crypt(ptr, len, nonce, ts)"
-	MacLoExport      string            // default "mac_tag(ptr, len, nonce, ts) -> i32"
-	MacHiExport      string            // default "mac_tag_hi(ptr, len, nonce, ts) -> i32"
-	MemoryOffset     int               // default 1024
-	Window           time.Duration     // default 60s
-	EncryptResponse  bool              // encrypt and sign response body
+	Module          *WasmModule
+	Runtime         *WasmRuntime
+	Sessions        *WasmSessionStore // required: ephemeral ECDH session keys (zero static secrets)
+	SetKeyExport    string            // default "set_session_key(k0, k1, k2, k3)"
+	CryptExport     string            // default "xor_crypt(ptr, len, nonce, ts)"
+	MacLoExport     string            // default "mac_tag(ptr, len, nonce, ts) -> i32"
+	MacHiExport     string            // default "mac_tag_hi(ptr, len, nonce, ts) -> i32"
+	MemoryOffset    int               // default 1024
+	Window          time.Duration     // default 60s
+	EncryptResponse bool              // encrypt and sign response body
 }
 
 // WasmClientAuth enforces that requests originate from a valid WASM client holding
