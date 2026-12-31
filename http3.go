@@ -1210,12 +1210,13 @@ func (c *quicConnState) handleRequest(st *h3Stream) {
 			body = append(body, payload...)
 		}
 	}
-	if st.early && !h3EarlySafe(h3Header(headers, ":method")) {
+	if st.early && !c.app.earlyDataAllowed(h3Header(headers, ":method"), h3Header(headers, ":authority"), h3Header(headers, ":path"), headers) {
 		c.respondTooEarly(st)
 		return
 	}
 	ctx := getCtx(c.app)
 	ctx.protocol = "http3"
+	ctx.tlsState = c.tlsConnectionState()
 	ctx.body = body
 	if c.app.cfg.StreamRequestBody {
 		cr := newChanReader()
@@ -1455,4 +1456,16 @@ func (c *quicConnState) sendQPACKSectionAck(streamID uint64) {
 	})
 	c.qpackDecoderOffset += uint64(len(instr))
 	c.sendPacket(spaceApp, frames)
+}
+
+// tlsConnectionState returns the QUIC/TLS 1.3 connection state for
+// ctx.tlsState, so TLSState()/ClientCertificates() work over
+// HTTP/3 exactly as over HTTP/1.1 and HTTP/2. Nil before the TLS
+// connection exists.
+func (c *quicConnState) tlsConnectionState() *tls.ConnectionState {
+	if c.tlsConn == nil {
+		return nil
+	}
+	st := c.tlsConn.ConnectionState()
+	return &st
 }

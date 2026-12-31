@@ -92,13 +92,13 @@ func TestBasicAuth(t *testing.T) {
 }
 
 func TestJWTAuth(t *testing.T) {
-	const secret = "k"
+	const secret = "kavach-test-secret-at-least-32-bytes!"
 	app := vayu.New()
 	app.Use(jwtauth.New(secret))
 	app.Get("/", ok)
 	good, _ := jwtauth.JWTSign(secret, vayu.Map{"sub": "u1"}, time.Hour)
 	expired, _ := jwtauth.JWTSign(secret, vayu.Map{"sub": "u1"}, -time.Hour)
-	other, _ := jwtauth.JWTSign("different", vayu.Map{"sub": "u1"}, time.Hour)
+	other, _ := jwtauth.JWTSign("different-secret-also-32-plus-bytes!", vayu.Map{"sub": "u1"}, time.Hour)
 	parts := strings.Split(good, ".")
 	tampered := parts[0] + "." + base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin"}`)) + "." + parts[2]
 	none := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." + parts[1] + "."

@@ -1,11 +1,28 @@
 package main
 
 import (
+	"crypto/subtle"
 	"flag"
 	"log"
+	"os"
 
 	fiber "github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/keyauth"
 )
+
+// benchBearer is the fh/Fiber secured-shape credential: a static bearer
+// token, ambient until rotated (no expiry, scope, or revocation epoch).
+// Bench-only; see bench/README.md for the asymmetry vs a Kavach cap.
+const benchBearer = "bench-bearer-token-0123456789abcdef"
+
+func writeAuthFile(path, headerLine string) {
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path, []byte(headerLine+"\n"), 0o600); err != nil {
+		log.Fatalf("write auth file: %v", err)
+	}
+}
 
 type echoPayload struct {
 	Name  string   `json:"name"`
@@ -34,7 +51,9 @@ func largePayload() fiber.Map {
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:28083", "listen address")
+	authFile := flag.String("auth-file", "", "write secured-shape Authorization header line to this file")
 	flag.Parse()
+	writeAuthFile(*authFile, "Authorization: Bearer "+benchBearer)
 
 	app := fiber.New(fiber.Config{
 		AppName: "gofiber-v3",
@@ -70,6 +89,19 @@ func main() {
 			"tags":  payload.Tags,
 		})
 	})
+
+	// Secured shape: Fiber's own keyauth middleware (default extractor:
+	// "Authorization: Bearer <key>") with a constant-time validator
+	// against the static bearer token.
+	app.Get("/secured",
+		keyauth.New(keyauth.Config{
+			Validator: func(c fiber.Ctx, key string) (bool, error) {
+				return subtle.ConstantTimeCompare([]byte(key), []byte(benchBearer)) == 1, nil
+			},
+		}),
+		func(c fiber.Ctx) error {
+			return c.JSON(map[string]bool{"secured": true})
+		})
 
 	log.Printf("gofiber listening on %s", *addr)
 	if err := app.Listen(*addr, fiber.ListenConfig{DisableStartupMessage: true}); err != nil {

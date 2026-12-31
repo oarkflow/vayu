@@ -5,10 +5,12 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v7.2.0. See [docs/STATUS.md](docs/STATUS.md) for exactly what
-> is implemented and tested vs. what is on the roadmap (HTTP/3/QUIC,
-> io_uring cell reactor, visual workflow editor). The full target
-> architecture is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+> Status: v7.3.2 (Kavach security release + param/text optimizations). See [docs/STATUS.md](docs/STATUS.md) for exactly what
+> is implemented and tested vs. the honest limits (io_uring multishot
+> runtime and external HTTP/3 interop still need validation on real
+> hardware; HTTP/3/QUIC itself is implemented — see `examples/http3`).
+> The full target architecture is in
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Quick start
 
@@ -40,14 +42,51 @@ func main() {
 ```
 
 ```bash
+go run ./examples/kavach     # caps + sealed fields + transparency ledger
 go run ./examples/api        # REST API + QUERY/EXCHANGE + OpenAPI + admin
 go run ./examples/pages      # server-rendered pages
 go run ./examples/chat       # WebSocket chat + SSE feed
 go run ./examples/workflow   # workflow DAG: branch/parallel/retry/JSON
 go run ./examples/all-methods
 go run ./examples/tcp-udp
-go run ./examples/automation # workflow/broker/rules/tcpguard/wasm/ws/sse/cron/editor
+# Nested-module examples (own go.mod, newer Go required — see examples/README.md):
+cd examples/automation && go run .  # workflow/broker/rules/tcpguard/wasm/ws/sse/cron/editor
 ```
+
+## Kavach security (v7.3.0)
+
+No ambient authority, no bearer secrets, no readable data by default, no
+silent trust — opt-in per route/group, lean path untouched otherwise:
+
+- **Caps** — attenuated capabilities (HMAC macaroon + Ed25519 chains,
+  closed typed caveats, monotonic narrowing): `vayu.Require(CapSpec{...})`,
+  `c.Cap(...)`, `cap.Attenuate(...)`, `c.Fetch(childCap, req)`, route
+  authority manifest + `cmd/vayu-manifest` widening diff, canary caps.
+- **Compartments** — WASM host-cap ABI (ungranted imports rejected at
+  load), process workers (Landlock/seccomp/namespaces on Linux, honest
+  `IsolationReport()`), self-sandbox, admin mTLS+cap listener, signed
+  config reload.
+- **Labels + Seal** — tenant/class/purpose flow checks at sinks,
+  field-level AES-256-GCM sealing with AAD, blind indexes,
+  per-subject crypto-shredding, cap-gated declassification.
+- **Ledger** — signed Merkle transparency log (inclusion/consistency
+  proofs, witness cosigning, fork detection), trust-root publication.
+- **Proof transport** — TLS 1.3-only profile (PQ-hybrid inherited +
+  telemetry), ECH, RFC 9421/9530 signed requests bound to the TLS
+  exporter channel, DPoP, asymmetric JWT/JWKS, SPIFFE SVID mTLS,
+  per-route 0-RTT replay policy, Privacy Pass, OHTTP (HPKE), DBSC,
+  passkey attestation, DTLS ECDHE-PSK, MQTT topic ACLs.
+- **Fail-closed foundation** — `Hardened: true` refuses to start
+  without the `mw` hardener or a strong secret; internal surfaces are
+  loopback-or-auth by default; one SSRF-proof egress plane; workflow
+  authority is capability-scoped and signed; `WasmClientAuth` is
+  retired to cooperative-client obfuscation (not attestation).
+
+Try it: `go run ./examples/kavach && ./examples/kavach/test.sh`.
+Implemented vs interface-only vs blocked-on-hardware is listed honestly
+in [docs/STATUS.md](docs/STATUS.md); benchmark methodology and Kavach
+overheads in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Requires Go 1.27+
+(`crypto/hpke`, ML-KEM); core remains standard-library only.
 
 ## Features
 
@@ -66,8 +105,9 @@ retries, caching and `Allow` headers.
 checks, limits/timeouts), HTTP/2 over TLS via stdlib ALPN dispatch into
 the same handlers, WebSocket (RFC 6455, fragmentation, ping/pong),
 SSE (events, comments/heartbeat, Last-Event-ID), raw TCP and UDP
-services in the same app. HTTP/3/QUIC is roadmap (config flag errors
-loudly instead of silently pretending).
+services in the same app, and HTTP/3/QUIC (`app.StartHTTP3` /
+`app.ListenHTTP3`, same handlers; `examples/http3`,
+`scripts/validate/h3-interop.sh` for curl interop on a real host).
 
 **Workflow / DAG pipelines** — three levels:
 ```go
@@ -118,14 +158,68 @@ tracing/request-logger. Every one: config struct + functional options
 header/body limits, panic recovery, TLS (SNI/mTLS via
 `StartTLSConfig`), structured errors, health endpoint.
 
+## What's new in v7.2.2 (deep-audit fixes)
+
+A deep audit of the v7.2.1 ZIP found two destructive bugs, eight
+first-run breaks and stale docs; all are fixed here, with regression
+tests:
+
+- **`vayu new` no longer overwrites.** It refuses an existing
+  non-empty directory (explicit `-force` to overwrite), validates the
+  app name (no flags/path traversal — `vayu new --help` used to create
+  a `--help` directory), and checks every write error.
+- **`scripts/validate/h3-interop.sh` never touches your certs.** It
+  builds and runs the HTTP/3 example from a temp directory with a
+  throwaway certificate; pre-existing `cert.pem`/`key.pem` in
+  `examples/http3/` are left alone.
+- **Go version is consistent.** The root module now declares
+  `go 1.24` (it always built with 1.24; the 1.27.5 pin was spurious),
+  matching this README, `deploy/Dockerfile` and the `vayu new`
+  scaffold. Nested modules declare their real dependency-driven
+  minimums: `middlewares/authz` and `examples/all-features` Go 1.26.2+,
+  `examples/enterprise` Go 1.26.3+, `examples/automation` and `bench/`
+  Go 1.27.4+.
+- **`vayu new` scaffolds build.** The generated `go.mod` no longer
+  requires an invalid `v7.2.x` version (the module path has no `/v7`
+  suffix, so Go rejects those). Instead it writes a `replace` directive
+  to your local Vayu checkout — detected automatically when run inside
+  one, or via `vayu new <name> -vayu /path/to/vayu` — or, with no
+  checkout known, a valid placeholder plus printed instructions and a
+  scaffold README explaining the replace. Whether to move the module
+  path to `/v7` for published versioning remains an open decision.
+- **`vayu gen-dispatch` emits compilable code** against the `vayu.Ctx`
+  interface (`c vayu.Ctx`, `c.Method()`/`c.Path()`), guarded by a test
+  that compiles the generated output.
+- **First-run docs fixed:** nested-module examples documented with
+  `cd examples/<name> && go run .`; certificate generation steps added
+  to the `http3` and `production` READMEs (plus the HTTP/3-curl caveat
+  in `http3`'s own README); `deploy/` aligned (Go version, mounted
+  certs, port 8443 TCP+UDP, `VAYU_ADDR`/`TLS_CERT`/`TLS_KEY` honored by
+  the production example and the systemd unit — see
+  [deploy/README.md](deploy/README.md)); validate scripts hit
+  `/healthz`, not `/health`.
+- **CLI help behaves:** `vayu --help|-h|help|--version` exit 0 with
+  complete usage (including `new` and `routes`); `vayu doctor --help`
+  prints help instead of running; bare `vayu-release` creates nothing
+  and exits non-zero (pass `-build`, `-genkey` or `-verify`).
+- **Examples/docs hygiene:** all 24 examples have README + `test.sh`
+  (added for `hardened`, `cluster`, `dtls-check`, `enterprise`,
+  `security-wasm`, `webtransport`; empty `examples/data/` removed);
+  `examples/README.md` table is complete; `exchange`/`protocols`
+  `test.sh` assert real responses; `dtls-cert` refuses to overwrite an
+  existing certificate file; `make examples` builds every root-module
+  example and `make lite` really passes `-tags vayu_lite` (the lite
+  `MQTTBroker` stub also gained the real broker's exported fields, so
+  applications compile unchanged under the tag, as documented).
+
 ## What's new in v6.6 (streaming files + examples)
 
 - c.MultipartReader() streaming parts, c.StreamUploadToFile()
   bounded-memory upload to disk, SaveStream().
 - Download/SendFile sendfile streaming, c.Stream chunked.
 - examples/streaming-files (README+test.sh), verified 1MB
-  upload/download/stream byte-identical. All 16 examples have
-  README + test.sh.
+  upload/download/stream byte-identical. (There are now 24 examples,
+  each with README + test.sh — see examples/README.md.)
 
 ## What's new in v6.5 (protocol reliability audit)
 
@@ -164,6 +258,27 @@ tests (`protocols_test.go`, run under `-race`):
   CoAP DTLS (plugin hook only, no silent plaintext), io_uring
   multishot runtime and external H3 interop need real hardware;
   MQTT persistent sessions / MQTT 5 not included.
+
+## What's new in v6.4.0 (HTTP/2 reliability audit)
+
+- The v5.8 custom HTTP/2 server was audited principle-wide and was
+  not yet reliable: it ignored client flow-control windows (sent a
+  200 KB response on a 64 KB window), `MaxBodyBytes` /
+  `MaxHeaderBytes`, stream-state rules and all deadlines. Fixed:
+  outbound flow control (connection + stream windows, client
+  SETTINGS initial-window/max-frame, WINDOW_UPDATE overflow),
+  inbound flow-control enforcement, 413/431 limits, max concurrent
+  streams (`Config.HTTP2MaxConcurrentStreams`, default 250,
+  REFUSED_STREAM beyond it), pseudo-header / uppercase /
+  connection-header validation, content-length mismatch, HPACK
+  bounds (index 0, table-size cap, integer overflow, decoded-size
+  cap), CONTINUATION interleaving, idle/write deadlines, handler
+  panic recovery per stream. Raw-frame tests in `http2_test.go`,
+  verified live with curl h2c (200 KB response) and a raw client
+  holding the default window (exactly 65535 bytes, then stall).
+- Honest limits: inbound trailers are validated, not surfaced to
+  handlers; extended CONNECT is a marker (`:protocol` in Locals),
+  WebSocket-over-H2 is not wired; no server push.
 
 ## What's new in v6.4
 
@@ -209,27 +324,6 @@ tests (`protocols_test.go`, run under `-race`):
 - Stream write: c.ResponseWriter()/WriteStream/EndStream;
   c.Stream() truly chunked/backpressured (was whole-buffered).
 
-## What's new in v6.4.0 (HTTP/2 reliability audit)
-
-- The v5.8 custom HTTP/2 server was audited principle-wide and was
-  not yet reliable: it ignored client flow-control windows (sent a
-  200 KB response on a 64 KB window), `MaxBodyBytes` /
-  `MaxHeaderBytes`, stream-state rules and all deadlines. Fixed:
-  outbound flow control (connection + stream windows, client
-  SETTINGS initial-window/max-frame, WINDOW_UPDATE overflow),
-  inbound flow-control enforcement, 413/431 limits, max concurrent
-  streams (`Config.HTTP2MaxConcurrentStreams`, default 250,
-  REFUSED_STREAM beyond it), pseudo-header / uppercase /
-  connection-header validation, content-length mismatch, HPACK
-  bounds (index 0, table-size cap, integer overflow, decoded-size
-  cap), CONTINUATION interleaving, idle/write deadlines, handler
-  panic recovery per stream. Raw-frame tests in `http2_test.go`,
-  verified live with curl h2c (200 KB response) and a raw client
-  holding the default window (exactly 65535 bytes, then stall).
-- Honest limits: inbound trailers are validated, not surfaced to
-  handlers; extended CONNECT is a marker (`:protocol` in Locals),
-  WebSocket-over-H2 is not wired; no server push.
-
 ## What's new in v5.8 (completely custom server)
 
 - NO net/http stdlib server anywhere: HTTP/2 implemented from
@@ -239,11 +333,6 @@ tests (`protocols_test.go`, run under `-race`):
   FetchHandler, StdRequest; Fetch() is socket-free custom dispatch.
   Own status-text/canonical-header/date-format tables.
   Remaining net/http: outbound client calls + app.Test input only.
-
-## What's new in v5.7 (P2, single ZIP all changes)
-
-- HNSW-lite vector index, secret store with rotation,
-  conformance tests incl extensible transport registry.
 
 ## What's new in v5.7 (P2, single ZIP all changes)
 
@@ -353,11 +442,11 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   PerIPRateLimit, BotGuard, Chaos, AdaptiveConcurrency, Rewrite,
   WWW/TrailingSlash redirects, MethodOverride, NoCache (dropped its
   base config), ResponseTime, RealIP, VersionMiddleware. Table-driven
-  tests prove Skip + Enabled(false) bypass for 40 mw.
+  tests prove Skip + Enabled(false) bypass for 40 middlewares.
   ErrorHandler now used via `cfg.fail` wherever a middleware produces
   its own error (incl. PerIPRateLimit message, BasicAuth); Compress
   honors `Types` content-type filter.
-- **Previously bare mw now configurable:** AuthBearer /
+- **Previously bare middlewares now configurable:** AuthBearer /
   AuthAPIKey / AuthFunc (`AuthBearerWithConfig` etc.: header, scheme,
   message, status, challenge, locals key; original signatures kept),
   RequirePermission (locals key/message/status), CircuitBreaker
@@ -368,13 +457,13 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   Plus status/message/header fields added across existing configs
   (Helmet/SecureHeaders header values, CSRF safe-methods/auth-headers,
   adaptive thresholds, redirect scheme/prefix, version headers...).
-- **Core mw configurable:** `vayu.Idempotency(opts...)`
+- **Core middlewares configurable:** `vayu.Idempotency(opts...)`
   (header, exempt methods, replay header, key fn), `WasmTransform`
   (memory offset, messages, statuses), `MetricsMiddleware` /
   `TracingMiddleware` / `RequestLogger` / `PrometheusMiddleware` /
   `SpanTracingMiddleware` (headers, metric names, skip paths),
   `Sessions(cfg, opts...)` (all fields + Skip/Enabled).
-- **Config tree expanded:** `mw.Configure(app)` now covers
+- **Config tree expanded:** `middlewares.Configure(app)` now covers
   every middleware with scalar parameters (logger format, recover
   message, secure/security headers, compress, timeout, cache control,
   basic-auth realm, JWT header/scheme, response cache, helmet, IP
@@ -383,10 +472,10 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   permission, chaos, adaptive, coalesce, rewrite/redirect statuses,
   method override, body limit, no-cache, response time, real IP,
   version, idempotency, sessions, i18n, metering, skip-auth, circuit
-  breaker, audit log) under `mw.<snake_name>.<field>`, each
+  breaker, audit log) under `middlewares.<snake_name>.<field>`, each
   honoring `.enabled`; call-site options override. Non-scalar params
   (users, rules, functions, stores, token lists) stay at call site.
-- **Version single source of truth:** `vayu.Version` = "7.2.0" (SBOM
+- **Version single source of truth:** `vayu.Version` = "7.3.2" (SBOM
   previously hardcoded 3.4.0, MCP 3.1.0; CLI/banner/docs now agree).
 - Bug fix found by new tests: `Ctx.HasResponseHeader` stayed true on
   pooled contexts after first use (broke repeat Compress).
@@ -397,9 +486,9 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   MethodOverride (header/form), BodyLimit, NoCache, ResponseTime,
   RealIP (+WithConfig), VersionMiddleware, Chaos, AdaptiveConcurrency,
   Coalesce (key fn/methods), BotGuard (blocklist), APIKeyAuth (header),
-  RequireAuth (message/redirect). ALL mw now configurable.
-- Config-tree layer: `mw.Configure(app)` reads
-  mw.* from config/mw.go + .env (CSRF, RequestID,
+  RequireAuth (message/redirect). ALL middlewares now configurable.
+- Config-tree layer: `middlewares.Configure(app)` reads
+  middlewares.* from config/middlewares.go + .env (CSRF, RequestID,
   RateLimit, CORS); call-site options override. Option tests included.
 
 ## What's new in v4.4 (middleware config phase 2)
@@ -445,14 +534,14 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   template swap; invalid .env/templates keep previous config, app
   stays up. Example in examples/env, verified live.
 
-## What's new in v3.9 (mw folder + naming cleanup)
+## What's new in v3.9 (middlewares folder + naming cleanup)
 
-- ALL mw moved to `mw/` package
-  (`github.com/oarkflow/vayu/mw`): core, security, harden,
+- ALL middlewares moved to `middlewares/` package
+  (`github.com/oarkflow/vayu/middlewares`): core, security, harden,
   resilience, rewrite/versioning, CSRF + wrappers for
   sessions/observability. Importing it enables Config{Hardened:true}.
-  Usage: `app.Use(mw.CORS())`,
-  `app.Get("/login", mw.Skip(h))`.
+  Usage: `app.Use(middlewares.CORS())`,
+  `app.Get("/login", middlewares.Skip(h))`.
 - Naming cleanup everywhere: v2-v13 test files renamed by feature
   (quic/http3/qpack/nodes/observability/...), Logger2->StructuredLogger,
   Tracer2->SpanTracer, Metrics2->PrometheusMiddleware, SLogger->SimpleLogger.
@@ -870,7 +959,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
 - **SendFile streaming** via io.Copy/sendfile; fast-path Map JSON encoder;
   cached Date header; lazy Ctx maps.
 
-## Benchmarks (this build, AMD EPYC, Go 1.24)
+## Benchmarks (measured earlier on AMD EPYC with Go 1.24; re-run on your hardware)
 
 ```
 BenchmarkRouterStatic   105.7 ns/op    8 B/op   1 allocs/op
@@ -888,7 +977,12 @@ go vet ./...
 go build ./...
 ```
 
-Requires Go 1.24+. No other dependencies, ever — that is the point.
+Requires Go 1.24+ for the root module (framework, CLI, and 21 of the 24
+examples). No other dependencies, ever — that is the point. The nested
+modules carry their dependencies' higher minimums, declared in their
+own `go.mod`: `middlewares/authz` and `examples/all-features` Go
+1.26.2+, `examples/enterprise` Go 1.26.3+, `examples/automation` and
+`bench/` Go 1.27.4+.
 
 ## License
 

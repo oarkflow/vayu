@@ -301,6 +301,12 @@ func SessionSkip(fn func(c Ctx) bool) SessionOption {
 func SessionErrorHandler(fn func(c Ctx, err error) error) SessionOption {
 	return func(c *SessionConfig) { c.ErrorHandler = fn }
 }
+func SessionRequireSigned(v bool) SessionOption {
+	return func(c *SessionConfig) { c.RequireSigned = v }
+}
+func SessionInsecureAllowHTTP(v bool) SessionOption {
+	return func(c *SessionConfig) { c.InsecureAllowHTTP = v }
+}
 func SessionEnabled(v bool) SessionOption {
 	return func(c *SessionConfig) { c.Enabled = middlewareBoolPtr(v) }
 }

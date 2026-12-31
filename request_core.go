@@ -546,9 +546,21 @@ type CookieOptions struct {
 	Secure   bool
 	HTTPOnly bool
 	SameSite string // Lax | Strict | None
+	// Insecure explicitly opts out of the automatic Secure flag that
+	// is otherwise forced on TLS requests, under Config.Hardened, and
+	// for SameSite=None. Local plain-HTTP development only.
+	Insecure bool
 }
 
 func (c *ctx) SetCookieOpts(name, value string, o CookieOptions) {
+	// Secure by default where it matters: a cookie set over TLS, in a
+	// Hardened app, or with SameSite=None (browsers require Secure
+	// there) gets the Secure flag unless Insecure opts out explicitly.
+	hardenedCookies := c.app != nil && c.app.cfg.Hardened && !c.app.cfg.InsecureCookies
+	if !o.Insecure && (o.Secure || c.tlsState != nil || hardenedCookies ||
+		strings.EqualFold(o.SameSite, "None")) {
+		o.Secure = true
+	}
 	if !validHeaderName(name) || !validHeaderValue(o.Path) || !validHeaderValue(o.Domain) || !validHeaderValue(o.SameSite) {
 		return
 	}
@@ -622,9 +634,18 @@ func (s *memorySessions) Get(id string) (map[string]any, bool) {
 	v, ok := s.m[id]
 	return v, ok
 }
+
+const maxMemorySessions = 100000
+
 func (s *memorySessions) Set(id string, data map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.m[id]; !exists && len(s.m) >= maxMemorySessions {
+		for k := range s.m { // evict arbitrary entry; bounded state
+			delete(s.m, k)
+			break
+		}
+	}
 	s.m[id] = data
 }
 func (s *memorySessions) Delete(id string) {
@@ -642,12 +663,32 @@ func randomToken() string {
 }
 
 // Session returns the session map, creating + setting cookie if needed.
+// Deprecated: prefer Sessions middleware. Under Hardened the cookie is
+// signed with Config.AuthSecret and Secure/__Host-; without a secret
+// under Hardened no persistent (unsigned) session is issued.
 func (c *ctx) Session() map[string]any {
 	store := c.app.sessionStore
 	if store == nil {
 		store = defaultSessions
 	}
-	id := c.Cookie("vayu_session")
+	hardened := c.app != nil && c.app.cfg.Hardened
+	secret := ""
+	if c.app != nil {
+		secret = c.app.cfg.AuthSecret
+	}
+	if hardened && secret == "" {
+		return map[string]any{} // ephemeral; unsigned session refused
+	}
+	cfg := SessionConfig{CookieName: "vayu_session", Secret: secret}
+	name, secure := secureSessionCookie(cfg, hardened, c)
+	id := ""
+	if secret != "" {
+		if v, ok := c.SignedCookie(name, secret); ok {
+			id = v
+		}
+	} else {
+		id = c.Cookie(name)
+	}
 	if id != "" {
 		if data, ok := store.Get(id); ok {
 			return data
@@ -656,7 +697,12 @@ func (c *ctx) Session() map[string]any {
 	id = randomToken()
 	data := map[string]any{}
 	store.Set(id, data)
-	c.SetCookieOpts("vayu_session", id, CookieOptions{HTTPOnly: true, SameSite: "Lax", MaxAge: 86400 * 7})
+	opts := CookieOptions{HTTPOnly: true, Secure: secure, SameSite: "Lax", MaxAge: 86400 * 7}
+	if secret != "" {
+		c.SetSignedCookie(name, id, secret, opts)
+	} else {
+		c.SetCookieOpts(name, id, opts)
+	}
 	return data
 }
 
@@ -746,8 +792,30 @@ func (c *ctx) Stream(contentType string, r io.Reader) error {
 }
 
 // Proxy forwards the request to target base URL (reverse proxy).
-func Proxy(target string) Handler {
-	client := &http.Client{Timeout: 30 * time.Second}
+// Authorization/Cookie are stripped by default (untrusted upstream);
+// use ProxyWithOptions with ForwardCredentials for a trusted one.
+// The upstream is operator-configured, so private targets are
+// allowed unless Options.Egress restricts them.
+func Proxy(target string) Handler { return ProxyWithOptions(target, ProxyOptions{}) }
+
+// ProxyOptions configures ProxyWithOptions.
+type ProxyOptions struct {
+	ForwardCredentials bool
+	Egress             *EgressPolicy
+	Timeout            time.Duration
+}
+
+func ProxyWithOptions(target string, opts ProxyOptions) Handler {
+	policy := EgressPolicy{AllowPrivate: true, MaxRedirects: -1}
+	if opts.Egress != nil {
+		policy = *opts.Egress
+	}
+	client := policy.HTTPClient()
+	if opts.Timeout > 0 {
+		client.Timeout = opts.Timeout
+	} else {
+		client.Timeout = 30 * time.Second
+	}
 	return func(c Ctx) error {
 		cc := c.(*ctx)
 		url := strings.TrimSuffix(target, "/") + cc.path
@@ -759,6 +827,10 @@ func Proxy(target string) Handler {
 			return Err(502, "proxy: "+err.Error())
 		}
 		for k, vs := range cc.Headers() {
+			if !opts.ForwardCredentials && (strings.EqualFold(k, "Authorization") ||
+				strings.EqualFold(k, "Cookie") || strings.EqualFold(k, "Proxy-Authorization")) {
+				continue
+			}
 			for _, v := range vs {
 				req.Header.Add(k, v)
 			}
@@ -768,7 +840,7 @@ func Proxy(target string) Handler {
 			return Err(502, "proxy: "+err.Error())
 		}
 		defer resp.Body.Close()
-		data, _ := io.ReadAll(resp.Body)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 		for k, vs := range resp.Header {
 			for _, v := range vs {
 				cc.Append(k, v)

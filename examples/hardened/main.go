@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/oarkflow/vayu"
+	_ "github.com/oarkflow/vayu/mw" // registers the hardener; Hardened refuses to start without it
 )
 
 func main() {
@@ -23,7 +24,12 @@ func main() {
 	metrics := flag.Bool("metrics", false, "mount /metrics")
 	flag.Parse()
 
-	cfg := vayu.Config{Hardened: *hardened, DisableStartupMessage: true}
+	// This example is about network limits, not auth, so it uses the
+	// explicit HardenedNoAuth opt-out (loud warning at startup) and
+	// acknowledges plain HTTP for local use. A real hardened app
+	// sets AuthSecret (>= 32 bytes) and serves TLS instead.
+	cfg := vayu.Config{Hardened: *hardened, HardenedNoAuth: true,
+		AllowPlainHTTP: true, DisableStartupMessage: true}
 	if *noConnCap {
 		cfg.MaxConns = -1 // an explicit negative value wins over Hardened
 	}

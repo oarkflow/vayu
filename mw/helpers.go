@@ -95,25 +95,30 @@ func RedactPII(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func HashPassword(password string) string {
-	salt := vayu.RandomToken()[:16]
-	h := sha256.Sum256([]byte(salt + password))
-	for i := 0; i < 100000; i++ {
-		h = sha256.Sum256(h[:])
-	}
-	return salt + "$" + base64.RawURLEncoding.EncodeToString(h[:])
-}
+// Deprecated: use vayu.HashPasswordPBKDF2. This now delegates to
+// PBKDF2-HMAC-SHA256; the old iterated-SHA256 format is no longer minted.
+func HashPassword(password string) string { return vayu.HashPasswordPBKDF2(password) }
 
+// Deprecated: use vayu.CheckPasswordPBKDF2. Accepts current PBKDF2
+// hashes and, only so existing accounts can log in and be migrated
+// (see vayu.PasswordNeedsRehash), legacy iterated-SHA256 hashes.
 func CheckPassword(password, stored string) bool {
+	if strings.HasPrefix(stored, "pbkdf2$") {
+		return vayu.CheckPasswordPBKDF2(password, stored)
+	}
 	parts := strings.SplitN(stored, "$", 2)
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return false
 	}
 	h := sha256.Sum256([]byte(parts[0] + password))
 	for i := 0; i < 100000; i++ {
 		h = sha256.Sum256(h[:])
 	}
-	return hmac.Equal([]byte(base64.RawURLEncoding.EncodeToString(h[:])), []byte(parts[1]))
+	expect, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil || len(expect) != sha256.Size {
+		return false
+	}
+	return hmac.Equal(h[:], expect)
 }
 
 func ValidateWorkflowInput(def *vayu.WorkflowDef, input vayu.Map) error {

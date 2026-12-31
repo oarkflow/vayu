@@ -35,6 +35,61 @@ func unsafeStr(b []byte) string {
 	return unsafe.String(&b[0], len(b))
 }
 
+// scanOriginTarget reports whether target is origin-form without
+// escapes (leading '/', no '%') and the index of '?' (-1 if none),
+// in a single scan. ok=false sends the caller to full URL parsing,
+// exactly as the previous Contains/IndexByte pair did.
+func scanOriginTarget(target string) (queryIdx int, ok bool) {
+	if len(target) == 0 || target[0] != '/' {
+		return -1, false
+	}
+	queryIdx = -1
+	for i := 1; i < len(target); i++ {
+		switch target[i] {
+		case '%':
+			return -1, false
+		case '?':
+			if queryIdx < 0 {
+				queryIdx = i
+			}
+		}
+	}
+	return queryIdx, true
+}
+
+// trimSpaceFast is bytes.TrimSpace with an ASCII fast path: when both
+// end bytes are ASCII non-space, TrimSpace is the identity. Any other
+// shape (including non-ASCII ends, which may be Unicode space) falls
+// back to bytes.TrimSpace, so results are identical for all inputs.
+func trimSpaceFast(b []byte) []byte {
+	if len(b) == 0 {
+		return b
+	}
+	if isASCIINonSpace(b[0]) && isASCIINonSpace(b[len(b)-1]) {
+		return b
+	}
+	// Common header shape: strip ASCII space/tab only, then confirm
+	// the new ends need no further (Unicode) trimming.
+	lo, hi := 0, len(b)
+	for lo < hi && (b[lo] == ' ' || b[lo] == '\t') {
+		lo++
+	}
+	for hi > lo && (b[hi-1] == ' ' || b[hi-1] == '\t') {
+		hi--
+	}
+	if lo == hi {
+		return b[:0]
+	}
+	if isASCIINonSpace(b[lo]) && isASCIINonSpace(b[hi-1]) {
+		return b[lo:hi]
+	}
+	return bytes.TrimSpace(b)
+}
+
+func isASCIINonSpace(c byte) bool {
+	return c < 0x80 && c != ' ' && c != '\t' && c != '\n' && c != '\v' && c != '\f' && c != '\r'
+}
+
 // parseBuffered parses a request from buf. complete=false means more
 // bytes are needed. Zero-allocation in steady state: path/header
 // values are unsafe views into buf.
@@ -77,10 +132,10 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 	if method == "CONNECT" {
 		c.authority = target
 		c.path = "/" + target
-	} else if len(target) > 0 && target[0] == '/' && !strings.Contains(target, "%") {
-		// Origin-form fast path.
-		if i := strings.IndexByte(target, '?'); i >= 0 {
-			c.path, c.rawQuery = target[:i], target[i+1:]
+	} else if qi, ok := scanOriginTarget(target); ok {
+		// Origin-form fast path (no escapes).
+		if qi >= 0 {
+			c.path, c.rawQuery = target[:qi], target[qi+1:]
 		} else {
 			c.path = target
 		}
@@ -120,8 +175,8 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 			putCtx(c)
 			return nil, 0, false, false, Err(400, "bad header")
 		}
-		key := internHeaderKeyBytes(bytes.TrimSpace(hl[:i]))
-		val := unsafeStr(bytes.TrimSpace(hl[i+1:]))
+		key := internHeaderKeyBytes(trimSpaceFast(hl[:i]))
+		val := unsafeStr(trimSpaceFast(hl[i+1:]))
 		if !c.setCommonHeader(key, val) {
 			c.headers[key] = append(c.headers[key], val)
 		}

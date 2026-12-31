@@ -120,6 +120,7 @@ func TestProductionExtraMiddlewares(t *testing.T) {
 	pApp := vayu.New()
 	MountPprof(pApp)
 	pReq, _ := http.NewRequest("GET", "/debug/pprof/", nil)
+	pReq.RemoteAddr = "127.0.0.1:4000" // internal surface: loopback-or-auth
 	if pResp := pApp.Test(pReq); pResp.Status != 200 || !strings.Contains(pResp.String(), "goroutines:") {
 		t.Fatalf("MountPprof expected 200, got %d %q", pResp.Status, pResp.String())
 	}

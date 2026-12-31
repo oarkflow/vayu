@@ -385,11 +385,11 @@ func TestConfigureTreeAppliesAndOptionsOverride(t *testing.T) {
 	key := store.Create("owner")
 	check("api_key_auth tree", mw.APIKeyAuth(store), getReq("/", map[string]string{"X-Tree-Key": key}), 200, "ok")
 	// JWT tree header/scheme.
-	token, err := JWTSign("s3cret", vayu.Map{"sub": "u1"}, time.Hour)
+	token, err := JWTSign("s3cret-but-at-least-32-bytes-long!!", vayu.Map{"sub": "u1"}, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("jwt tree", mw.JWTAuth("s3cret"), getReq("/", map[string]string{"X-JWT": "Token " + token}), 200, "ok")
+	check("jwt tree", mw.JWTAuth("s3cret-but-at-least-32-bytes-long!!"), getReq("/", map[string]string{"X-JWT": "Token " + token}), 200, "ok")
 	// Body limit / method override / rewrite / www from tree.
 	postReq, _ := http.NewRequest("POST", "/", strings.NewReader("hello"))
 	check("body_limit tree", mw.BodyLimit(), postReq, 413, "tree big")

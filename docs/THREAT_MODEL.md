@@ -20,15 +20,15 @@ All limits marked (H) are off by default and enabled together by
 | HTTP/3 / QUIC | 3x anti-amplification before validation, QPACK varints bounded, stream reassembly caps, idle reaping | `quic.go`, `http3.go` |
 | WebSocket | `WebSocketMaxMessageBytes` (16 MiB), masked client frames required, `UpgradeTimeout` | `websocket.go` |
 | WebTransport | 64 server-opened streams/conn, 32 unaccepted streams/session, 1 MiB unread per stream | `webtransport_streams.go` |
-| MQTT | `MaxPacketBytes` 1 MiB, `MaxClients` 1024, bounded sessions and subscriptions | `protocols/mqtt` |
+| MQTT | `MaxPacketBytes` 1 MiB, `MaxClients` 1024, bounded sessions/subscriptions, topic ACLs (`Broker.ACL`/`TopicPatternACL`), authenticated-principal provenance | `protocols/mqtt` |
 | CoAP | 64 KiB datagram buffer, fuzzed parser | `protocols/coap` |
 | DTLS | stateless cookie before any per-peer state, `MaxPeers`, `PeerIdleTimeout`, handshake reassembly bounded | `protocols/dtls` |
 | TCP connections (H) | `MaxConns` 100000 (negative = unlimited), optional `MaxConnsPerIP`, all transports (goroutine, epoll, kqueue, io_uring, IOCP); excess gets 503 | `conn_limits.go` |
 | Request body (H) | per-32 KiB deadline = 5s + chunk at `MinBodyRate` (default 1 KiB/s): trickled bodies get 408, slow steady uploads pass | `server.go` |
-| TLS | floor TLS 1.2 on `StartTLSConfig` (HTTP/3: 1.3); handshake bounded by `ReadHeaderTimeout` | `server.go` |
+| TLS | `StartTLS` TLS 1.3-only, PQ-hybrid inherited (CurvePreferences nil) + negotiation telemetry; TLS 1.2 only on named `LegacyTLSListener`; ECH supported | `server.go`, `transport_profile.go` |
 | WebSocket origin (H) | cross-origin upgrades rejected (403) unless in `WebSocketAllowedOrigins` | `websocket.go` |
 | QUIC state (H caps; Initial size and migration checks always on) | Initials < 1200 bytes dropped, `QUICMaxConns` 10000, automatic Retry at half full, 4096 concurrent datagram handlers, migration only after an authenticated new packet | `http3.go` |
-| HTTP/3 0-RTT | only GET/HEAD/OPTIONS/QUERY served from early data; others get 425 (replay defense) | `http3_early.go` |
+| HTTP/3 0-RTT | per-route `Route.ReplaySafe()` only, never with Authorization; everything else 425 | `http3_early.go`, `transport_profile.go` |
 | HTTP/2 resets | client RST_STREAM and server-sent RST_STREAM (MadeYouReset) budgets | `http2.go` |
 | Admin surfaces | `MountStats`, `/_vayu/*`, `/admin` loopback only; `...WithAuth` variants for remote | `ops.go`, `compliance.go` |
 | Observability | route labels are matched patterns only; log paths stripped of control characters | `observability.go`, `mw/logger` |
@@ -66,3 +66,14 @@ All limits marked (H) are off by default and enabled together by
 ## Verification
 `go test -race ./...`, fuzz targets (`fuzz_test.go`, `protocols/*/fuzz_test.go`)
 run 2 min each in CI; run longer locally before releases.
+
+## Kavach additions (v7.3.0)
+
+Authority is capability-scoped (`Require`/`Cap`), egress goes through
+one resolve-validate-pin-dial plane (SSRF/rebinding, credential
+origin-binding), workflows are signed + grant-scoped with redacted
+traces and an encrypted journal option, MCP tools are allowlisted with
+caller identity, and security events anchor in a signed Merkle ledger.
+Residual risks are listed in docs/STATUS.md (no independent audit;
+in-process code is trusted unless compartmented; revocation is
+epoch/TTL; several privacy/IoT wire formats are labelled subsets).

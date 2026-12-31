@@ -197,9 +197,12 @@ func newEnterpriseApp() (*vayu.App, *vayu.WebhookDispatcher, string) {
 			return LoginRes{}, vayu.NewError("unauthorized", "invalid credentials")
 		}
 		lockout.Success(req.Username)
+		// Tenant is bound from the authenticated JWT claim (Kavach);
+		// client-supplied X-Tenant-ID headers are ignored.
 		tok, err := mw.JWTSign(jwtSecret, vayu.Map{
-			"sub":  req.Username,
-			"role": "admin",
+			"sub":    req.Username,
+			"role":   "admin",
+			"tenant": "acme",
 		}, time.Hour)
 		if err != nil {
 			return LoginRes{}, err

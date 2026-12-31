@@ -133,6 +133,9 @@ func (a *App) checkProtocols() error {
 
 // Start starts listening without blocking (tests, embedding).
 func (a *App) Start(addr string) error {
+	if err := a.checkPlainHTTP(); err != nil {
+		return err
+	}
 	if err := a.startup(); err != nil {
 		return err
 	}
@@ -162,9 +165,13 @@ func (a *App) StartTLS(addr, certFile, keyFile string) error {
 	if err != nil {
 		return err
 	}
+	// Kavach secure default: TLS 1.3 only, CurvePreferences left nil
+	// (PQ hybrid inherited). TLS 1.2 is available only on the
+	// explicitly named LegacyTLSListener (transport_profile.go).
 	return a.StartTLSConfig(addr, &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"h2", "http/1.1"},
 	})
 }
@@ -762,8 +769,9 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 			buf = append(buf, cachedDate()...)
 			buf = append(buf, "\r\n"...)
 		}
+		bodyLen := c.respLen()
 		ct := c.contentType
-		if ct == "" && c.respLen() > 0 {
+		if ct == "" && bodyLen > 0 {
 			ct = "text/plain; charset=utf-8"
 		}
 		if ct != "" {
@@ -772,7 +780,7 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 			buf = append(buf, "\r\n"...)
 		}
 		buf = append(buf, "Content-Length: "...)
-		buf = strconv.AppendInt(buf, int64(c.respLen()), 10)
+		buf = strconv.AppendInt(buf, int64(bodyLen), 10)
 		buf = append(buf, "\r\n\r\n"...)
 		buf = c.appendRespBody(buf)
 		_, err := bw.Write(buf)
@@ -978,6 +986,46 @@ func internMethodBytes(b []byte) string {
 }
 
 func internHeaderKeyBytes(b []byte) string {
+	// Switch on the common canonical/title forms first: length +
+	// memcmp dispatch beats hashing the key into commonHeaderKeys.
+	// The map remains the fallback for every other spelling, so the
+	// result is identical for all inputs.
+	switch string(b) {
+	case "host", "Host":
+		return "host"
+	case "content-type", "Content-Type":
+		return "content-type"
+	case "content-length", "Content-Length":
+		return "content-length"
+	case "user-agent", "User-Agent":
+		return "user-agent"
+	case "accept", "Accept":
+		return "accept"
+	case "accept-encoding", "Accept-Encoding":
+		return "accept-encoding"
+	case "accept-language", "Accept-Language":
+		return "accept-language"
+	case "authorization", "Authorization":
+		return "authorization"
+	case "cookie", "Cookie":
+		return "cookie"
+	case "connection", "Connection":
+		return "connection"
+	case "transfer-encoding", "Transfer-Encoding":
+		return "transfer-encoding"
+	case "cache-control", "Cache-Control":
+		return "cache-control"
+	case "referer", "Referer":
+		return "referer"
+	case "origin", "Origin":
+		return "origin"
+	case "x-request-id", "X-Request-Id":
+		return "x-request-id"
+	case "if-none-match", "If-None-Match":
+		return "if-none-match"
+	case "if-modified-since", "If-Modified-Since":
+		return "if-modified-since"
+	}
 	// string(b) in map lookup does not allocate.
 	if v, ok := commonHeaderKeys[string(b)]; ok {
 		return v

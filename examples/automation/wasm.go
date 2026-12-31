@@ -63,8 +63,8 @@ func setupWasmSecurity(app *vayu.App, publicDir string) vayu.Middleware {
 	wasmSessions := vayu.NewWasmSessionStore(15*time.Minute, manifest.WasmSHA256, manifest.MainJSSHA)
 	app.Post("/wasm/handshake", vayu.WasmHandshakeHandler(wasmSessions))
 
-	return vayu.WasmClientAuth(vayu.WasmClientAuthConfig{
-		Module:          wasmMod,
+	// Cooperative-client obfuscation only, NOT attestation.
+	return vayu.CooperativeClientAuth(vayu.WasmClientAuthConfig{
 		Sessions:        wasmSessions,
 		Window:          60 * time.Second,
 		EncryptResponse: true,
@@ -72,34 +72,25 @@ func setupWasmSecurity(app *vayu.App, publicDir string) vayu.Middleware {
 }
 
 // buildPolicyWasm produces a standard WebAssembly module valid in both vayu and browsers:
-// - ZERO static secrets embedded (keys are injected at runtime via set_session_key after ECDH P-256)
-// - Exports: "memory", "inspect_request", "inspect_response", "xor_crypt", "mac_tag", "mac_tag_hi", "set_session_key"
+// buildPolicyWasm produces the server-side policy module only
+// (inspect_request/inspect_response). Client signing/encryption is
+// standard WebCrypto HKDF+HMAC-SHA256+AES-GCM — no custom XOR/MAC.
 func buildPolicyWasm() []byte {
 	var w bytes.Buffer
 	w.Write([]byte("\x00asm\x01\x00\x00\x00"))
-
 	var typeSec bytes.Buffer
-	typeSec.WriteByte(4)
+	typeSec.WriteByte(2)
 	typeSec.Write([]byte{0x60, 2, 0x7f, 0x7f, 1, 0x7f})
 	typeSec.Write([]byte{0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f})
-	typeSec.Write([]byte{0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0})
-	typeSec.Write([]byte{0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f})
 	writeSec(&w, 1, typeSec.Bytes())
-
-	writeSec(&w, 3, []byte{6, 0, 1, 2, 3, 3, 2})
+	writeSec(&w, 3, []byte{2, 0, 1})
 	writeSec(&w, 5, []byte{1, 0x00, 0x01})
-
 	var expSec bytes.Buffer
-	expSec.WriteByte(7)
+	expSec.WriteByte(3)
 	writeExport(&expSec, "memory", 0x02, 0)
 	writeExport(&expSec, "inspect_request", 0x00, 0)
 	writeExport(&expSec, "inspect_response", 0x00, 1)
-	writeExport(&expSec, "xor_crypt", 0x00, 2)
-	writeExport(&expSec, "mac_tag", 0x00, 3)
-	writeExport(&expSec, "mac_tag_hi", 0x00, 4)
-	writeExport(&expSec, "set_session_key", 0x00, 5)
 	writeSec(&w, 7, expSec.Bytes())
-
 	f0 := encodeFuncBody(nil, func(b *bytes.Buffer) {
 		b.Write([]byte{0x20, 0x00, 0x2d, 0x00, 0x00})
 		emitI32Const(b, 'D')
@@ -118,86 +109,14 @@ func buildPolicyWasm() []byte {
 		emitI32Const(b, 0)
 		b.WriteByte(0x0b)
 	})
-	f2 := encodeFuncBody([]byte{3, 0x7f}, func(b *bytes.Buffer) {
-		emitI32Const(b, 256)
-		b.Write([]byte{0x28, 0x02, 0x00, 0x21, 0x06})
-		emitI32Const(b, 0)
-		b.Write([]byte{0x21, 0x04})
-		b.Write([]byte{0x02, 0x40, 0x03, 0x40})
-		b.Write([]byte{0x20, 0x04, 0x20, 0x01, 0x4e, 0x0d, 0x01})
-		b.Write([]byte{0x20, 0x02, 0x20, 0x06, 0x73})
-		b.Write([]byte{0x20, 0x03})
-		emitI32Const(b, -0x61c8864f)
-		b.Write([]byte{0x6c, 0x6a})
-		b.Write([]byte{0x20, 0x04})
-		emitI32Const(b, -0x7a143595)
-		b.Write([]byte{0x6c, 0x6a})
-		b.Write([]byte{0x22, 0x05})
-		b.Write([]byte{0x20, 0x05})
-		emitI32Const(b, 13)
-		b.Write([]byte{0x76, 0x73})
-		emitI32Const(b, -0x3d4d51cb)
-		b.Write([]byte{0x6c, 0x22, 0x05})
-		b.Write([]byte{0x20, 0x05})
-		emitI32Const(b, 16)
-		b.Write([]byte{0x76, 0x73, 0x21, 0x05})
-		b.Write([]byte{0x20, 0x00, 0x20, 0x04, 0x6a})
-		b.Write([]byte{0x20, 0x00, 0x20, 0x04, 0x6a, 0x2d, 0x00, 0x00})
-		b.Write([]byte{0x20, 0x05})
-		emitI32Const(b, 0xff)
-		b.Write([]byte{0x71, 0x73})
-		b.Write([]byte{0x3a, 0x00, 0x00})
-		b.Write([]byte{0x20, 0x04})
-		emitI32Const(b, 1)
-		b.Write([]byte{0x6a, 0x21, 0x04})
-		b.Write([]byte{0x0c, 0x00, 0x0b, 0x0b})
-	})
-	f3 := buildMacFunc(256, 260, 0x01000193, -0x7a143595)
-	f4 := buildMacFunc(264, 268, -0x7a143595, -0x3d4d51cb)
-	f5 := encodeFuncBody(nil, func(b *bytes.Buffer) {
-		for idx := int32(0); idx < 4; idx++ {
-			emitI32Const(b, 256+idx*4)
-			b.Write([]byte{0x20, byte(idx), 0x36, 0x02, 0x00})
-		}
-	})
-
 	var codeSec bytes.Buffer
-	codeSec.WriteByte(6)
-	for _, fn := range [][]byte{f0, f1, f2, f3, f4, f5} {
+	codeSec.WriteByte(2)
+	for _, fn := range [][]byte{f0, f1} {
 		codeSec.Write(uleb(uint32(len(fn))))
 		codeSec.Write(fn)
 	}
 	writeSec(&w, 10, codeSec.Bytes())
 	return w.Bytes()
-}
-
-func buildMacFunc(offA, offB int32, prime1, prime2 int32) []byte {
-	return encodeFuncBody([]byte{2, 0x7f}, func(b *bytes.Buffer) {
-		emitI32Const(b, offA)
-		b.Write([]byte{0x28, 0x02, 0x00})
-		emitI32Const(b, offB)
-		b.Write([]byte{0x28, 0x02, 0x00, 0x73})
-		b.Write([]byte{0x20, 0x02, 0x73, 0x20, 0x03, 0x73, 0x21, 0x05})
-		emitI32Const(b, 0)
-		b.Write([]byte{0x21, 0x04})
-		b.Write([]byte{0x02, 0x40, 0x03, 0x40})
-		b.Write([]byte{0x20, 0x04, 0x20, 0x01, 0x4e, 0x0d, 0x01})
-		b.Write([]byte{0x20, 0x05, 0x20, 0x00, 0x20, 0x04, 0x6a, 0x2d, 0x00, 0x00, 0x73})
-		emitI32Const(b, prime1)
-		b.Write([]byte{0x6c, 0x21, 0x05})
-		b.Write([]byte{0x20, 0x04})
-		emitI32Const(b, 1)
-		b.Write([]byte{0x6a, 0x21, 0x04})
-		b.Write([]byte{0x0c, 0x00, 0x0b, 0x0b})
-		b.Write([]byte{0x20, 0x05, 0x20, 0x05})
-		emitI32Const(b, 15)
-		b.Write([]byte{0x76, 0x73})
-		emitI32Const(b, prime2)
-		b.Write([]byte{0x6c, 0x22, 0x05})
-		b.Write([]byte{0x20, 0x05})
-		emitI32Const(b, 13)
-		b.Write([]byte{0x76, 0x73})
-	})
 }
 
 func encodeFuncBody(locals []byte, fn func(*bytes.Buffer)) []byte {

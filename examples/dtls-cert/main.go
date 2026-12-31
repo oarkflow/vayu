@@ -1,7 +1,8 @@
 // dtls-cert serves CoAP over certificate-authenticated DTLS 1.2
 // (TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256) with a self-signed P-256
 // certificate generated at start-up. The certificate is written to
-// $DTLS_CERT_OUT (default ./dtls-cert.pem) so clients can pin it.
+// $DTLS_CERT_OUT (default ./dtls-cert.pem) so clients can pin it. An
+// existing file is never overwritten unless DTLS_CERT_FORCE=1 is set.
 package main
 
 import (
@@ -42,7 +43,18 @@ func main() {
 	if out == "" {
 		out = "dtls-cert.pem"
 	}
-	if err := os.WriteFile(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
+	if os.Getenv("DTLS_CERT_FORCE") == "1" {
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(out, flags, 0o644)
+	if err != nil {
+		log.Fatalf("writing %s: %v (refusing to overwrite an existing file; set DTLS_CERT_FORCE=1 or DTLS_CERT_OUT to another path)", out, err)
+	}
+	if _, err := f.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); err != nil {
+		log.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
 		log.Fatal(err)
 	}
 	addr := os.Getenv("ADDR")

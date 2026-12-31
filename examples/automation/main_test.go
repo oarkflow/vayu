@@ -458,36 +458,6 @@ func TestSeamlessWSBrokerSSEAndWorkflow(t *testing.T) {
 	}
 }
 
-func goRefCrypt(keys [4]uint32, in []byte, nonce, ts uint32) []byte {
-	sec0 := keys[0]
-	out := make([]byte, len(in))
-	for i := 0; i < len(in); i++ {
-		s := (nonce ^ sec0) + ts*0x9e3779b1 + uint32(i)*0x85ebca6b
-		s = (s ^ (s >> 13)) * 0xc2b2ae35
-		s = s ^ (s >> 16)
-		out[i] = in[i] ^ byte(s&0xff)
-	}
-	return out
-}
-
-func goRefMacHalf(in []byte, kA, kB, p1, p2, nonce, ts uint32) uint32 {
-	h := kA ^ kB ^ nonce ^ ts
-	for _, b := range in {
-		h = (h ^ uint32(b)) * p1
-	}
-	h = (h ^ (h >> 15)) * p2
-	return h ^ (h >> 13)
-}
-
-func goRefMacHex(keys [4]uint32, in []byte, nonce, ts uint32) string {
-	lo := goRefMacHalf(in, keys[0], keys[1], 0x01000193, 0x85ebca6b, nonce, ts)
-	hi := goRefMacHalf(in, keys[2], keys[3], 0x85ebca6b, 0xc2b2ae35, nonce, ts)
-	var tag [8]byte
-	binary.BigEndian.PutUint32(tag[0:4], hi)
-	binary.BigEndian.PutUint32(tag[4:8], lo)
-	return hex.EncodeToString(tag[:])
-}
-
 func TestAutomationWasmSecuredRequestResponse(t *testing.T) {
 	app, state := newAutomationApp()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -562,52 +532,46 @@ func TestAutomationWasmSecuredRequestResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kh := sha256.New()
-	_, _ = kh.Write(shared)
-	_, _ = kh.Write([]byte(hs.SessionID))
-	_, _ = kh.Write([]byte(wasmHex))
-	_, _ = kh.Write([]byte(jsHex))
-	digest := kh.Sum(nil)
-	keys := [4]uint32{
-		binary.LittleEndian.Uint32(digest[0:4]),
-		binary.LittleEndian.Uint32(digest[4:8]),
-		binary.LittleEndian.Uint32(digest[8:12]),
-		binary.LittleEndian.Uint32(digest[12:16]),
+	sessionKey, err := vayu.DeriveCooperativeKey(shared, hs.SessionID, wasmHex, jsHex)
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	host := ln.Addr().String()
 	sendSecured := func(path string, plain []byte, nonce32 uint32, tamper bool) (int, string) {
-		nonceHex := fmt.Sprintf("%08x", nonce32)
-		ts32 := uint32(time.Now().Unix())
-		tsStr := fmt.Sprintf("%d", ts32)
-		cipher := goRefCrypt(keys, plain, nonce32, ts32)
-		msg := append([]byte("POST\n"+path+"\n"+tsStr+"\n"+nonceHex+"\n"), cipher...)
-		sig := goRefMacHex(keys, msg, nonce32, ts32)
+		nonceHex := fmt.Sprintf("%032x", nonce32)
+		tsStr := fmt.Sprintf("%d", time.Now().Unix())
+		aad := vayu.CooperativeCanonical("POST", host, path, "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, nil)
+		cipher, err := vayu.CooperativeEncrypt(sessionKey, plain, aad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := vayu.CooperativeSign(sessionKey, "POST", host, path, "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, cipher)
 		if tamper && len(cipher) > 0 {
 			cipher[0] ^= 0x01
 		}
 		res, err := client.DoResponse(ctx, vayu.ClientRequest{
-			Method: "POST",
-			URL:    base + path,
-			Body:   cipher,
+			Method: "POST", URL: base + path, Body: cipher,
 			Headers: map[string]string{
-				"X-Vayu-Client":    "wasm-v1",
-				"X-Vayu-Session":   hs.SessionID,
-				"X-Vayu-Timestamp": tsStr,
-				"X-Vayu-Nonce":     nonceHex,
-				"X-Vayu-Signature": sig,
-				"X-Vayu-Encrypted": "1",
+				"Content-Type":  "application/octet-stream",
+				"X-Vayu-Client": "cooperative-v2", "X-Vayu-Session": hs.SessionID,
+				"X-Vayu-Timestamp": tsStr, "X-Vayu-Nonce": nonceHex,
+				"X-Vayu-Signature": sig, "X-Vayu-Encrypted": "aesgcm-v2",
 			},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if res.Status == 200 {
-			respNonce := nonce32 ^ 0xA5A5A5A5
-			respMsg := append([]byte("200\n"+tsStr+"\n"+nonceHex+"\n"), res.Body...)
-			if res.Header("X-Vayu-Resp-Sig") != goRefMacHex(keys, respMsg, respNonce, ts32) {
+			expect := vayu.CooperativeSign(sessionKey, "200", host, path, "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, res.Body)
+			if res.Header("X-Vayu-Resp-Sig") != expect {
 				t.Fatalf("response signature mismatch on %s", path)
 			}
-			return res.Status, string(goRefCrypt(keys, res.Body, respNonce, ts32))
+			raad := vayu.CooperativeCanonical("200", host, path, "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, nil)
+			plainResp, err := vayu.CooperativeDecrypt(sessionKey, res.Body, raad)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return res.Status, string(plainResp)
 		}
 		return res.Status, string(res.Body)
 	}

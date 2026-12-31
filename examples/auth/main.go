@@ -35,9 +35,13 @@ func main() {
 	// rate limit, signed session cookies, CSRF, default-deny auth
 	// on every page + API endpoint except Skip() routes.
 	app := vayu.New(vayu.Config{
-		AppName:    "auth-example",
-		Hardened:   true,
-		AuthSecret: "change-me-in-production-use-env",
+		AppName:  "auth-example",
+		Hardened: true,
+		// >= 32 bytes, from the environment in production.
+		AuthSecret: "change-me-in-production-use-env-please",
+		// Local plain-HTTP example only; production uses ListenTLS.
+		AllowPlainHTTP:  true,
+		InsecureCookies: true, // local plain-HTTP only; Secure is forced otherwise
 	})
 	app.MountHealth()
 	mw.SkipRoute(app, "GET", "/healthz")
@@ -65,7 +69,7 @@ func main() {
 			return vayu.Err(409, "email already registered")
 		}
 		seq++
-		u := &user{ID: seq, Email: email, Name: name, Password: mw.HashPassword(pw)}
+		u := &user{ID: seq, Email: email, Name: name, Password: vayu.HashPasswordPBKDF2(pw)}
 		users[email] = u
 		mw.LoginUser(c, u.ID) // regenerates session ID
 		c.Sess().Set("name", name)
@@ -91,7 +95,7 @@ func main() {
 		mu.Lock()
 		u := users[email]
 		mu.Unlock()
-		if u == nil || !mw.CheckPassword(pw, u.Password) {
+		if u == nil || !vayu.CheckPasswordPBKDF2(pw, u.Password) {
 			lockout.Fail(email)
 			return vayu.Err(401, "invalid credentials")
 		}

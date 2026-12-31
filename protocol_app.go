@@ -80,7 +80,7 @@ func (a *App) dispatchMQTT(msg mqtt.Message, retain bool, src mqtt.ClientInfo) {
 		if id == "" {
 			id = src.ID
 		}
-		c.principal = Principal{ID: id, Name: src.Username, Authenticated: src.Username != ""}
+		c.principal = Principal{ID: id, Name: src.Username, Authenticated: src.Authenticated}
 		// Run the handler through global middleware + hooks, the
 		// same chain HTTP routes get. Topic handlers are not in
 		// the HTTP router, so dispatch() is bypassed deliberately.

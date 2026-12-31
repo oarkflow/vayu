@@ -13,6 +13,13 @@ type Config struct {
 	Timeout     time.Duration
 	Skip        func(c vayu.Ctx) bool
 	Enabled     *bool
+	// ForwardCredentials sends Authorization/Cookie to the upstream.
+	// Default false: upstreams are untrusted with caller credentials
+	// unless the operator explicitly trusts them (Kavach).
+	ForwardCredentials bool
+	// Egress restricts upstream dials (allowlist/private denial).
+	// Nil = operator-configured upstream, private allowed, pinned IP.
+	Egress *vayu.EgressPolicy
 }
 
 type Option func(*Config)
@@ -21,6 +28,10 @@ func StripPrefix(p string) Option          { return func(c *Config) { c.StripPre
 func Timeout(d time.Duration) Option       { return func(c *Config) { c.Timeout = d } }
 func Enabled(v bool) Option                { return func(c *Config) { c.Enabled = &v } }
 func Skip(fn func(c vayu.Ctx) bool) Option { return func(c *Config) { c.Skip = fn } }
+func ForwardCredentials(v bool) Option {
+	return func(c *Config) { c.ForwardCredentials = v }
+}
+func EgressPolicy(p vayu.EgressPolicy) Option { return func(c *Config) { c.Egress = &p } }
 
 // Proxy forwards requests to upstreams using round-robin selection and a pooled HTTP transport.
 func New(upstreams []string, opts ...Option) vayu.Middleware {
@@ -60,6 +71,10 @@ func New(upstreams []string, opts ...Option) vayu.Middleware {
 				if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") {
 					continue
 				}
+				if !cfg.ForwardCredentials && (strings.EqualFold(k, "Authorization") ||
+					strings.EqualFold(k, "Cookie") || strings.EqualFold(k, "Proxy-Authorization")) {
+					continue
+				}
 				hdrs[k] = vs
 			}
 			if ip := c.RemoteIP(); ip != "" {
@@ -72,7 +87,11 @@ func New(upstreams []string, opts ...Option) vayu.Middleware {
 			if h := c.Host(); h != "" {
 				hdrs["X-Forwarded-Host"] = []string{h}
 			}
-			resp, err := vayu.SendRawHTTP(c.Context(), c.Method(), base+path, hdrs, c.Body(), cfg.Timeout, nil)
+			policy := vayu.EgressPolicy{AllowPrivate: true, MaxBytes: -1}
+			if cfg.Egress != nil {
+				policy = *cfg.Egress
+			}
+			resp, err := vayu.SendRawHTTPWithPolicy(c.Context(), policy, c.Method(), base+path, hdrs, c.Body(), cfg.Timeout, nil)
 			if err != nil {
 				return vayu.Err(502, "upstream error: "+err.Error())
 			}

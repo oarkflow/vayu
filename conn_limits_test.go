@@ -79,7 +79,14 @@ func TestHardeningIsOptIn(t *testing.T) {
 
 // A Hardened app serves normally and enforces the origin check it switched on.
 func TestHardenedAppServesAndEnforces(t *testing.T) {
-	app := New(Config{Hardened: true})
+	// Hardened is fail-closed: it needs a registered hardener (the mw
+	// import in real apps), a >=32-byte secret, and plain-HTTP
+	// acknowledgement. Register a no-op hardener for this test.
+	prev := hardenerFn
+	hardenerFn = func(a *App, secret string) {}
+	defer func() { hardenerFn = prev }()
+	app := New(Config{Hardened: true, AllowPlainHTTP: true,
+		AuthSecret: "0123456789abcdef0123456789abcdef"})
 	app.Get("/", func(c Ctx) error { return c.SendString("ok") })
 	app.Get("/ws", func(c Ctx) error { _, err := c.WebSocket(); return err })
 	base := startTestApp(t, app)

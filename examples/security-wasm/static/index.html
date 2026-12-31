@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vayu WASM Anti-MITM Security Console</title>
+  <title>Vayu Cooperative-Client Signing (not attestation) Console</title>
   <style>
     :root { color-scheme: dark light; font-family: system-ui, -apple-system, sans-serif; }
     body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
@@ -16,7 +16,7 @@
   </style>
 </head>
 <body>
-  <h1>Vayu WASM Anti-MITM Security <span id="wasm-status" class="badge">Loading WASM...</span></h1>
+  <h1>Vayu Cooperative-Client Signing (not attestation) <span id="wasm-status" class="badge">Loading WASM...</span></h1>
   <p>Requests to <code>/api/orders</code> are encrypted and signed inside <code>/security.wasm</code>. The Vayu server verifies the WASM signature, enforces anti-replay nonces, decrypts in its own WASM sandbox, and signs + encrypts the response back.</p>
 
   <div class="card">
@@ -24,10 +24,10 @@
     <div class="row">
       <input id="item" value="keyboard" placeholder="Item">
       <input id="amount" type="number" value="149.5" step="0.5" placeholder="Amount">
-      <button id="btn-api-order">Send WASM Encrypted Order (200)</button>
-      <button id="btn-mitm">Simulate MITM Tamper (401)</button>
+      <button id="btn-api-order">Send Signed+Encrypted Order (200)</button>
+      <button id="btn-mitm">Simulate Tamper (401)</button>
       <button id="btn-replay">Simulate Replay Attack (409)</button>
-      <button id="btn-unauth">Send Raw Unattested Fetch (401)</button>
+      <button id="btn-unauth">Send Raw Unsigned Fetch (401)</button>
     </div>
   </div>
 

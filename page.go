@@ -167,7 +167,8 @@ func (a *App) Page(path, templateName string, data func(c Ctx) (any, error)) *Ro
 }
 
 // Static serves files from dir under prefix, with ETag + cache headers.
-// Path traversal is rejected.
+// Path traversal, dotfiles and symlink escapes are rejected
+// (ServeContainedFile, shared with mw/staticprecompressed).
 func (a *App) Static(prefix, dir string) {
 	prefix = "/" + strings.Trim(prefix, "/")
 	handler := func(c Ctx) error {
@@ -176,33 +177,7 @@ func (a *App) Static(prefix, dir string) {
 		if rel == "" {
 			rel = strings.TrimPrefix(cc.path, prefix)
 		}
-		rel = strings.TrimPrefix(filepath.Clean("/"+rel), "/")
-		local := filepath.FromSlash(rel)
-		if !filepath.IsLocal(local) || local == "." {
-			return Err(403, "forbidden")
-		}
-		for _, seg := range strings.Split(rel, "/") {
-			// Never serve dotfiles (.env, .git/...); ACME's .well-known is the exception.
-			if strings.HasPrefix(seg, ".") && seg != ".well-known" {
-				return Err(404, "not found")
-			}
-		}
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			return Err(404, "not found")
-		}
-		defer root.Close()
-		f, err := root.Open(local)
-		if err != nil {
-			return Err(404, "not found")
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || info.IsDir() {
-			return Err(404, "not found")
-		}
-		ct := mime.TypeByExtension(filepath.Ext(local))
-		return cc.serveFile(f, info, ct, "public, max-age=3600")
+		return ServeContainedFile(c, dir, rel)
 	}
 	a.Get(prefix+"/*wildcard", handler)
 }

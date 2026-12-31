@@ -264,6 +264,9 @@ func (a *App) startup() error {
 		return nil
 	}
 	a.mu.Unlock()
+	if err := a.validateSecurityStartup(); err != nil {
+		return err
+	}
 	if err := a.ValidateArchitecture(); err != nil {
 		return err
 	}
@@ -292,6 +295,7 @@ func (a *App) shutdownExtensions() {
 // ordering constraints (RegisterMiddlewareMeta) can be validated
 // at startup. Plain Use() middleware is unnamed and unconstrained.
 func (a *App) UseNamed(name string, mw Middleware) *App {
+	a.noteLateUse() // same late-Use rule as Use(): see App.Use
 	a.middleware = append(a.middleware, mw)
 	a.middlewareNames = append(a.middlewareNames, name)
 	return a

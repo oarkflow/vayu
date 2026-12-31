@@ -52,6 +52,52 @@ func serveCoAPDTLS(pc net.PacketConn, cfg DTLSConfig, dispatch func(req *coap.Re
 	}
 }
 
+// ServeCoAPDTLSPSKPeer is ServeCoAPDTLSPSK with the authenticated peer
+// identity (PSK identity, negotiated suite, forward secrecy) passed to
+// the handler — per-device authorization needs it. Set
+// cfg.EnableECDHEPSK / cfg.RequireECDHEPSK for forward secrecy.
+func ServeCoAPDTLSPSKPeer(addr string, cfg DTLSConfig, handler CoAPPeerHandler) error {
+	pc, err := net.ListenPacket("udp", addr)
+	if err != nil {
+		return err
+	}
+	defer pc.Close()
+	return serveCoAPDTLSPeer(pc, cfg, handler)
+}
+
+// ServeCoAPDTLSGuarded is ServeCoAPDTLSPSKPeer with CoAP dedup +
+// per-peer rate limiting (CoAPGuard) in front of the handler.
+func ServeCoAPDTLSGuarded(addr string, cfg DTLSConfig, guard *CoAPGuard, handler CoAPPeerHandler) error {
+	return ServeCoAPDTLSPSKPeer(addr, cfg, GuardedCoAPPeerHandler(guard, handler))
+}
+
+func serveCoAPDTLSPeer(pc net.PacketConn, cfg DTLSConfig, handler CoAPPeerHandler) error {
+	l := dtls.NewListener(pc, cfg)
+	defer l.Close()
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return err
+		}
+		go func() {
+			defer conn.Close()
+			peer := PeerIdentity{
+				Identity:      conn.PeerIdentity(),
+				RemoteAddr:    conn.RemoteAddr().String(),
+				CipherSuite:   conn.CipherSuite(),
+				ForwardSecret: conn.ForwardSecret(),
+			}
+			serveDTLSConn(conn, func(req *coap.Request, remote net.Addr) ([]byte, byte) {
+				gr := &CoAPGuardRequest{Type: req.Type, Code: req.Code, MID: req.MID, Token: req.Token, Path: req.Path}
+				return handler(peer, gr, req.Payload)
+			})
+		}()
+	}
+}
+
 func serveDTLSConn(conn *dtls.Conn, dispatch func(req *coap.Request, remote net.Addr) ([]byte, byte)) {
 	buf := make([]byte, 65535)
 	for {

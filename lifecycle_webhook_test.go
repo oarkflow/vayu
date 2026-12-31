@@ -106,6 +106,9 @@ func TestWebhookDispatcherRetrySignAndDrain(t *testing.T) {
 
 	delivered := make(chan int, 1)
 	disp := NewWebhookDispatcher(WebhookDispatcherConfig{
+		// Loopback receiver: explicit AllowPrivate opt-in (Kavach
+		// webhook default denies private targets).
+		Egress:      &EgressPolicy{AllowPrivate: true},
 		Workers:     2,
 		MaxRetries:  2,
 		BaseBackoff: 15 * time.Millisecond,

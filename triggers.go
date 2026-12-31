@@ -1,10 +1,9 @@
 package vayu
 
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -79,7 +78,14 @@ func (a *App) FileWatchTrigger(path string, interval time.Duration, h Handler) {
 
 // HTTPPollTrigger GETs a URL on an interval and runs handler with the
 // response body when it changes (or every time if onlyOnChange=false).
+// HTTPPollTrigger polls under the default egress policy
+// (private/loopback/metadata denied). Use HTTPPollTriggerWithPolicy
+// with AllowPrivate for trusted internal endpoints.
 func (a *App) HTTPPollTrigger(url string, interval time.Duration, onlyOnChange bool, h Handler) {
+	a.HTTPPollTriggerWithPolicy(url, interval, onlyOnChange, EgressPolicy{MaxBytes: 1 << 20}, h)
+}
+
+func (a *App) HTTPPollTriggerWithPolicy(url string, interval time.Duration, onlyOnChange bool, policy EgressPolicy, h Handler) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
@@ -92,17 +98,15 @@ func (a *App) HTTPPollTrigger(url string, interval time.Duration, onlyOnChange b
 			case <-a.done:
 				return
 			case <-tick.C:
-				resp, err := http.Get(url) //nolint:bodyclose
+				resp, err := Fetch(context.Background(), policy, FetchReq{Method: "GET", URL: url})
 				if err != nil {
 					continue
 				}
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-				resp.Body.Close()
-				s := string(body)
+				s := string(resp.Body)
 				if !onlyOnChange || s != last {
 					last = s
 					a.runTrigger("poll:"+url, h, map[string]any{
-						"url": url, "status": resp.StatusCode, "body": s,
+						"url": url, "status": resp.Status, "body": s,
 					})
 				}
 			}
@@ -121,7 +125,13 @@ type rssFeed struct {
 }
 
 // RSSTrigger polls an RSS feed and runs handler for each new item.
+// RSSTrigger polls under the default egress policy (feed URLs are
+// user-influenced: private targets denied, redirects revalidated).
 func (a *App) RSSTrigger(url string, interval time.Duration, h Handler) {
+	a.RSSTriggerWithPolicy(url, interval, EgressPolicy{MaxBytes: 2 << 20}, h)
+}
+
+func (a *App) RSSTriggerWithPolicy(url string, interval time.Duration, policy EgressPolicy, h Handler) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
 	}
@@ -135,12 +145,11 @@ func (a *App) RSSTrigger(url string, interval time.Duration, h Handler) {
 			case <-a.done:
 				return
 			case <-tick.C:
-				resp, err := http.Get(url) //nolint:bodyclose
+				resp, err := Fetch(context.Background(), policy, FetchReq{Method: "GET", URL: url})
 				if err != nil {
 					continue
 				}
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-				resp.Body.Close()
+				body := resp.Body
 				var feed rssFeed
 				if xml.Unmarshal(body, &feed) != nil {
 					continue

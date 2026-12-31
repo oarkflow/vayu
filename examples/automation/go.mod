@@ -1,6 +1,6 @@
 module github.com/oarkflow/vayu/examples/automation
 
-go 1.27.5
+go 1.27.4
 
 require (
 	github.com/oarkflow/bcl v0.0.37

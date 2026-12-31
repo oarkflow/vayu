@@ -12,7 +12,9 @@ func TestMetricsProtocolEventsAndGauges(t *testing.T) {
 	app.CountEvent("websocket_upgrades", 2)
 	app.CountEvent("websocket_upgrades", 1)
 	app.CountEvent("http3_connections", 1)
-	r := app.Test(httptest.NewRequest("GET", "/metrics", nil))
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	req.RemoteAddr = "127.0.0.1:4000" // internal surface: loopback-or-auth
+	r := app.Test(req)
 	body := string(r.Body)
 	for _, want := range []string{
 		`vayu_protocol_events_total{event="websocket_upgrades"} 3`,
@@ -34,7 +36,9 @@ func TestMetricsRouteLabelCardinalityBounded(t *testing.T) {
 	for _, p := range []string{"/u/1", "/u/2", "/scan/a", "/scan/b%22%0Ainjected"} {
 		app.Test(httptest.NewRequest("GET", p, nil))
 	}
-	body := string(app.Test(httptest.NewRequest("GET", "/metrics", nil)).Body)
+	mreq := httptest.NewRequest("GET", "/metrics", nil)
+	mreq.RemoteAddr = "127.0.0.1:4000"
+	body := string(app.Test(mreq).Body)
 	if strings.Contains(body, "/scan/") || strings.Contains(body, "injected") {
 		t.Fatalf("raw paths leaked into labels:\n%s", body)
 	}

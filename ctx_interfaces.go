@@ -30,6 +30,9 @@ type ExchangeContext interface {
 	RemoteIP() string
 	TLSState() *tls.ConnectionState
 	ClientCertificates() []*x509.Certificate
+	Cap(action string) Cap
+	Fetch(cap Cap, req FetchReq) (FetchResp, error)
+	ChannelBinding() ([]byte, error)
 	Context() context.Context
 	SetContext(ctx context.Context)
 }

@@ -95,9 +95,11 @@ func TestWebSocketOriginCheck(t *testing.T) {
 }
 
 func TestH3EarlySafe(t *testing.T) {
-	for m, want := range map[string]bool{"GET": true, "head": true, "QUERY": true, "POST": false, "PUT": false, "DELETE": false, "CONNECT": false} {
-		if h3EarlySafe(m) != want {
-			t.Errorf("h3EarlySafe(%s) != %v", m, want)
+	// Kavach: method alone never makes 0-RTT early data safe; the
+	// per-route ReplaySafe policy decides (see proof_test.go).
+	for _, m := range []string{"GET", "head", "QUERY", "POST", "PUT", "DELETE", "CONNECT"} {
+		if h3EarlySafe(m) {
+			t.Errorf("h3EarlySafe(%s) must fail closed", m)
 		}
 	}
 }

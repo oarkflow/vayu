@@ -11,6 +11,14 @@ func (a *App) ServeListener(ln net.Listener) error {
 	if ln == nil {
 		return errors.New("vayu: nil listener")
 	}
+	// A caller-supplied TCP listener is plain HTTP unless it is a TLS
+	// listener; Unix sockets are local and exempt.
+	_, isTLS := ln.(interface{ NetListener() net.Listener }) // *tls.listener
+	if !isTLS && ln.Addr() != nil && ln.Addr().Network() != "unix" {
+		if err := a.checkPlainHTTP(); err != nil {
+			return err
+		}
+	}
 	if err := a.startup(); err != nil {
 		return err
 	}

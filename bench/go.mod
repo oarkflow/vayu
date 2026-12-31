@@ -1,6 +1,6 @@
 module github.com/oarkflow/vayu/bench
 
-go 1.27.5
+go 1.27.4
 
 require (
 	github.com/gofiber/fiber/v3 v3.8.0

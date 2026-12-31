@@ -2,6 +2,7 @@ package vayu
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -490,7 +491,12 @@ type EdgeDef struct {
 
 // WorkflowDef is the JSON workflow model (same graph the builder creates).
 type WorkflowDef struct {
-	Name           string       `json:"name"`
+	Name string `json:"name"`
+	// Signature/Signer: optional Ed25519 signature over the canonical
+	// definition (SignWorkflow). Required when the app sets
+	// WorkflowSecurityConfig.RequireSigned.
+	Signature      string       `json:"signature,omitempty"`
+	Signer         string       `json:"signer,omitempty"`
 	Version        int          `json:"version,omitempty"`
 	RequiredInputs []string     `json:"required_inputs,omitempty"`
 	Triggers       []TriggerDef `json:"triggers"`
@@ -527,6 +533,9 @@ func (a *App) LoadWorkflowJSON(data []byte) (*WorkflowDef, error) {
 // decoded from any format (JSON, BCL, YAML...). HTTP/cron/interval/event
 // triggers are registered immediately.
 func (a *App) LoadWorkflow(def WorkflowDef) (*WorkflowDef, error) {
+	if err := a.checkWorkflowAuthority(&def); err != nil {
+		return nil, err
+	}
 	if err := a.validateWorkflow(&def); err != nil {
 		return nil, err
 	}
@@ -658,8 +667,22 @@ func (a *App) validateWorkflow(def *WorkflowDef) error {
 	return err
 }
 
-// nodeHandler resolves a JSON node type to a Handler.
+// nodeHandler resolves a JSON node type to a Handler, wrapped with
+// the Kavach per-node grant check (no-op unless grants enforced).
 func (a *App) nodeHandler(n NodeDef) (Handler, error) {
+	h, err := a.nodeHandlerInner(n)
+	if err != nil {
+		return nil, err
+	}
+	return func(c Ctx) error {
+		if err := a.authorizeNode(n); err != nil {
+			return err
+		}
+		return h(c)
+	}, nil
+}
+
+func (a *App) nodeHandlerInner(n NodeDef) (Handler, error) {
 	cfg := n.Config
 	getStr := func(k string) string { s, _ := cfg[k].(string); return s }
 	if h, ok, err := a.flowNode(n); ok {
@@ -732,10 +755,24 @@ func (a *App) nodeHandler(n NodeDef) (Handler, error) {
 		}, nil
 	case "auth.require":
 		token := getStr("token")
+		if token == "" {
+			token = getStr("apiKey")
+		}
+		role := getStr("role")
 		return func(c Ctx) error {
-			got := strings.TrimPrefix(c.Get("Authorization"), "Bearer ")
-			if token != "" && got != token {
-				return Err(401, "unauthorized")
+			// Fail closed: an auth.require with neither token nor
+			// role configured must never silently pass (Kavach P0).
+			if token == "" && role == "" {
+				return Err(401, "auth.require misconfigured: no token or role")
+			}
+			if token != "" {
+				got := strings.TrimPrefix(c.Get("Authorization"), "Bearer ")
+				if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+					return Err(401, "unauthorized")
+				}
+			}
+			if role != "" && !c.Principal().HasRole(role) {
+				return Err(403, "role required")
 			}
 			return nil
 		}, nil

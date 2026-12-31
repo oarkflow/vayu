@@ -1090,6 +1090,10 @@ func Proxy(upstreams []string, opts ...ProxyOption) vayu.Middleware {
 func ProxyStripPrefix(p string) ProxyOption    { return proxy.StripPrefix(p) }
 func ProxyTimeout(d time.Duration) ProxyOption { return proxy.Timeout(d) }
 func ProxyEnabled(v bool) ProxyOption          { return proxy.Enabled(v) }
+func ProxyForwardCredentials(v bool) ProxyOption {
+	return proxy.ForwardCredentials(v)
+}
+func ProxyEgressPolicy(p vayu.EgressPolicy) ProxyOption { return proxy.EgressPolicy(p) }
 
 func SignWebhook(secret string, body []byte) string { return webhook.Sign(secret, body) }
 func VerifyWebhook(secret string, body []byte, signature string) bool {
@@ -1172,6 +1176,15 @@ func CorrelationID(header ...string) vayu.Middleware {
 	return correlationid.New(header...)
 }
 func MountPprof(a *vayu.App, prefix ...string) *vayu.App { return pprof.MountPprof(a, prefix...) }
+func MountPprofWithOptions(a *vayu.App, opts ...PprofOption) *vayu.App {
+	return pprof.MountPprofWithOptions(a, opts...)
+}
+
+type PprofOption = pprof.Option
+
+func PprofPrefix(v string) PprofOption         { return pprof.Prefix(v) }
+func PprofAllowRemote(v bool) PprofOption      { return pprof.AllowRemote(v) }
+func PprofAuth(mw vayu.Middleware) PprofOption { return pprof.Auth(mw) }
 
 // ---- Parity ----
 func Backpressure(maxQueue int) vayu.Middleware { return backpressure.New(maxQueue) }

@@ -57,6 +57,11 @@ type Client struct {
 	MaxRedirects       int   // 0 = 10, negative = do not follow
 	RetryNonIdempotent bool
 	RetryStatuses      []int // nil = 408,425,429,500,502,503,504
+	// Egress, when set, is the Kavach egress policy for every dial
+	// (allowlist/resolver/sensitive headers). AllowPrivate on the
+	// client still applies unless the policy sets it. Nil = policy
+	// derived from AllowPrivate (deny-private default, pinned IPs).
+	Egress *EgressPolicy
 
 	breakers sync.Map // host -> *breaker
 	rr       atomic.Uint64
@@ -99,6 +104,7 @@ type ClientConfig struct {
 	MaxRedirects       int
 	RetryNonIdempotent bool
 	RetryStatuses      []int
+	Egress             *EgressPolicy
 	// Transport (construction-time only)
 	MaxIdleConns          int
 	MaxIdleConnsPerHost   int
@@ -183,6 +189,9 @@ func ClientDisableKeepAlives(b bool) ClientOption {
 func ClientHTTPClient(h *http.Client) ClientOption {
 	return func(c *ClientConfig) { c.HTTPClient = h }
 }
+func ClientEgressPolicy(p EgressPolicy) ClientOption {
+	return func(c *ClientConfig) { c.Egress = &p }
+}
 
 func defaultClientConfig() ClientConfig {
 	return ClientConfig{
@@ -208,7 +217,7 @@ func NewClient(opts ...ClientOption) *Client {
 		Timeout: cfg.Timeout, CBThreshold: cfg.CBThreshold, CBCooldown: cfg.CBCooldown,
 		HedgeAfter: cfg.HedgeAfter, MaxResponseBytes: cfg.MaxResponseBytes,
 		MaxRedirects: cfg.MaxRedirects, RetryNonIdempotent: cfg.RetryNonIdempotent,
-		RetryStatuses: cfg.RetryStatuses,
+		RetryStatuses: cfg.RetryStatuses, Egress: cfg.Egress,
 	}
 	if cl.Headers == nil {
 		cl.Headers = map[string]string{}
@@ -220,6 +229,12 @@ func NewClient(opts ...ClientOption) *Client {
 		if cfg.ForceHTTP2 != nil {
 			forceH2 = *cfg.ForceHTTP2
 		}
+		proxy := cfg.Proxy
+		if cfg.Egress != nil && len(cfg.Egress.AllowedHosts) > 0 {
+			// A proxy re-resolves the target and defeats IP pinning /
+			// allowlist enforcement; an explicit egress allowlist wins.
+			proxy = nil
+		}
 		tr := &http.Transport{
 			MaxIdleConns: cfg.MaxIdleConns, MaxIdleConnsPerHost: cfg.MaxIdleConnsPerHost,
 			MaxConnsPerHost: cfg.MaxConnsPerHost, IdleConnTimeout: cfg.IdleConnTimeout,
@@ -227,10 +242,13 @@ func NewClient(opts ...ClientOption) *Client {
 			ResponseHeaderTimeout: cfg.ResponseHeaderTimeout,
 			ExpectContinueTimeout: cfg.ExpectContinueTimeout,
 			DisableKeepAlives:     cfg.DisableKeepAlives, DisableCompression: cfg.DisableCompression,
-			ForceAttemptHTTP2: forceH2, Proxy: cfg.Proxy,
-			DialContext: (&net.Dialer{
-				Timeout: cfg.DialTimeout, KeepAlive: cfg.DialKeepAlive,
-			}).DialContext,
+			ForceAttemptHTTP2: forceH2, Proxy: proxy,
+			// Kavach egress plane: resolve once, validate every IP,
+			// dial the pinned IP (no check-then-dial TOCTOU). Policy
+			// is read at dial time so AllowPrivate/Egress edits apply.
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return cl.egressPolicy().DialContextFor(cfg.DialTimeout)(ctx, network, addr)
+			},
 		}
 		cl.HTTP = &http.Client{Transport: tr}
 	}
@@ -250,6 +268,18 @@ func (cl *Client) CloseIdleConnections() {
 	}
 }
 
+// egressPolicy is the effective Kavach policy for this client.
+func (cl *Client) egressPolicy() EgressPolicy {
+	p := EgressPolicy{AllowPrivate: cl.AllowPrivate}
+	if cl.Egress != nil {
+		p = *cl.Egress
+		if cl.AllowPrivate {
+			p.AllowPrivate = true
+		}
+	}
+	return p
+}
+
 func (cl *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	max := cl.MaxRedirects
 	if max == 0 {
@@ -258,12 +288,12 @@ func (cl *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if max < 0 || len(via) >= max {
 		return http.ErrUseLastResponse
 	}
-	if !cl.AllowPrivate {
-		if err := cl.ssrfCheck(req.URL.Hostname()); err != nil {
-			return err
-		}
-	}
-	return nil
+	// Downgrade refusal, allowlist/local-name revalidation, and
+	// credential strip on origin change. IP revalidation happens in
+	// the pinned dialer for the redirect connection.
+	p := cl.egressPolicy()
+	p.MaxRedirects = max
+	return p.checkRedirect(req, via)
 }
 
 // ---- bulkhead (dynamic limit, FIFO waiters, bounded wait) ----

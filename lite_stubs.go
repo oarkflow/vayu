@@ -25,11 +25,21 @@ func (a *App) StartHTTP3(addr, certFile, keyFile string) error  { return ErrLite
 func (a *App) ListenHTTP3(addr, certFile, keyFile string) error { return ErrLiteProtocol }
 func (a *App) StartHTTP3TLS(addr string, tc *tls.Config) error  { return ErrLiteProtocol }
 
+// MQTTBroker mirrors the exported fields of protocols/mqtt.Broker so
+// applications compile unchanged under vayu_lite; serving fails with
+// ErrLiteProtocol.
 type MQTTBroker struct {
-	MaxPacketBytes int
-	Auth           func(clientID, username string, password []byte) bool
-	OnPublish      func(msg MQTTMessage, retain bool, src MQTTClientInfo)
-	app            *App
+	MaxPacketBytes            int
+	MaxSessions               int
+	MaxSubscriptionsPerClient int
+	MaxQueuedBytes            int64
+	MaxRetainedMessages       int
+	MaxRetainedBytes          int64
+	AllowAnonymous            bool
+	Auth                      func(clientID, username string, password []byte) bool
+	OnPublish                 func(msg MQTTMessage, retain bool, src MQTTClientInfo)
+	ACL                       func(info MQTTClientInfo, action, topic string) bool
+	app                       *App
 }
 
 // MQTTMessage / MQTTClientInfo mirror protocols/mqtt types.
@@ -39,9 +49,10 @@ type MQTTMessage struct {
 	QoS     byte
 }
 type MQTTClientInfo struct {
-	ID       string
-	Username string
-	Remote   string
+	ID            string
+	Username      string
+	Remote        string
+	Authenticated bool
 }
 
 func NewMQTTBroker() *MQTTBroker                      { return &MQTTBroker{} }

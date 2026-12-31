@@ -3,7 +3,6 @@ package vayu
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -11,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/oarkflow/vayu/json"
 )
@@ -22,56 +20,17 @@ type HTTPCallOptions struct {
 	// AllowPrivateAddresses opts into loopback, private, and link-local targets.
 	// Keep this false for URLs influenced by users or workflow inputs.
 	AllowPrivateAddresses bool
+	// Egress, when set, overrides AllowPrivateAddresses with a full
+	// Kavach egress policy (allowlist, resolver, sensitive headers).
+	Egress *EgressPolicy
 }
 
 func newOutboundHTTPClient(allowPrivate bool) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	transport := &http.Transport{
-		Proxy:               nil, // Requests must be checked at the actual peer, not delegated to a proxy.
-		ForceAttemptHTTP2:   true,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := resolveOutboundHost(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			var lastErr error
-			for _, ip := range ips {
-				if !allowPrivate && !publicOutboundIP(ip) {
-					return nil, fmt.Errorf("vayu: outbound address %s is not public", ip)
-				}
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			return nil, lastErr
-		},
-	}
-	return &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if err := validateOutboundURL(req.URL); err != nil {
-				return err
-			}
-			if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return fmt.Errorf("vayu: refusing HTTPS-to-HTTP redirect")
-			}
-			if len(via) >= 10 {
-				return fmt.Errorf("vayu: too many outbound redirects")
-			}
-			return nil
-		},
-	}
+	// Kavach egress plane: resolve once, validate every IP, dial the
+	// pinned IP; redirects revalidated, credentials stripped on
+	// origin change, https downgrade refused (see egress.go).
+	p := EgressPolicy{AllowPrivate: allowPrivate, MaxRedirects: 10}
+	return p.HTTPClient()
 }
 
 func resolveOutboundHost(ctx context.Context, host string) ([]net.IP, error) {
@@ -199,6 +158,13 @@ func httpCallFullWithOptions(ctx context.Context, method, rawURL string, headers
 }
 
 func outboundClient(opts HTTPCallOptions) *http.Client {
+	if opts.Egress != nil {
+		p := *opts.Egress
+		if p.MaxRedirects == 0 {
+			p.MaxRedirects = 10
+		}
+		return p.HTTPClient()
+	}
 	if opts.AllowPrivateAddresses {
 		return privateHTTPClient
 	}
@@ -221,7 +187,7 @@ func validateOutboundURL(u *url.URL) error {
 // OpenAPI generates an OpenAPI 3.1 document from registered routes.
 func (a *App) OpenAPI(title, version string) Map {
 	paths := Map{}
-	for _, rt := range a.router.all {
+	for _, rt := range a.Routes() {
 		p := openAPIPath(rt.Pattern)
 		item, _ := paths[p].(Map)
 		if item == nil {
@@ -263,8 +229,10 @@ func openAPIPath(pattern string) string {
 }
 
 // MountOpenAPI serves the OpenAPI document at path.
-func (a *App) MountOpenAPI(path, title, version string) {
-	a.Get(path, func(c Ctx) error { return c.JSON(a.OpenAPI(title, version)) })
+// Internal surface: loopback-or-auth by default.
+func (a *App) MountOpenAPI(path, title, version string, opts ...InternalSurfaceOption) {
+	guard := InternalSurfaceGuard(a, "openapi", opts...)
+	a.Get(path, guard(func(c Ctx) error { return c.JSON(a.OpenAPI(title, version)) }))
 }
 
 // MountAdmin mounts the management API under prefix:
@@ -293,6 +261,27 @@ func (a *App) MountAdminWithAuth(prefix string, auth Middleware, mw ...Middlewar
 		panic("vayu: MountAdminWithAuth requires an authentication middleware")
 	}
 	a.mountAdminRoutes(prefix, append([]Middleware{auth}, mw...)...)
+}
+
+// MountAdminWithGuard is MountAdminWithAuth plus the Kavach admin
+// guard: role, CSRF (default on), and audit hooks are required
+// config, not optional extras. Panics on missing role/audit so a
+// remote admin surface cannot be mounted unguarded by accident.
+// (Separate admin listener: integrator/W7.)
+func (a *App) MountAdminWithGuard(prefix string, auth Middleware, guard AdminGuardConfig, mw ...Middleware) {
+	if auth == nil {
+		panic("vayu: MountAdminWithGuard requires an authentication middleware")
+	}
+	if guard.Role == "" {
+		panic("vayu: MountAdminWithGuard requires AdminGuardConfig.Role")
+	}
+	if guard.Audit == nil {
+		panic("vayu: MountAdminWithGuard requires AdminGuardConfig.Audit")
+	}
+	if !guard.RequireCSRF && guard.CSRFValid == nil {
+		guard.RequireCSRF = true
+	}
+	a.mountAdminRoutes(prefix, append([]Middleware{auth, AdminAuthGuard(guard)}, mw...)...)
 }
 
 func adminLoopbackMiddleware() Middleware {
@@ -382,7 +371,7 @@ func (a *App) mountAdminRoutes(prefix string, mw ...Middleware) {
 	a.mountAdminExt(g)
 	g.Get("/routes", func(c Ctx) error {
 		var out []Map
-		for _, rt := range a.router.all {
+		for _, rt := range a.Routes() {
 			out = append(out, Map{"method": rt.Method, "pattern": rt.Pattern,
 				"name": rt.Name, "host": rt.Host})
 		}

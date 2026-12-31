@@ -2,11 +2,13 @@ package vayu
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"net/smtp"
 	"net/url"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/oarkflow/vayu/json"
 )
@@ -380,8 +383,54 @@ func (a *App) builtinNode(n NodeDef) (Handler, bool) {
 			if getStr("username") != "" {
 				auth = smtp.PlainAuth("", getStr("username"), getStr("password"), host)
 			}
-			return smtp.SendMail(host+":"+port, auth, getStr("from"),
-				[]string{getStr("to")}, msg)
+			// Kavach egress: resolve once, validate, dial pinned IP
+			// (smtp.SendMail would re-resolve). Grant hosts enforced
+			// in authorizeNode; ungranted legacy = operator-configured
+			// relay, private allowed but still pinned.
+			policy := EgressPolicy{AllowPrivate: true}
+			if cfg, ok := a.wfSecurity(); ok && cfg.grantsEnforced() {
+				g := cfg.grantFor(n.Name)
+				policy = EgressPolicy{AllowedHosts: g.EgressHosts, AllowPrivate: g.AllowPrivateEgress}
+			}
+			conn, err := policy.DialContextFor(10*time.Second)(c.Context(), "tcp", net.JoinHostPort(host, port))
+			if err != nil {
+				return err
+			}
+			client, err := smtp.NewClient(conn, host)
+			if err != nil {
+				conn.Close()
+				return err
+			}
+			defer client.Close()
+			if ok, _ := client.Extension("STARTTLS"); ok {
+				if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+					return err
+				}
+			} else if auth != nil {
+				return fmt.Errorf("vayu: smtp server does not offer STARTTLS; refusing to send credentials in cleartext")
+			}
+			if auth != nil {
+				if err := client.Auth(auth); err != nil {
+					return err
+				}
+			}
+			if err := client.Mail(getStr("from")); err != nil {
+				return err
+			}
+			if err := client.Rcpt(getStr("to")); err != nil {
+				return err
+			}
+			w, err := client.Data()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(msg); err != nil {
+				return err
+			}
+			if err := w.Close(); err != nil {
+				return err
+			}
+			return client.Quit()
 		}, true
 	case "data.number":
 		if to == "" {

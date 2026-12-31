@@ -2,7 +2,11 @@ package vayu
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -34,6 +38,10 @@ type WasmSecurityConfig struct {
 	MemoryCap          int    // default 4 MiB
 	BuiltinWAF         bool   // fast pre-check for null bytes, path traversal, CRLF injection
 	SetSecurityHeaders bool   // emit nosniff / X-Frame-Options / Referrer-Policy
+	// AllowMissingModule explicitly opts out of fail-closed behaviour
+	// when Module/exports are absent (headers/WAF only). Default false:
+	// a configured security policy that cannot run denies requests.
+	AllowMissingModule bool
 }
 
 func cloneWasmModule(src *WasmModule) *WasmModule {
@@ -50,6 +58,20 @@ func cloneWasmModule(src *WasmModule) *WasmModule {
 		exports: src.exports,
 		memory:  mem,
 		globals: globs,
+	}
+}
+
+// zeroWasmModule wipes pooled memory/globals before reuse so one
+// request's data/keys never leak into the next.
+func zeroWasmModule(m *WasmModule) {
+	if m == nil {
+		return
+	}
+	for i := range m.memory {
+		m.memory[i] = 0
+	}
+	for i := range m.globals {
+		m.globals[i] = 0
 	}
 }
 
@@ -100,11 +122,15 @@ func WasmSecurity(cfg WasmSecurityConfig) Middleware {
 			}
 
 			var m *WasmModule
+			if cfg.Module == nil && !cfg.AllowMissingModule {
+				return cfg.fail(c, NewError("internal", "wasm security module not configured"))
+			}
 			if cfg.Module != nil {
 				m = modPool.Get().(*WasmModule)
-				defer modPool.Put(m)
-
-				if _, hasReq := m.exports[cfg.RequestExport]; hasReq {
+				defer func() { zeroWasmModule(m); modPool.Put(m) }()
+				if _, hasReq := m.exports[cfg.RequestExport]; !hasReq && !cfg.AllowMissingModule {
+					return cfg.fail(c, NewError("internal", "wasm security request export missing"))
+				} else if hasReq {
 					body := c.Body()
 					need := cfg.MemoryOffset + len(c.Method()) + 1 + len(c.Path()) + 1 + len(body)
 					if need > len(m.memory) {
@@ -139,7 +165,10 @@ func WasmSecurity(cfg WasmSecurityConfig) Middleware {
 			}
 
 			if m != nil {
-				if _, hasResp := m.exports[cfg.ResponseExport]; hasResp {
+				if _, hasResp := m.exports[cfg.ResponseExport]; !hasResp && !cfg.AllowMissingModule {
+					c.SetResponseBody(nil)
+					return cfg.fail(c, NewError("internal", "wasm security response export missing"))
+				} else if hasResp {
 					c.MaterializeBody()
 					respBody := c.ResponseBody()
 					if cfg.MemoryOffset+len(respBody) <= len(m.memory) {
@@ -241,7 +270,13 @@ func BuildStaticManifest(fsys fs.FS, wasmURLPath, mainJSURLPath string) (*Static
 			return walkErr
 		}
 		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && p != "." {
+				return fs.SkipDir
+			}
 			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil // never publish dotfiles (.env, .git, ...)
 		}
 		ext := strings.ToLower(filepath.Ext(p))
 		if ext != ".js" && ext != ".mjs" && ext != ".css" && ext != ".wasm" {
@@ -286,6 +321,15 @@ func (a *App) MountStaticSecured(prefix string, manifest *StaticAssetManifest, e
 	Path string
 	Data []byte
 }) {
+	if manifest == nil || manifest.FS == nil {
+		a.Get(prefix, func(c Ctx) error {
+			return NewError("internal", "static manifest not configured")
+		})
+		return
+	}
+	if manifest.Assets == nil {
+		manifest.Assets = map[string]AssetIntegrity{}
+	}
 	if prefix == "" {
 		prefix = "/"
 	}
@@ -337,8 +381,18 @@ func (a *App) MountStaticSecured(prefix string, manifest *StaticAssetManifest, e
 	base := strings.TrimRight(prefix, "/")
 	a.Get(base+"/*asset", func(c Ctx) error {
 		rel := strings.TrimLeft(path.Clean("/"+c.Params("asset")), "/")
+		for _, seg := range strings.Split(rel, "/") {
+			if strings.HasPrefix(seg, ".") && seg != "." {
+				return NewError("not_found", "asset not found") // dotfiles denied
+			}
+		}
 		if rel == "" || rel == "." || strings.Contains(rel, "..") {
 			return serveHTML(c)
+		}
+		// Symlink parity with App.Static: an os.DirFS symlink could
+		// escape the served root, so symlinked components are refused.
+		if err := rejectSymlinkPath(manifest.FS, rel); err != nil {
+			return NewError("not_found", "asset not found")
 		}
 		data, err := fs.ReadFile(manifest.FS, rel)
 		if err != nil {
@@ -367,21 +421,30 @@ func (a *App) MountStaticSecured(prefix string, manifest *StaticAssetManifest, e
 	})
 }
 
-// WasmSession holds an ephemeral per-session 16-byte key derived via ECDH P-256.
+// WasmSession holds an ephemeral per-session key derived via ECDH
+// P-256 + HKDF-SHA256. NOTE: this is cooperative-client obfuscation,
+// NOT client attestation. Any client that can fetch the page can
+// perform the same handshake; the server learns nothing about whether
+// a real browser/WASM module is on the other end. It raises the cost
+// of casual scraping/replay and binds requests to an ephemeral key —
+// it must never be the sole authorization for sensitive actions.
 type WasmSession struct {
 	ID      string
+	Key     []byte // 32-byte HKDF-derived session key (v2 protocol)
 	Keys    [4]uint32
 	Expires time.Time
 }
 
-// WasmSessionStore manages ephemeral ECDH-derived WASM client session keys
-// bound to expected WASM and JS SHA-256 integrity hashes.
+// WasmSessionStore manages ephemeral ECDH-derived cooperative-client
+// session keys. Hash "binding" only checks the client *claims* the
+// expected asset hashes; a non-browser client can claim anything.
 type WasmSessionStore struct {
 	mu               sync.RWMutex
 	sessions         map[string]WasmSession
 	ttl              time.Duration
-	expectedWasmHash string // hex-encoded SHA-256 of /security.wasm
-	expectedJSHash   string // hex-encoded SHA-256 of /app.js
+	expectedWasmHash string
+	expectedJSHash   string
+	MaxSessions      int // hard cap, default 16384
 }
 
 func NewWasmSessionStore(ttl time.Duration, expectedWasmSHA256, expectedJSSHA256 string) *WasmSessionStore {
@@ -393,28 +456,105 @@ func NewWasmSessionStore(ttl time.Duration, expectedWasmSHA256, expectedJSSHA256
 		ttl:              ttl,
 		expectedWasmHash: strings.ToLower(strings.TrimSpace(expectedWasmSHA256)),
 		expectedJSHash:   strings.ToLower(strings.TrimSpace(expectedJSSHA256)),
+		MaxSessions:      16384,
 	}
 }
 
 func (s *WasmSessionStore) Get(id string) (WasmSession, bool) {
-	s.mu.RLock()
+	if s == nil || id == "" {
+		return WasmSession{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	sess, ok := s.sessions[id]
-	s.mu.RUnlock()
-	if !ok || time.Now().After(sess.Expires) {
+	if !ok {
+		return WasmSession{}, false
+	}
+	if time.Now().After(sess.Expires) {
+		delete(s.sessions, id)
 		return WasmSession{}, false
 	}
 	return sess, true
 }
 
+// DeriveCooperativeKey is the v2 key schedule shared by Go clients:
+// HKDF-SHA256(shared, salt=sessionID, info binds asset hashes).
+func DeriveCooperativeKey(shared []byte, sessionID, wasmHash, jsHash string) ([]byte, error) {
+	info := "vayu-cooperative-client-v2|" + strings.ToLower(wasmHash) + "|" + strings.ToLower(jsHash)
+	return hkdf.Key(sha256.New, shared, []byte(sessionID), info, 32)
+}
+
+func cooperativeSubkey(key []byte, purpose string) []byte {
+	k, err := hkdf.Key(sha256.New, key, nil, "vayu-cooperative-client-v2/"+purpose, 32)
+	if err != nil {
+		return nil
+	}
+	return k
+}
+
+// CooperativeCanonical is the v2 signed string (body appended raw).
+func CooperativeCanonical(method, host, path, rawQuery, contentType, sessionID, ts, nonce string, body []byte) []byte {
+	var b bytes.Buffer
+	for _, f := range []string{"v2", method, host, path, rawQuery, contentType, sessionID, ts, nonce} {
+		b.WriteString(f)
+		b.WriteByte('\n')
+	}
+	b.Write(body)
+	return b.Bytes()
+}
+
+// CooperativeSign returns hex HMAC-SHA256 for a v2 request (Go clients).
+func CooperativeSign(sessionKey []byte, method, host, path, rawQuery, contentType, sessionID, ts, nonce string, body []byte) string {
+	mac := hmac.New(sha256.New, cooperativeSubkey(sessionKey, "mac"))
+	mac.Write(CooperativeCanonical(method, host, path, rawQuery, contentType, sessionID, ts, nonce, body))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// CooperativeEncrypt AES-256-GCM encrypts body; wire form nonce||ct.
+func CooperativeEncrypt(sessionKey, plaintext, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(cooperativeSubkey(sessionKey, "enc"))
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return gcm.Seal(nonce, nonce, plaintext, aad), nil
+}
+
+// CooperativeDecrypt reverses CooperativeEncrypt.
+func CooperativeDecrypt(sessionKey, wire, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(cooperativeSubkey(sessionKey, "enc"))
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	if len(wire) < gcm.NonceSize()+gcm.Overhead() {
+		return nil, fmt.Errorf("ciphertext too short")
+	}
+	return gcm.Open(nil, wire[:gcm.NonceSize()], wire[gcm.NonceSize():], aad)
+}
+
 func (s *WasmSessionStore) Handshake(clientPubHex, wasmHash, jsHash string) (sessionID, serverPubHex string, err error) {
+	if s == nil {
+		return "", "", NewError("internal", "wasm session store not configured")
+	}
 	if s.expectedWasmHash != "" {
 		if subtle.ConstantTimeCompare([]byte(strings.ToLower(strings.TrimSpace(wasmHash))), []byte(s.expectedWasmHash)) != 1 {
-			return "", "", NewError("forbidden", "wasm integrity mismatch: tampered client module")
+			return "", "", NewError("forbidden", "wasm integrity hash mismatch")
 		}
 	}
 	if s.expectedJSHash != "" {
 		if subtle.ConstantTimeCompare([]byte(strings.ToLower(strings.TrimSpace(jsHash))), []byte(s.expectedJSHash)) != 1 {
-			return "", "", NewError("forbidden", "js integrity mismatch: tampered client script")
+			return "", "", NewError("forbidden", "js integrity hash mismatch")
 		}
 	}
 	clientPubBytes, err := hex.DecodeString(strings.TrimSpace(clientPubHex))
@@ -439,41 +579,38 @@ func (s *WasmSessionStore) Handshake(clientPubHex, wasmHash, jsHash string) (ses
 		return "", "", err
 	}
 	sessionID = hex.EncodeToString(idBytes[:])
-
-	h := sha256.New()
-	_, _ = h.Write(shared)
-	_, _ = h.Write([]byte(sessionID))
-	_, _ = h.Write([]byte(s.expectedWasmHash))
-	_, _ = h.Write([]byte(s.expectedJSHash))
-	digest := h.Sum(nil)
-
+	key, err := DeriveCooperativeKey(shared, sessionID, s.expectedWasmHash, s.expectedJSHash)
+	if err != nil {
+		return "", "", err
+	}
 	var keys [4]uint32
-	keys[0] = binary.LittleEndian.Uint32(digest[0:4])
-	keys[1] = binary.LittleEndian.Uint32(digest[4:8])
-	keys[2] = binary.LittleEndian.Uint32(digest[8:12])
-	keys[3] = binary.LittleEndian.Uint32(digest[12:16])
-
+	for i := 0; i < 4; i++ {
+		keys[i] = binary.LittleEndian.Uint32(key[i*4 : i*4+4])
+	}
+	maxSessions := s.MaxSessions
+	if maxSessions <= 0 {
+		maxSessions = 16384
+	}
 	s.mu.Lock()
 	now := time.Now()
-	if len(s.sessions) >= 16384 {
-		for k, v := range s.sessions {
-			if now.After(v.Expires) {
-				delete(s.sessions, k)
-			}
+	for k, v := range s.sessions { // cleanup expired every handshake
+		if now.After(v.Expires) {
+			delete(s.sessions, k)
 		}
 	}
+	if len(s.sessions) >= maxSessions {
+		s.mu.Unlock()
+		return "", "", NewError("too_many_requests", "wasm session capacity reached")
+	}
 	s.sessions[sessionID] = WasmSession{
-		ID:      sessionID,
-		Keys:    keys,
-		Expires: now.Add(s.ttl),
+		ID: sessionID, Key: key, Keys: keys, Expires: now.Add(s.ttl),
 	}
 	s.mu.Unlock()
-
 	return sessionID, hex.EncodeToString(serverPriv.PublicKey().Bytes()), nil
 }
 
-// WasmHandshakeHandler returns a handler for POST /wasm/handshake performing ECDH P-256 key exchange
-// with WASM & JS SHA-256 integrity binding.
+// WasmHandshakeHandler returns a handler for POST /wasm/handshake.
+// Cooperative-client handshake only — not attestation (see WasmSession).
 func WasmHandshakeHandler(store *WasmSessionStore) Handler {
 	type reqBody struct {
 		ClientPub string `json:"client_pub"`
@@ -481,6 +618,9 @@ func WasmHandshakeHandler(store *WasmSessionStore) Handler {
 		JSHash    string `json:"js_hash"`
 	}
 	return func(c Ctx) error {
+		if store == nil {
+			return NewError("internal", "wasm session store not configured")
+		}
 		var req reqBody
 		if err := c.BindJSON(&req); err != nil {
 			return NewError("bad_request", "invalid handshake payload").WithCause(err)
@@ -493,28 +633,40 @@ func WasmHandshakeHandler(store *WasmSessionStore) Handler {
 			"session_id": sid,
 			"server_pub": spub,
 			"ttl_sec":    int(store.ttl.Seconds()),
+			"protocol":   "cooperative-v2",
 		})
 	}
 }
 
-// WasmClientAuthConfig configures cryptographic WASM client attestation,
-// payload encryption/decryption, anti-replay, and anti-MITM verification.
+// WasmClientAuthConfig configures cooperative-client request signing.
+// Deprecated name/claims: this is obfuscation for cooperative clients,
+// NOT attestation and NOT MITM protection beyond what TLS provides.
+// v2 (default) uses HKDF + HMAC-SHA256 + AES-256-GCM in Go/WebCrypto;
+// the legacy in-WASM XOR/64-bit MAC runs only with AllowLegacyWasmMAC.
 type WasmClientAuthConfig struct {
 	MiddlewareBaseConfig
-	Module          *WasmModule
-	Runtime         *WasmRuntime
-	Sessions        *WasmSessionStore // required: ephemeral ECDH session keys (zero static secrets)
-	SetKeyExport    string            // default "set_session_key(k0, k1, k2, k3)"
-	CryptExport     string            // default "xor_crypt(ptr, len, nonce, ts)"
-	MacLoExport     string            // default "mac_tag(ptr, len, nonce, ts) -> i32"
-	MacHiExport     string            // default "mac_tag_hi(ptr, len, nonce, ts) -> i32"
-	MemoryOffset    int               // default 1024
-	Window          time.Duration     // default 60s
-	EncryptResponse bool              // encrypt and sign response body
+	Module   *WasmModule // legacy only
+	Runtime  *WasmRuntime
+	Sessions *WasmSessionStore // required
+	// Legacy WASM export names (only with AllowLegacyWasmMAC).
+	SetKeyExport string
+	CryptExport  string
+	MacLoExport  string
+	MacHiExport  string
+	MemoryOffset int
+	Window       time.Duration // default 60s
+	// EncryptResponse encrypts+signs the response (AES-GCM in v2).
+	EncryptResponse bool
+	// AllowLegacyWasmMAC enables the deprecated XOR/64-bit-MAC protocol
+	// (X-Vayu-Client: wasm-v1). Off by default.
+	AllowLegacyWasmMAC bool
+	MaxNonces          int // replay cache hard cap, default 16384
 }
 
-// WasmClientAuth enforces that requests originate from a valid WASM client holding
-// the embedded .wasm key, prevents MITM tampering/eavesdropping, and blocks replays.
+// CooperativeClientAuth is the honest name for WasmClientAuth.
+func CooperativeClientAuth(cfg WasmClientAuthConfig) Middleware { return WasmClientAuth(cfg) }
+
+// Deprecated: renamed CooperativeClientAuth; not attestation.
 func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 	if cfg.MemoryOffset <= 0 {
 		cfg.MemoryOffset = 1024
@@ -534,6 +686,9 @@ func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 	if cfg.MacHiExport == "" {
 		cfg.MacHiExport = "mac_tag_hi"
 	}
+	if cfg.MaxNonces <= 0 {
+		cfg.MaxNonces = 16384
+	}
 	rt := cfg.Runtime
 	if rt == nil {
 		rt = &WasmRuntime{Fuel: 500_000, MemoryCap: 4 << 20}
@@ -545,7 +700,36 @@ func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 	var nonceMu sync.Mutex
 	seenNonces := make(map[string]time.Time, 256)
 
-	computeMac := func(m *WasmModule, data []byte, nonce32, ts32 uint32) (string, error) {
+	// checkNonce reports replay without recording; recordNonce is
+	// called only after MAC verification so attackers cannot burn a
+	// victim's nonce with a forged request.
+	checkNonce := func(key string, now time.Time) bool {
+		nonceMu.Lock()
+		defer nonceMu.Unlock()
+		exp, dup := seenNonces[key]
+		return dup && now.Before(exp)
+	}
+	recordNonce := func(key string, now time.Time) bool {
+		nonceMu.Lock()
+		defer nonceMu.Unlock()
+		if exp, dup := seenNonces[key]; dup && now.Before(exp) {
+			return false
+		}
+		if len(seenNonces) >= cfg.MaxNonces {
+			for k, exp := range seenNonces {
+				if !now.Before(exp) {
+					delete(seenNonces, k)
+				}
+			}
+			if len(seenNonces) >= cfg.MaxNonces {
+				return false // fail closed at hard cap
+			}
+		}
+		seenNonces[key] = now.Add(2 * cfg.Window)
+		return true
+	}
+
+	computeLegacyMac := func(m *WasmModule, data []byte, nonce32, ts32 uint32) (string, error) {
 		if cfg.MemoryOffset+len(data) > len(m.memory) {
 			return "", NewError("bad_request", "payload exceeds wasm auth memory")
 		}
@@ -563,8 +747,7 @@ func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 		binary.BigEndian.PutUint32(tag[4:8], uint32(loRes[0]))
 		return hex.EncodeToString(tag[:]), nil
 	}
-
-	cryptData := func(m *WasmModule, data []byte, nonce32, ts32 uint32) ([]byte, error) {
+	legacyCrypt := func(m *WasmModule, data []byte, nonce32, ts32 uint32) ([]byte, error) {
 		if len(data) == 0 {
 			return data, nil
 		}
@@ -585,109 +768,140 @@ func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 			if cfg.skipped(c) {
 				return next(c)
 			}
-			if cfg.Module == nil || cfg.Sessions == nil {
-				return cfg.fail(c, NewError("internal", "wasm client auth module or session store not configured"))
+			if cfg.Sessions == nil {
+				return cfg.fail(c, NewError("internal", "cooperative client session store not configured"))
 			}
-			if c.Get("X-Vayu-Client") != "wasm-v1" {
-				return cfg.fail(c, NewError("unauthorized", "missing or invalid wasm client attestation"))
+			clientKind := c.Get("X-Vayu-Client")
+			legacy := clientKind == "wasm-v1"
+			if clientKind != "cooperative-v2" && !(legacy && cfg.AllowLegacyWasmMAC) {
+				return cfg.fail(c, NewError("unauthorized", "missing or invalid cooperative client headers"))
+			}
+			if legacy && cfg.Module == nil {
+				return cfg.fail(c, NewError("internal", "legacy wasm module not configured"))
 			}
 			sid := c.Get("X-Vayu-Session")
 			sess, ok := cfg.Sessions.Get(sid)
 			if !ok {
-				return cfg.fail(c, NewError("unauthorized", "invalid or expired wasm session"))
+				return cfg.fail(c, NewError("unauthorized", "invalid or expired cooperative session"))
 			}
 			tsStr := c.Get("X-Vayu-Timestamp")
-			nonceStr := c.Get("X-Vayu-Nonce")
+			nonceStr := strings.ToLower(strings.TrimSpace(c.Get("X-Vayu-Nonce")))
 			sig := strings.ToLower(strings.TrimSpace(c.Get("X-Vayu-Signature")))
-			if tsStr == "" || nonceStr == "" || len(sig) != 16 {
-				return cfg.fail(c, NewError("unauthorized", "missing wasm security headers"))
+			if tsStr == "" || nonceStr == "" || sig == "" {
+				return cfg.fail(c, NewError("unauthorized", "missing cooperative client headers"))
 			}
 			tsVal, err := strconv.ParseInt(tsStr, 10, 64)
 			if err != nil {
 				return cfg.fail(c, NewError("unauthorized", "invalid timestamp"))
 			}
 			now := time.Now()
-			diff := now.Sub(time.Unix(tsVal, 0))
-			if diff < -cfg.Window || diff > cfg.Window {
-				return cfg.fail(c, NewError("unauthorized", "expired wasm request timestamp"))
+			if diff := now.Sub(time.Unix(tsVal, 0)); diff < -cfg.Window || diff > cfg.Window {
+				return cfg.fail(c, NewError("unauthorized", "expired cooperative request timestamp"))
+			}
+			nonceKey := sid + "/" + nonceStr
+			if checkNonce(nonceKey, now) {
+				return cfg.fail(c, NewError("conflict", "replayed cooperative request nonce"))
+			}
+			body := c.Body()
+			rawQuery := ""
+			if rq, ok := c.(interface{ RawQuery() string }); ok {
+				rawQuery = rq.RawQuery()
+			}
+			contentType := c.Get("Content-Type") // request header, not response type
+
+			if !legacy {
+				if len(nonceStr) < 32 {
+					return cfg.fail(c, NewError("unauthorized", "cooperative nonce too short"))
+				}
+				if _, err := hex.DecodeString(nonceStr); err != nil {
+					return cfg.fail(c, NewError("unauthorized", "invalid cooperative nonce"))
+				}
+				expect := CooperativeSign(sess.Key, c.Method(), c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, body)
+				if subtle.ConstantTimeCompare([]byte(sig), []byte(expect)) != 1 {
+					return cfg.fail(c, NewError("unauthorized", "invalid cooperative client signature"))
+				}
+				if !recordNonce(nonceKey, now) {
+					return cfg.fail(c, NewError("conflict", "replayed cooperative request nonce"))
+				}
+				if c.Get("X-Vayu-Encrypted") == "aesgcm-v2" && len(body) > 0 {
+					aad := CooperativeCanonical(c.Method(), c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, nil)
+					plain, err := CooperativeDecrypt(sess.Key, body, aad)
+					if err != nil {
+						return cfg.fail(c, NewError("bad_request", "cooperative decryption failed"))
+					}
+					c.SetBody(plain)
+				}
+				if err := next(c); err != nil {
+					return err
+				}
+				if cfg.EncryptResponse {
+					c.MaterializeBody()
+					respPlain := c.ResponseBody()
+					statusStr := strconv.Itoa(c.StatusCode())
+					aad := CooperativeCanonical(statusStr, c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, nil)
+					cipher, err := CooperativeEncrypt(sess.Key, respPlain, aad)
+					if err != nil {
+						return cfg.fail(c, NewError("internal", "cooperative response encryption failed"))
+					}
+					respSig := CooperativeSign(sess.Key, statusStr, c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, cipher)
+					c.SetResponseBody(cipher)
+					c.Set("X-Vayu-Encrypted", "aesgcm-v2")
+					c.Set("X-Vayu-Resp-Sig", respSig)
+				}
+				return nil
+			}
+
+			// Legacy path (deprecated XOR/64-bit MAC), with nonce-after-MAC
+			// and canonical including query/host/content-type/session.
+			if len(sig) != 16 {
+				return cfg.fail(c, NewError("unauthorized", "missing legacy wasm headers"))
 			}
 			nonceVal, err := strconv.ParseUint(nonceStr, 16, 32)
 			if err != nil {
-				return cfg.fail(c, NewError("unauthorized", "invalid wasm nonce"))
+				return cfg.fail(c, NewError("unauthorized", "invalid legacy wasm nonce"))
 			}
-			nonceMu.Lock()
-			if exp, dup := seenNonces[nonceStr]; dup && now.Before(exp) {
-				nonceMu.Unlock()
-				return cfg.fail(c, NewError("conflict", "replayed wasm request nonce"))
-			}
-			if len(seenNonces) >= 16384 {
-				for k, exp := range seenNonces {
-					if !now.Before(exp) {
-						delete(seenNonces, k)
-					}
+			m := modPool.Get().(*WasmModule)
+			defer func() { zeroWasmModule(m); modPool.Put(m) }()
+			for _, exp := range []string{cfg.SetKeyExport, cfg.MacLoExport, cfg.MacHiExport, cfg.CryptExport} {
+				if _, ok := m.exports[exp]; !ok {
+					return cfg.fail(c, NewError("internal", "legacy wasm export missing: "+exp))
 				}
 			}
-			seenNonces[nonceStr] = now.Add(cfg.Window)
-			nonceMu.Unlock()
-
-			m := modPool.Get().(*WasmModule)
-			defer modPool.Put(m)
-
 			if _, err := rt.Call(m, cfg.SetKeyExport, uint64(sess.Keys[0]), uint64(sess.Keys[1]), uint64(sess.Keys[2]), uint64(sess.Keys[3])); err != nil {
 				return cfg.fail(c, NewError("internal", "wasm set_session_key failed"))
 			}
-
-			body := c.Body()
-			// Canonical message: METHOD\nPATH\nTS\nNONCE\nBODY
-			msg := make([]byte, 0, len(c.Method())+1+len(c.Path())+1+len(tsStr)+1+len(nonceStr)+1+len(body))
-			msg = append(msg, c.Method()...)
-			msg = append(msg, '\n')
-			msg = append(msg, c.Path()...)
-			msg = append(msg, '\n')
-			msg = append(msg, tsStr...)
-			msg = append(msg, '\n')
-			msg = append(msg, nonceStr...)
-			msg = append(msg, '\n')
-			msg = append(msg, body...)
-
-			expectedSig, err := computeMac(m, msg, uint32(nonceVal), uint32(tsVal))
+			msg := CooperativeCanonical(c.Method(), c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, body)
+			expectedSig, err := computeLegacyMac(m, msg, uint32(nonceVal), uint32(tsVal))
 			if err != nil {
 				return cfg.fail(c, NewError("unauthorized", err.Error()))
 			}
 			if subtle.ConstantTimeCompare([]byte(sig), []byte(expectedSig)) != 1 {
-				return cfg.fail(c, NewError("unauthorized", "invalid wasm client signature (MITM or tamper detected)"))
+				return cfg.fail(c, NewError("unauthorized", "invalid legacy wasm client signature"))
 			}
-
+			if !recordNonce(nonceKey, now) {
+				return cfg.fail(c, NewError("conflict", "replayed wasm request nonce"))
+			}
 			if c.Get("X-Vayu-Encrypted") == "1" && len(body) > 0 {
-				plain, err := cryptData(m, body, uint32(nonceVal), uint32(tsVal))
+				plain, err := legacyCrypt(m, body, uint32(nonceVal), uint32(tsVal))
 				if err != nil {
 					return cfg.fail(c, NewError("bad_request", "wasm decryption failed"))
 				}
 				c.SetBody(plain)
 			}
-
 			if err := next(c); err != nil {
 				return err
 			}
-
 			if cfg.EncryptResponse {
 				c.MaterializeBody()
 				respPlain := c.ResponseBody()
 				respNonce := uint32(nonceVal) ^ 0xA5A5A5A5
-				cipher, err := cryptData(m, respPlain, respNonce, uint32(tsVal))
+				cipher, err := legacyCrypt(m, respPlain, respNonce, uint32(tsVal))
 				if err != nil {
 					return cfg.fail(c, NewError("internal", "wasm response encryption failed"))
 				}
 				statusStr := strconv.Itoa(c.StatusCode())
-				respMsg := make([]byte, 0, len(statusStr)+1+len(tsStr)+1+len(nonceStr)+1+len(cipher))
-				respMsg = append(respMsg, statusStr...)
-				respMsg = append(respMsg, '\n')
-				respMsg = append(respMsg, tsStr...)
-				respMsg = append(respMsg, '\n')
-				respMsg = append(respMsg, nonceStr...)
-				respMsg = append(respMsg, '\n')
-				respMsg = append(respMsg, cipher...)
-				respSig, err := computeMac(m, respMsg, respNonce, uint32(tsVal))
+				respMsg := CooperativeCanonical(statusStr, c.Host(), c.Path(), rawQuery, contentType, sid, tsStr, nonceStr, cipher)
+				respSig, err := computeLegacyMac(m, respMsg, respNonce, uint32(tsVal))
 				if err != nil {
 					return cfg.fail(c, NewError("internal", "wasm response signing failed"))
 				}
@@ -698,4 +912,28 @@ func WasmClientAuth(cfg WasmClientAuthConfig) Middleware {
 			return nil
 		}
 	}
+}
+
+// rejectSymlinkPath refuses rel when any path component is a
+// symlink, for filesystems that can report that (os.DirFS via
+// Lstat). Filesystems without Lstat (embed.FS) cannot contain
+// symlinks, so they pass.
+func rejectSymlinkPath(fsys fs.FS, rel string) error {
+	ls, ok := fsys.(interface {
+		Lstat(name string) (fs.FileInfo, error)
+	})
+	if !ok {
+		return nil
+	}
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		info, err := ls.Lstat(strings.Join(parts[:i+1], "/"))
+		if err != nil {
+			return err
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fs.ErrInvalid
+		}
+	}
+	return nil
 }

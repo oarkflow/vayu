@@ -67,22 +67,14 @@ func TestEnterpriseAuthSecurityAndMiddlewares(t *testing.T) {
 		t.Fatalf("login JSON parse failed: %v %s", err, string(body))
 	}
 
-	// 4. Protected GET /api/v1/invoices: requires JWT + X-Tenant-ID + RBAC
-	resNoTenant, err := client.DoResponse(ctx, vayu.ClientRequest{
-		Method:  "GET",
-		URL:     base + "/api/v1/invoices",
-		Headers: map[string]string{"Authorization": "Bearer " + loginRes.Token},
-	})
-	if err != nil || resNoTenant.Status != 400 {
-		t.Fatalf("missing tenant expected 400, got %d (err=%v)", resNoTenant.Status, err)
-	}
-
+	// 4. Protected GET /api/v1/invoices: tenant bound from JWT claim;
+	// a spoofed X-Tenant-ID header must not change it.
 	resInv, err := client.DoResponse(ctx, vayu.ClientRequest{
 		Method: "GET",
 		URL:    base + "/api/v1/invoices",
 		Headers: map[string]string{
 			"Authorization": "Bearer " + loginRes.Token,
-			"X-Tenant-ID":   "acme",
+			"X-Tenant-ID":   "evil-tenant",
 		},
 	})
 	if err != nil || resInv.Status != 200 || !strings.Contains(string(resInv.Body), `"tenant":"acme"`) {
@@ -105,7 +97,8 @@ func TestEnterpriseAuthSecurityAndMiddlewares(t *testing.T) {
 		}
 	}
 
-	// 5. Policy blocks suspended tenant -> 403
+	// 5. Spoofed blocked-tenant header is ignored: tenant stays the
+	// authenticated JWT claim, policy sees acme -> 200.
 	resPol, err := client.DoResponse(ctx, vayu.ClientRequest{
 		Method: "POST",
 		URL:    base + "/api/v1/invoices",
@@ -115,8 +108,8 @@ func TestEnterpriseAuthSecurityAndMiddlewares(t *testing.T) {
 			"X-Tenant-ID":   "blocked-tenant",
 		},
 	})
-	if err != nil || resPol.Status != 403 {
-		t.Fatalf("Policy expected 403, got %d %s (err=%v)", resPol.Status, string(resPol.Body), err)
+	if err != nil || resPol.Status != 200 || !strings.Contains(string(resPol.Body), `"tenant":"acme"`) {
+		t.Fatalf("spoofed tenant header expected ignored 200 acme, got %d %s (err=%v)", resPol.Status, string(resPol.Body), err)
 	}
 
 	// 6. Create invoice (200) + RequestDedup on duplicate (409)

@@ -3,9 +3,22 @@ package main
 import (
 	"flag"
 	"log"
+	"os"
+	"time"
 
 	"github.com/oarkflow/vayu"
 )
+
+// writeAuthFile hands the secured-shape credential to run.sh / the load
+// generator as one header line. Bench-only material; never a real secret.
+func writeAuthFile(path, headerLine string) {
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path, []byte(headerLine+"\n"), 0o600); err != nil {
+		log.Fatalf("write auth file: %v", err)
+	}
+}
 
 type echoPayload struct {
 	Name  string   `json:"name"`
@@ -34,12 +47,39 @@ func largePayload() vayu.Map {
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:28081", "listen address")
+	authFile := flag.String("auth-file", "", "write secured-shape Authorization header line to this file")
 	flag.Parse()
+
+	// Secured shape: Kavach Require with HMAC cap verification. The cap
+	// minted below is attenuated (one action, one resource, tenant /
+	// audience / purpose bound, epoch-revocable) but REUSABLE within its
+	// 2h expiry (MaxUses 0) because the load generator replays it — it is
+	// deliberately NOT a max_uses=1 cap. See bench/README.md for the
+	// asymmetry vs the fh/Fiber bearer check.
+	issuer, err := vayu.NewHMACCapIssuer([]byte("bench-only-cap-key-at-least-32-bytes!!"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	spec := vayu.CapSpec{
+		Action: "bench:secured", Resource: "bench/secured",
+		Tenant: "bench", Audience: "bench", Purpose: "bench",
+	}
+	capv, err := issuer.Mint(vayu.CapClaims{
+		Action: spec.Action, Resource: spec.Resource,
+		Tenant: spec.Tenant, Audience: spec.Audience, Purpose: spec.Purpose,
+		Subject: "bench-load", ExpiresAt: time.Now().Add(2 * time.Hour),
+		// MaxUses 0 = unlimited within expiry (reusable; labelled as such).
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	writeAuthFile(*authFile, "Authorization: Cap "+capv.Token())
 
 	app := vayu.New(vayu.Config{
 		Cells:                 -1,
 		DisableStartupMessage: true,
 		Reactor:               "goroutine",
+		Caps:                  vayu.NewCapConfig(vayu.WithCapIssuer(issuer)),
 	})
 	app.Get("/text", func(c vayu.Ctx) error {
 		return c.SendString("Hello, World!")
@@ -72,6 +112,12 @@ func main() {
 			"tags":  payload.Tags,
 		})
 	})
+
+	app.Route("GET", "/secured").
+		Use(vayu.Require(spec)).
+		Then(func(c vayu.Ctx) error {
+			return c.JSON(vayu.Map{"secured": true})
+		})
 
 	log.Printf("vayu listening on %s", *addr)
 	if err := app.Start(*addr); err != nil {

@@ -31,6 +31,7 @@ func TestMiddlewareAndAdmin(t *testing.T) {
 		t.Fatalf("auth ok: %d %q", resp.Status, resp.String())
 	}
 	req, _ = http.NewRequest("GET", "/openapi.json", nil)
+	req.RemoteAddr = "127.0.0.1:4000" // internal surface: loopback-or-auth
 	if resp := app.Test(req); resp.Status != 200 || !strings.Contains(resp.String(), "openapi") {
 		t.Fatalf("openapi: %d", resp.Status)
 	}

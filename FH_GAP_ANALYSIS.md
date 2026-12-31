@@ -64,7 +64,7 @@ On a default app over HTTP/1.1, a panic in a handler exits the server. `runHandl
 
 ### 2.3 `Recover` does not protect handlers under `Timeout` (critical) [probe]
 
-`app.Use(mw.Recover(), mw.Timeout(time.Second))` with a panicking handler still crashes the process. `Timeout` runs the handler in a new goroutine (`mw/timeout/timeout.go:117`) with no `recover`, and a `recover` in another goroutine cannot catch it.
+`app.Use(middlewares.Recover(), middlewares.Timeout(time.Second))` with a panicking handler still crashes the process. `Timeout` runs the handler in a new goroutine (`middlewares/timeout/timeout.go:117`) with no `recover`, and a `recover` in another goroutine cannot catch it.
 
 **Fix:** recover inside that goroutine and pass the panic back to the caller.
 
@@ -91,7 +91,7 @@ vayu needs the form `<regex:...>`; unknown constraints are ignored. `<uuid>` onl
 | Item | Detail |
 |---|---|
 | Request ID trusted by default | vayu accepted a 4000-character client `X-Request-Id` and echoed it [probe]. fh ignores incoming IDs unless `TrustIncoming` is set |
-| Rate limiter memory | `mw/ratelimit` never removes entries from its bucket map |
+| Rate limiter memory | `middlewares/ratelimit` never removes entries from its bucket map |
 | Session absolute lifetime | `sessionPayload.Created` (`store.go:177`) is never set, and each save renews the TTL, so the documented absolute TTL is not enforced |
 | Session concurrency | No per-session lock; parallel requests can overwrite each other. fh serializes them |
 | `httpsignature` | Signs only `METHOD path` with HMAC: no body, timestamp or nonce, so it can be replayed |
@@ -817,7 +817,7 @@ All 1377 top-level fh names that vayu does not have under the same name. Each is
 | `ReplaceRequestBody` | `c.SetBody` |
 | `JSONSchema`, `OpenAPIConfig`, `RouteInfo`, `Validator` | `JSONSchemaFor`, `app.Routes()`, `app.OpenAPI31()`, `Validatable` |
 | `ConstantTimeEqual`, `SignCookie`, `VerifySignedCookie` | `crypto/subtle`; `c.SetSignedCookie` / `c.SignedCookie` |
-| `DefaultRedactor`, `NewRedactor`, `RedactSecret`, `RedactValue`, `Redactor` | `vayu.RedactSecrets`, `mw.RedactPII` |
+| `DefaultRedactor`, `NewRedactor`, `RedactSecret`, `RedactValue`, `Redactor` | `vayu.RedactSecrets`, `middlewares.RedactPII` |
 | `PrincipalFrom`, `SetPrincipal` | `c.Principal()`, `c.SetPrincipal(p)` |
 | `NewProxyProtocolListener`, `ProxyProtocolConfig` | `vayu.ProxyProtocolListener(ln, trusted...)` |
 | `Param`, `RoutePattern` | `app.Route`, `app.Routes()` |
@@ -835,7 +835,7 @@ All 1377 top-level fh names that vayu does not have under the same name. Each is
 | `WithHTTP3Options`, `WithRequestBodyTimeout`, `WithSendDateHeader` | `Config.DisableDate` (inverse), `Config.AltSvc`, `QUIC*` fields, `ReadHeaderTimeout` |
 | `MethodNotAllowedHandler`, `NotFoundHandler`, `WithMethodNotAllowedHandler`, `WithNotFoundHandler` | `Hooks.OnNotFound` / `OnMethodNotAllowed` |
 | `WithRequestHeadHandler` | `Hooks.OnHeaders` runs early; it cannot reject by return value |
-| `WithAllowedHosts`, `WithContentSecurityPolicy` | `mw/hostguard`, `helmet` |
+| `WithAllowedHosts`, `WithContentSecurityPolicy` | `middlewares/hostguard`, `helmet` |
 | `ErrSharedStateUnavailable`, `SharedStateProvider`, `WithSharedState` | `Config.Store` / `app.SetStore` |
 | `WithReliability` | `app.EnableJournal`, `Idempotency`, `DurableQueue` |
 | `REFEngine` | `vayu.REF` (different interface) |
@@ -844,9 +844,9 @@ All 1377 top-level fh names that vayu does not have under the same name. Each is
 | `ComplianceBusiness`, `ComplianceConfig`, `ComplianceControl`, `ComplianceEnterprise`, `ComplianceFinancial`, `ComplianceGovernment`, `ComplianceHealthcare`, `ComplianceInternal`, `ComplianceProfessional`, `ComplianceProfile`, `CompliancePublicAPI`, `ComplianceReport`, `ComplianceSecurityStrict`, `ComplianceWebhook`, `Mode`, `ModeDevelopment`, `ModeEnterprise`, `ModeFast`, `ModeProduction`, `ModeStrict`, `SafeConfig`, `SecurityFinding` | `app.MountCompliance`, `Config.Hardened` |
 | `ConfigGeneration`, `ConfigGenerationMiddleware`, `ConfigReloader`, `NewConfigReloader`, `ReloadHook`, `ReloadResult` | `WatchConfigFile`, `Config.EnvReload`, `Hooks.OnConfigReload` |
 | `DeploymentSecurityConfig` | `Config.Hardened`, `app.ValidateArchitecture` |
-| `ErrBodyTooLarge`, `LimitRequestBody`, `RequestBodyLimitError` | `Config.MaxBodyBytes`, `mw/bodylimit` |
-| `SetClientIP` | `mw/realip` |
-| `ErrorReport`, `NewPanicError`, `PanicError` | `Hooks.OnPanic`, `mw/recover` |
+| `ErrBodyTooLarge`, `LimitRequestBody`, `RequestBodyLimitError` | `Config.MaxBodyBytes`, `middlewares/bodylimit` |
+| `SetClientIP` | `middlewares/realip` |
+| `ErrorReport`, `NewPanicError`, `PanicError` | `Hooks.OnPanic`, `middlewares/recover` |
 | `ExchangeConfig`, `ExchangeHandler` | `app.Exchange(path, h)` registers the `EXCHANGE` verb |
 | `HealthCheckResult`, `HealthConfig`, `HealthProbe`, `HealthResponse` | `vayu.HealthCheck`, `app.AddHealthCheck`, `app.MountHealth` |
 | `AltSvcMiddleware`, `HTTP3ExtendedConnectProtocol`, `HTTP3Options`, `HTTP3Stats`, `HTTP3Stream`, `HTTP3Tunnel` | `Config.QUIC*`, `Config.AltSvc`, `c.Tunnel` |
@@ -860,9 +860,9 @@ All 1377 top-level fh names that vayu does not have under the same name. Each is
 | `AtomicHandoff`, `NewReliability`, `OpenRequestJournal`, `Reliability`, `ReliabilityConfig`, `ReliabilityPolicy`, `ReliabilityTx`, `RequestJournal`, `RequestJournalEntry`, `RequestJournalStore` | `app.EnableJournal` records workflow runs, not requests; no transaction API |
 | `DataClass`, `RouteSecurity`, `RouteSecurityConfig` | `Route.Require` is a different model |
 | `AtomicJob`, `AtomicJobOptions`, `AtomicJobResult`, `PriorityHigh`, `PriorityLow`, `PriorityNormal` | `app.Jobs()` |
-| `DefaultRedactionConfig`, `MaskCard`, `MaskEmail`, `RedactPartial`, `RedactReplace`, `RedactionConfig`, `RedactionMode` | `mw.RedactPII` |
+| `DefaultRedactionConfig`, `MaskCard`, `MaskEmail`, `RedactPartial`, `RedactReplace`, `RedactionConfig`, `RedactionMode` | `middlewares.RedactPII` |
 | `PreforkConfig`, `PreforkOption`, `WithPreforkReadyTimeout`, `WithPreforkRestartBackoff`, `WithPreforkShutdownTimeout`, `WithPreforkWorkerReactors`, `WithPreforkWorkers` | `app.Prefork(addr, workers)` takes no options |
-| `RequireAuth`, `RequirePermission`, `RequireRole`, `RequireScope` | `mw/rbac.RequirePermission`, `Principal.HasRole`, `app.Authorize`, `harden.RequireAuth` |
+| `RequireAuth`, `RequirePermission`, `RequireRole`, `RequireScope` | `middlewares/rbac.RequirePermission`, `Principal.HasRole`, `app.Authorize`, `harden.RequireAuth` |
 | `StaticJSON`, `StaticJSONBytes`, `StaticText` | write a one-line handler |
 | `RuntimeInfo` | `app.MountStats` |
 | `SLO`, `SLOSnapshot`, `SLOTrackerConfig` | `SLOTracker` (`Record`, `BurnRate`, `Middleware`) |

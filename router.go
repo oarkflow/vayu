@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Route is a registered route.
@@ -90,8 +92,25 @@ func joinPath(prefix, path string) string {
 
 // ---- trie ----
 
+// smallFanout is the static-child count up to which a trie node keeps
+// its children in a slice and looks them up by linear scan. Most nodes
+// have a handful of static children, where scanning short segment
+// strings beats hashing them into a map; wider nodes promote to a map.
+const smallFanout = 8
+
+type staticChild struct {
+	seg  string
+	node *trieNode
+}
+
+type routeEntry struct {
+	method string
+	route  *Route
+}
+
 type trieNode struct {
-	static   map[string]*trieNode
+	kids     []staticChild        // static children while fanout <= smallFanout
+	static   map[string]*trieNode // promoted static children (kids dropped)
 	param    *trieNode
 	paramKey string
 	paramOpt bool
@@ -99,40 +118,172 @@ type trieNode struct {
 	re       *regexp.Regexp
 	wild     *trieNode
 	wildKey  string
-	routes   map[string]*Route // method -> route
+	routes   []routeEntry // method -> route; usually 1-2 entries
+}
+
+func (n *trieNode) lookupChild(seg string) *trieNode {
+	if n.static != nil {
+		return n.static[seg]
+	}
+	for i := range n.kids {
+		if n.kids[i].seg == seg {
+			return n.kids[i].node
+		}
+	}
+	return nil
 }
 
 func (n *trieNode) child(seg string) *trieNode {
-	if n.static == nil {
-		n.static = map[string]*trieNode{}
+	if c := n.lookupChild(seg); c != nil {
+		return c
 	}
-	c, ok := n.static[seg]
-	if !ok {
-		c = &trieNode{}
+	c := &trieNode{}
+	if n.static != nil {
 		n.static[seg] = c
+		return c
+	}
+	n.kids = append(n.kids, staticChild{seg, c})
+	if len(n.kids) > smallFanout {
+		n.static = make(map[string]*trieNode, len(n.kids))
+		for _, k := range n.kids {
+			n.static[k.seg] = k.node
+		}
+		n.kids = nil
 	}
 	return c
 }
 
+// staticSiblingNames returns the names of all static children.
+func (n *trieNode) staticSiblingNames() []string {
+	if n.static != nil {
+		names := make([]string, 0, len(n.static))
+		for seg := range n.static {
+			names = append(names, seg)
+		}
+		return names
+	}
+	if len(n.kids) == 0 {
+		return nil
+	}
+	names := make([]string, len(n.kids))
+	for i, k := range n.kids {
+		names[i] = k.seg
+	}
+	return names
+}
+
+func (n *trieNode) routeFor(method string) *Route {
+	for i := range n.routes {
+		if n.routes[i].method == method {
+			return n.routes[i].route
+		}
+	}
+	return nil
+}
+
+func (n *trieNode) setRoute(method string, rt *Route) {
+	for i := range n.routes {
+		if n.routes[i].method == method {
+			n.routes[i].route = rt
+			return
+		}
+	}
+	n.routes = append(n.routes, routeEntry{method, rt})
+}
+
 type router struct {
 	strict bool
-	hosts  map[string]*trieNode // host pattern -> root ("" = any)
+	// mu guards the registration state below (trie, static tables,
+	// named, all) against concurrent dispatch. The dispatch hot paths
+	// (template cache, static snapshot) are lock-free; only a cache
+	// miss takes the read lock to walk the trie.
+	mu    sync.RWMutex
+	hosts map[string]*trieNode // host pattern -> root ("" = any)
 	// Static fast path: nested maps avoid key-concat allocation.
+	// These are the builder tables, mutated under mu; dispatch reads
+	// the immutable snapshot published from them (see staticLookup).
 	staticAny  map[string]map[string]*Route            // method -> path
 	staticHost map[string]map[string]map[string]*Route // host -> method -> path
 	staticList []*Route
 	named      map[string]*Route
 	all        []*Route
+
+	// gen bumps on every registration; cached templates and the
+	// static snapshot carry the generation they were built under and
+	// never serve past it.
+	gen atomic.Uint64
+	// hostRouting mirrors len(staticHost) > 0 || len(hosts) > 1 for
+	// the lock-free dispatch path.
+	hostRouting atomic.Bool
+	staticSnap  atomic.Pointer[staticSnapshot]
+
+	// Param route cache (router_cache.go).
+	cacheSnap       atomic.Pointer[routeCacheSnapshot]
+	cacheMu         sync.Mutex
+	cacheEnabled    atomic.Bool
+	cacheCapacity   atomic.Int64
+	cacheParamFirst atomic.Bool
+	// memoEnabled gates the ctx-local last-route memo (router_cache.go).
+	memoEnabled atomic.Bool
+}
+
+type staticEntry struct {
+	method, path string
+	route        *Route
+}
+
+// maxStaticFlat bounds the linear-scan static table; larger tables use
+// the nested maps (hashing wins once the scan gets long).
+const maxStaticFlat = 32
+
+type staticSnapshot struct {
+	gen  uint64
+	any  map[string]map[string]*Route
+	host map[string]map[string]map[string]*Route
+	// flat is the any-host table as a slice when it is small enough
+	// that scanning beats two map hashes; nil when the maps are used.
+	flat []staticEntry
 }
 
 func newRouter(strict bool) *router {
-	return &router{strict: strict, hosts: map[string]*trieNode{},
+	r := &router{strict: strict, hosts: map[string]*trieNode{},
 		staticAny:  map[string]map[string]*Route{},
 		staticHost: map[string]map[string]map[string]*Route{},
 		named:      map[string]*Route{}}
+	r.cacheEnabled.Store(true)
+	r.cacheCapacity.Store(defaultRouteCacheCapacity)
+	r.memoEnabled.Store(true)
+	return r
 }
 
-func (r *router) staticLookup(method, host, path string) *Route {
+// staticLookup is the lock-free static fast path. fresh is false when
+// the snapshot predates the latest registration; the caller then takes
+// the slow path, which rebuilds the snapshot.
+func (r *router) staticLookup(method, host, path string) (rt *Route, fresh bool) {
+	snap := r.staticSnap.Load()
+	if snap == nil || snap.gen != r.gen.Load() {
+		return nil, false
+	}
+	if host != "" {
+		if byMethod := snap.host[host]; byMethod != nil {
+			if rt := byMethod[method][path]; rt != nil {
+				return rt, true
+			}
+		}
+	}
+	if snap.flat != nil {
+		for i := range snap.flat {
+			if snap.flat[i].method == method && snap.flat[i].path == path {
+				return snap.flat[i].route, true
+			}
+		}
+		return nil, true
+	}
+	return snap.any[method][path], true
+}
+
+// staticLookupLocked reads the builder tables; caller holds mu.
+func (r *router) staticLookupLocked(method, host, path string) *Route {
 	if host != "" {
 		if byMethod := r.staticHost[host]; byMethod != nil {
 			if rt := byMethod[method][path]; rt != nil {
@@ -141,6 +292,47 @@ func (r *router) staticLookup(method, host, path string) *Route {
 		}
 	}
 	return r.staticAny[method][path]
+}
+
+// publishStaticSnapshot clones the builder tables into an immutable
+// snapshot for lock-free dispatch. Caller holds mu (read or write);
+// rebuilding only happens on the first dispatch after a registration
+// burst, never per request.
+func (r *router) publishStaticSnapshot() {
+	snap := &staticSnapshot{
+		gen:  r.gen.Load(),
+		any:  make(map[string]map[string]*Route, len(r.staticAny)),
+		host: make(map[string]map[string]map[string]*Route, len(r.staticHost)),
+	}
+	flatCount := 0
+	for _, byPath := range r.staticAny {
+		flatCount += len(byPath)
+	}
+	if flatCount <= maxStaticFlat {
+		snap.flat = make([]staticEntry, 0, flatCount)
+	}
+	for method, byPath := range r.staticAny {
+		cp := make(map[string]*Route, len(byPath))
+		for p, rt := range byPath {
+			cp[p] = rt
+			if snap.flat != nil {
+				snap.flat = append(snap.flat, staticEntry{method, p, rt})
+			}
+		}
+		snap.any[method] = cp
+	}
+	for host, byMethod := range r.staticHost {
+		cp := make(map[string]map[string]*Route, len(byMethod))
+		for method, byPath := range byMethod {
+			inner := make(map[string]*Route, len(byPath))
+			for p, rt := range byPath {
+				inner[p] = rt
+			}
+			cp[method] = inner
+		}
+		snap.host[host] = cp
+	}
+	r.staticSnap.Store(snap)
 }
 
 func splitPathInto(p string, buf []string) []string {
@@ -205,6 +397,14 @@ func parseSegment(seg string) (kind, name, constr string) {
 }
 
 func (r *router) add(route *Route) {
+	r.mu.Lock()
+	defer func() {
+		// Invalidate cached templates and the static snapshot even if
+		// registration panics (bad constraint) after partial mutation.
+		r.hostRouting.Store(len(r.staticHost) > 0 || len(r.hosts) > 1)
+		r.gen.Add(1)
+		r.mu.Unlock()
+	}()
 	r.all = append(r.all, route)
 	if route.Name != "" {
 		r.named[route.Name] = route
@@ -257,10 +457,7 @@ func (r *router) add(route *Route) {
 			node = node.wild
 		}
 	}
-	if node.routes == nil {
-		node.routes = map[string]*Route{}
-	}
-	node.routes[route.Method] = route
+	node.setRoute(route.Method, route)
 }
 
 func normPath(p string, strict bool) string {
@@ -306,24 +503,65 @@ func isBareWord(s string) bool {
 	return s != ""
 }
 
+// validInt matches strconv.ParseInt(v, 10, 64) acceptance exactly
+// (optional sign, digits, int64 range) without the call overhead.
+func validInt(v string) bool {
+	i := 0
+	limit := uint64(1<<63 - 1)
+	if i < len(v) && (v[0] == '+' || v[0] == '-') {
+		if v[0] == '-' {
+			limit = 1 << 63
+		}
+		i++
+	}
+	if i == len(v) {
+		return false
+	}
+	var n uint64
+	for ; i < len(v); i++ {
+		c := v[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := uint64(c - '0')
+		if n > (limit-d)/10 {
+			return false
+		}
+		n = n*10 + d
+	}
+	return true
+}
+
+// validUint matches the previous digits-only + ParseUint(v, 10, 64)
+// acceptance exactly (no sign, uint64 range).
+func validUint(v string) bool {
+	if v == "" {
+		return false
+	}
+	const limit = ^uint64(0)
+	var n uint64
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := uint64(c - '0')
+		if n > (limit-d)/10 {
+			return false
+		}
+		n = n*10 + d
+	}
+	return true
+}
+
 func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 	switch constr {
 	case "":
 		return v != ""
 	case "int":
-		_, err := strconv.ParseInt(v, 10, 64)
-		return err == nil
+		return validInt(v)
 	case "uint":
-		if v == "" {
-			return false
-		}
-		for i := 0; i < len(v); i++ {
-			if v[i] < '0' || v[i] > '9' {
-				return false
-			}
-		}
-		_, err := strconv.ParseUint(v, 10, 64)
-		return err == nil
+		return validUint(v)
 	case "uuid":
 		if len(v) != 36 {
 			return false
@@ -372,21 +610,76 @@ func constraintOK(constr string, re *regexp.Regexp, v string) bool {
 }
 
 // match finds a route. Returns (route, params, allowMethods).
+//
+// Lock-free tiers first: the param template cache (host routing
+// inactive only; see router_cache.go for why a hit preserves static
+// precedence) and the static snapshot. Anything they cannot settle
+// takes the read lock and walks the trie in matchSlow, which is also
+// where templates are stored. Registration takes the write lock and
+// bumps the generation, so concurrent dispatch+registration is
+// race-safe; a lock-free hit racing a registration linearises before
+// it.
 func (r *router) match(method, host, path string, paramBuf []param) (*Route, []param, []string) {
+	norm := path
+	if !r.strict && len(norm) > 1 && norm[len(norm)-1] == '/' {
+		norm = norm[:len(norm)-1]
+	}
+	if r.hostRouting.Load() {
+		h := stripPort(host)
+		if rt, fresh := r.staticLookup(method, h, norm); fresh {
+			if rt != nil {
+				return rt, nil, nil
+			}
+			if method == "HEAD" {
+				if rt, _ := r.staticLookup("GET", h, norm); rt != nil {
+					return rt, nil, nil
+				}
+			}
+		}
+		return r.matchSlow(method, host, path, paramBuf)
+	}
+	// No host-scoped routes: host is ignored, as before.
+	if rt, params, ok := r.cacheLookup(method, norm, paramBuf); ok {
+		return rt, params, nil
+	}
+	if rt, fresh := r.staticLookup(method, "", norm); fresh {
+		if rt != nil {
+			return rt, nil, nil
+		}
+		if method == "HEAD" {
+			if rt, _ := r.staticLookup("GET", "", norm); rt != nil {
+				return rt, nil, nil
+			}
+		}
+	}
+	return r.matchSlow(method, host, path, paramBuf)
+}
+
+// matchSlow is the full lookup under the read lock: static table, then
+// trie (exact host, wildcard host, any host), then the static 405
+// check. It re-derives normalisation from the original host/path so a
+// registration that landed after the lock-free tiers is honoured.
+func (r *router) matchSlow(method, host, path string, paramBuf []param) (*Route, []param, []string) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if snap := r.staticSnap.Load(); snap == nil || snap.gen != r.gen.Load() {
+		r.publishStaticSnapshot()
+	}
 	if !r.strict && len(path) > 1 && path[len(path)-1] == '/' {
 		path = path[:len(path)-1]
 	}
-	if len(r.staticHost) > 0 || len(r.hosts) > 1 {
+	hostRouting := len(r.staticHost) > 0 || len(r.hosts) > 1
+	if hostRouting {
 		host = stripPort(host)
 	} else {
 		host = ""
 	}
 	// Tier 0: static fast path (exact host, then any-host).
-	if rt := r.staticLookup(method, host, path); rt != nil {
+	if rt := r.staticLookupLocked(method, host, path); rt != nil {
 		return rt, nil, nil
 	}
 	if method == "HEAD" {
-		if rt := r.staticLookup("GET", host, path); rt != nil {
+		if rt := r.staticLookupLocked("GET", host, path); rt != nil {
 			return rt, nil, nil
 		}
 	}
@@ -409,11 +702,17 @@ func (r *router) match(method, host, path string, paramBuf []param) (*Route, []p
 		}
 		params := paramBuf[:0]
 		if node := matchNode(root, segs, 0, &params); node != nil && len(node.routes) > 0 {
-			if rt := node.routes[method]; rt != nil {
+			if rt := node.routeFor(method); rt != nil {
+				if !hostRouting {
+					r.maybeCacheTemplate(method, rt, params)
+				}
 				return rt, params, nil
 			}
 			if method == "HEAD" {
-				if rt := node.routes["GET"]; rt != nil {
+				if rt := node.routeFor("GET"); rt != nil {
+					if !hostRouting {
+						r.maybeCacheTemplate(method, rt, params)
+					}
 					return rt, params, nil
 				}
 			}
@@ -460,7 +759,7 @@ func matchNode(n *trieNode, segs []string, i int, params *[]param) *trieNode {
 	}
 	seg := segs[i]
 	// static > param > wildcard, with backtracking.
-	if child := n.static[seg]; child != nil {
+	if child := n.lookupChild(seg); child != nil {
 		if hit := matchNode(child, segs, i+1, params); hit != nil {
 			return hit
 		}
@@ -479,12 +778,16 @@ func matchNode(n *trieNode, segs []string, i int, params *[]param) *trieNode {
 	return nil
 }
 
-func allowList(routes map[string]*Route) []string {
+func allowList(routes []routeEntry) []string {
 	var out []string
-	for m := range routes {
-		out = append(out, m)
+	hasGET := false
+	for _, e := range routes {
+		out = append(out, e.method)
+		if e.method == "GET" {
+			hasGET = true
+		}
 	}
-	if routes["GET"] != nil {
+	if hasGET {
 		out = append(out, "HEAD")
 	}
 	out = append(out, "OPTIONS")
@@ -562,12 +865,21 @@ func (a *App) All(path string, h Handler) {
 	}
 }
 
-// Routes returns all registered routes (introspection/OpenAPI).
-func (a *App) Routes() []*Route { return a.router.all }
+// Routes returns all registered routes (introspection/OpenAPI). The
+// slice is a copy, safe to hold while routes are registered.
+func (a *App) Routes() []*Route {
+	a.router.mu.RLock()
+	defer a.router.mu.RUnlock()
+	out := make([]*Route, len(a.router.all))
+	copy(out, a.router.all)
+	return out
+}
 
 // URLFor builds a URL for a named route.
 func (a *App) URLFor(name string, params map[string]string) (string, error) {
+	a.router.mu.RLock()
 	rt := a.router.named[name]
+	a.router.mu.RUnlock()
 	if rt == nil {
 		return "", fmt.Errorf("vayu: no route named %q", name)
 	}

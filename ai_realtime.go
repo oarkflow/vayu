@@ -3,6 +3,7 @@ package vayu
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -30,8 +31,21 @@ type openAIProvider struct {
 
 // OpenAICompatible creates a provider for OpenAI-compatible APIs.
 func OpenAICompatible(baseURL, apiKey string) LLMProvider {
+	// Kavach: the API key is bound to the configured origin — egress
+	// allowlist = that host only, pinned-IP dial, redirects to any
+	// other host refused. A literally-configured loopback/private
+	// base (local model) is the explicit AllowPrivate opt-in.
+	p := policyForConfiguredURL(baseURL)
+	p.Timeout = 60 * time.Second
 	return &openAIProvider{BaseURL: strings.TrimSuffix(baseURL, "/"), APIKey: apiKey,
-		Client: &http.Client{Timeout: 60 * time.Second}}
+		Client: p.HTTPClient()}
+}
+
+// OpenAICompatibleWithPolicy is OpenAICompatible under an explicit
+// egress policy (e.g. an allowlist covering a redirecting gateway).
+func OpenAICompatibleWithPolicy(baseURL, apiKey string, policy EgressPolicy) LLMProvider {
+	return &openAIProvider{BaseURL: strings.TrimSuffix(baseURL, "/"), APIKey: apiKey,
+		Client: policy.HTTPClient()}
 }
 
 func (p *openAIProvider) post(path string, payload Map) (Map, error) {
@@ -47,7 +61,7 @@ func (p *openAIProvider) post(path string, payload Map) (Map, error) {
 	}
 	defer resp.Body.Close()
 	var out Map
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&out); err != nil {
 		return nil, err
 	}
 	return out, nil

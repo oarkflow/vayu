@@ -339,6 +339,8 @@ func serverCertFlight(pc net.PacketConn, conn *Conn, cfg Config, ch *clientHello
 		return nil, errors.New("dtls: client does not support the certificate signature algorithm")
 	}
 	conn.keyLen = 16
+	conn.cipherSuite = suite
+	conn.forwardSecret = true
 	serverRandom := make([]byte, 32)
 	_, _ = rand.Read(serverRandom)
 	priv, err := ecdh.P256().GenerateKey(rand.Reader)

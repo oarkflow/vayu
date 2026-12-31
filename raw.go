@@ -69,6 +69,9 @@ func (a *App) startRawServices() {
 
 // StartTCP starts a raw TCP listener (non-blocking).
 func (a *App) StartTCP(addr string, h TCPHandler) error {
+	if err := a.validateSecurityStartup(); err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
@@ -100,6 +103,9 @@ func (a *App) StartTCP(addr string, h TCPHandler) error {
 
 // StartUDP starts a raw UDP listener (non-blocking).
 func (a *App) StartUDP(addr string, h UDPHandler) error {
+	if err := a.validateSecurityStartup(); err != nil {
+		return err
+	}
 	ua, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return err

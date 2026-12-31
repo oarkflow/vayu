@@ -1,5 +1,164 @@
 # Benchmarks
 
+## v7.3.2: ctx memo + cap-verify optimization, sweep + secured shape
+
+Changes: ctx-local last-route memo (generation-checked, configurable
+via `Config.RouteMemo`), targeted `putCtx` reset (ctx is 1104 bytes;
+whole-struct reset profiled 24-34% flat), small-array route-cache
+buckets/static table, header-parse fast paths; cap verify straight-line
+optimization (HMAC verify 6,042→3,906 ns/op, 33→4 allocs; Require
+8,252→5,160 ns/op same-session A/B). Bench gained a concurrency sweep
+(`CONCURRENCY=10,50,200,500`), `SERVER_GOMAXPROCS`/`LOAD_GOMAXPROCS`
+partitioning, load-generator CPU reporting, and a `secured` shape.
+
+VM run 2026-12-31 (shared VM heavily contended by other tenants —
+absolute req/s ~22k vs ~55k in the v7.3.1 session, p99 ~60ms; ratios
+only, medians of 5 rotating rounds, 50 conns, 3s/shape, errors=0):
+
+| Shape | Vayu v7.3.2 | fh v0.0.39 | Fiber v3.8.0 | Winner |
+|---|---|---|---|---|
+| GET /text | 22,415 | 21,527 | **22,910** | Fiber (+2.2% over Vayu) |
+| GET /json | **21,935** | 21,041 | 20,976 | Vayu (+4.2% fh, +4.6% Fiber) |
+| GET /users/:id | **22,260** | 20,829 | 20,998 | Vayu (+6.9% fh, +6.0% Fiber) |
+| POST /echo | **19,376** | 18,621 | 18,501 | Vayu (+4.1% fh, +4.7% Fiber) |
+| GET /secured | 18,877 | 19,884 | **20,650** | Fiber (bearer; see asymmetry) |
+
+Secured asymmetry — not same work: Vayu verifies an attenuated,
+audience/resource/tenant-bound, expiring, epoch-revocable Kavach cap
+(reusable within expiry in this bench, not single-use; ~221-byte
+header) on every request; fh/Fiber check a static bearer key
+(constant-time compare, ambient, no expiry/scope/revocation, 58-byte
+header). Overhead vs own plain /json: Vayu -14%, fh -5%, Fiber -2%.
+That is the measured cost of the stronger guarantee on this VM, not
+an apples-to-apples loss. Single-use caps (`max_uses=1`, replay
+denied) have no bearer equivalent at any speed.
+
+Concurrency sweep (VM, 3 rounds, 2s/shape, plain shapes; fh@200
+dropped 100 conns on every shape with its defaults — io_errors=100,
+Vayu/Fiber clean): at 10 conns Vayu led text/json/echo, fh param
+(+4.0%); at 200 conns Vayu led json/echo, Fiber param (+4.5% over
+Vayu), fh text (+11% over Vayu, with the dropped conns). Contended
+VM, spread wide — the Mac sweep rerun decides:
+`DURATION=10s RUNS=5 CONCURRENCY=10,50,200,500 SERVER_GOMAXPROCS=5 LOAD_GOMAXPROCS=5 ./run.sh`
+(raise `ulimit -n` first if `fd_limit=` prints <1000). No universal
+"fastest" claim.
+
+## Sujit's Mac run (2026-12-31): three-way vs fh + Fiber, v7.3.1
+
+Run by Sujit on his Mac, not on the shared VM: darwin/arm64, go1.27.5,
+10 CPU, 50 conns, 3s/shape, 5 rotating rounds, errors=0. The Kavach
+example also passed on the same machine end to end
+(401 → mint → 200 → replay 403 → ledger). Medians, req/s, higher is
+better:
+
+| Shape | Vayu v7.3.1 | fh | Fiber | Winner |
+|---|---|---|---|---|
+| GET /text | **77,344** | 76,988 | 76,624 | Vayu (+0.5% fh, +0.9% Fiber) |
+| GET /json | **78,620** | 76,772 | 77,077 | Vayu (+2.4% fh, +2.0% Fiber) |
+| GET /users/:id | 77,981 | **78,039** | 77,611 | fh (+0.07% over Vayu — a tie) |
+| POST /echo | **78,598** | 76,809 | 76,634 | Vayu (+2.3% fh, +2.6% Fiber) |
+
+Honest reading: Vayu led three of four shapes on Sujit's Mac; param
+was the only shape it did not lead, and there fh's edge was 0.07%
+(58 req/s), well inside run-to-run noise — call it a tie, not a loss
+or a win for either side. All three servers compressed into
+75–79k req/s with p50 ~630us at 50 conns, which points to a
+co-located load-generator / loopback ceiling rather than a server
+limit: the load generator and servers shared the same 10 CPUs, so
+the numbers likely understate every server and squeeze the gaps
+between them. Vayu ran its goroutine transport on darwin (no
+epoll/io_uring path there). A concurrency sweep rerun (varying
+connection counts to move off the ceiling) is pending; until then
+this is one workload on one machine with co-located load — no
+universal "fastest" claim, and the shared-VM tables below remain
+the comparison for that environment.
+
+## v7.3.1 param/text optimizations: three-way vs fh v0.0.39 + Fiber v3.8.0
+
+Method: same harness as v7.3.0 fh comparison — identical handlers in
+`bench/cmd/{vayu,fh,gofiber}` (Vayu handlers unchanged, `c.JSON(vayu.Map)`),
+raw keep-alive load, 50 conns, 3s/shape, 0.7s warmup, 5 rounds rotating
+server order, medians, go1.27.5, shared VM 4 CPU, 2026-12-31, errors=0
+in all 60 runs. Per-shape spread 4-19%; ratios are the signal, absolute
+numbers drift between sessions. Sujit's Mac with external load decides.
+
+| Shape | Vayu v7.3.1 | fh v0.0.39 | Fiber v3.8.0 | Winner |
+|---|---|---|---|---|
+| GET /text | 55,245 | 52,853 | **58,513** | Fiber (+5.9% over Vayu) |
+| GET /json | **54,392** | 50,655 | 51,140 | Vayu (+7.4% fh, +6.4% Fiber) |
+| GET /users/:id | **51,920** | 49,714 | 51,416 | Vayu (+4.4% fh, +1.0% Fiber) |
+| POST /echo | **46,997** | 41,767 | 42,047 | Vayu (+12.5% fh, +11.8% Fiber) |
+
+Vs the v7.3.0 session medians (text 56,327 / json 53,334 / param 50,487 /
+echo 45,473): Vayu json +2.0%, param +2.8%, echo +3.4%, text -1.9%
+(within session noise; Fiber text lead also within its 15% spread).
+Changes: param-route template cache (`Config.RouteCache`, default on,
+capacity 1024; static-sibling snapshots preserve static precedence and
+405-shadow semantics; wildcard/optional/host shapes fall back to trie),
+small-array trie children (fanout <=8), `c.JSON` fast path for
+`map[string]string`/small `Map` (encoder 0 allocs; remaining dispatch
+allocs are the handler's map literal itself), putCtx empty-map skip.
+Micro (shared VM): RouterMatch param cache hit ~117-143ns/0 allocs vs
+~136-140 disabled (disabled already includes small-array children);
+DispatchJSON param ~567-596ns/3 allocs (was 654ns); ZeroAlloc paths
+remain 0 allocs/op. No universal fastest claim.
+
+## v7.3.0 Kavach: no lean-path degradation, vs Fiber v3.8.0
+
+Method: identical handlers/payloads in `bench/cmd/{vayu,gofiber}`,
+raw keep-alive load generator (`bench/cmd/load`, 50 conns, 3s/shape,
+0.7s warmup, alternating order), go1.27.5, shared VM 4 CPU
+(AMD EPYC 9D25), 2026-12-31. Baseline = merged v7.2.2+upload tree
+before Kavach code (3 rounds); after = v7.3.0 (8 rounds total).
+Medians, req/s, higher is better. Run-to-run spread on this VM is
+±5-10% and absolute numbers drift between sessions for both servers;
+the Vayu/Fiber ratio per shape is the signal. Sujit's Mac with an
+external load generator is the deciding test — rerun `bench/run.sh`.
+
+| Shape | Vayu before | Vayu v7.3.0 | Fiber v3.8.0 (after session) | Winner |
+|---|---|---|---|---|
+| GET /text | 57,118 | 54,845 | 52,687 | Vayu |
+| GET /json | 53,888 | 51,901 | 50,736 | Vayu |
+| GET /users/:id | 53,148 | 51,836 | 49,532 | Vayu |
+| POST /echo (bind+encode) | 42,685 | 46,512 | 40,583 | Vayu |
+
+Honest reading: in the baseline session Fiber led /text by ~3%
+(59,116 vs 57,118) and Vayu led the other three shapes. In the
+after sessions Vayu led all four shapes in the 5-round run and 3/4
+in the 3-round run (text within 0.6%). Absolute Vayu numbers are
+lower than baseline on text/json/param while Fiber's dropped more
+in the same sessions — session drift, not a measured Kavach cost:
+the lean path is unchanged and allocation benchmarks are identical
+before/after (ZeroAlloc paths 0 allocs/op; DispatchJSON static
+2 allocs/336B, param 3 allocs/352B; ns/op within noise). No
+universal "fastest" claim: one workload, co-located load generator,
+shared VM.
+
+### Kavach overheads (opt-in only, same VM, go1.27.5)
+
+| Operation | ns/op | allocs |
+|---|---|---|
+| Cap verify (HMAC macaroon) | 4,853 | 33 |
+| Cap verify (Ed25519 chain) | 167,601 | 23 |
+| Cap attenuate (HMAC / Ed25519) | 4,524 / 98,532 | 31 / 42 |
+| Cap mint (HMAC) | 4,648 | 25 |
+| Cap check (in-process) | 184 | 0 |
+| RFC 9421 verify (Ed25519 / ES256) | 104,018 / 124,896 | 38 / 58 |
+| DPoP verify (Ed25519) | 101,107 | 41 |
+| Seal field 256B / 4KiB | 2,971 / 6,362 | 12 |
+| Open field 256B / 4KiB | 2,301 / 5,207 | 9 |
+| Blind index | 1,155 | 12 |
+| WASM compartment call / KV | 5,402 / 6,858 | 11 / 25 |
+| Process compartment IPC / host-cap | 42,001 / 93,156 | 14 / 21 |
+
+Ed25519 numbers are inflated by shared-VM throttling (verify is
+~50us on unthrottled hardware); rerun `go test -bench
+'BenchmarkCap|BenchmarkProof|BenchmarkSeal|BenchmarkWasm|BenchmarkProcess'
+-benchmem .` on target hardware. Secure-profile routes pay these
+costs; plain routes pay none of them. Never headline plain-path
+numbers for the secure profile.
+
+
 ## v8.1: after the security hardening (Apple M-series, 10 cores, loopback)
 
 Harness: `bench/run.sh` (JSON GET `/`, 50 keep-alive connections, 8 s, 4

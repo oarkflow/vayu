@@ -53,6 +53,15 @@ type Broker struct {
 	// OnPublish, when set, is called for every publish (app pipeline hook).
 	OnPublish func(msg Message, retain bool, src ClientInfo)
 
+	// ACL, when set, authorizes every subscribe/publish/will by topic.
+	// action is "subscribe", "publish" or "will"; topic is the filter
+	// (subscribe) or topic name (publish/will). Returning false denies:
+	// subscribe gets SUBACK failure 0x80, publish/will disconnects.
+	// Nil ACL allows all topics (legacy behaviour) — set it (or
+	// TopicPatternACL) whenever clients are not fully trusted: without
+	// it any accepted client may subscribe "#" and publish anywhere.
+	ACL func(info ClientInfo, action, topic string) bool
+
 	mu            sync.Mutex
 	clients       map[*client]bool
 	active        int
@@ -81,25 +90,51 @@ type ClientInfo struct {
 	ID       string
 	Username string
 	Remote   string
+	// Authenticated is true only when Broker.Auth verified this
+	// client's credentials. A merely non-empty username (anonymous
+	// broker) is NOT authentication.
+	Authenticated bool
+}
+
+// TopicPatternACL builds a Broker.ACL from per-username topic-filter
+// patterns. rules maps username -> {"subscribe": {filters...},
+// "publish": {filters...}}; "*" username is the fallback for unknown
+// users. Deny by default: no matching pattern = denied. Will uses
+// the publish patterns.
+func TopicPatternACL(rules map[string]map[string][]string) func(ClientInfo, string, string) bool {
+	return func(info ClientInfo, action, topic string) bool {
+		if action == "will" {
+			action = "publish"
+		}
+		for _, user := range []string{info.Username, "*"} {
+			for _, pat := range rules[user][action] {
+				if TopicMatch(pat, topic) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 }
 
 type client struct {
-	broker     *Broker
-	conn       net.Conn
-	wmu        sync.Mutex
-	subsMu     sync.RWMutex
-	id         string
-	username   string
-	subs       map[string]byte // filter -> granted QoS
-	nextID     uint16
-	qos2In     map[uint16]Message // awaiting PUBREL
-	qos2Out    map[uint16]bool    // awaiting PUBREC/PUBCOMP
-	keepAlive  time.Duration
-	version    byte // 3, 4 (3.1.1) or 5
-	clean      bool
-	will       *Message
-	willRetain bool
-	graceful   bool
+	broker        *Broker
+	conn          net.Conn
+	wmu           sync.Mutex
+	subsMu        sync.RWMutex
+	id            string
+	username      string
+	authenticated bool
+	subs          map[string]byte // filter -> granted QoS
+	nextID        uint16
+	qos2In        map[uint16]Message // awaiting PUBREL
+	qos2Out       map[uint16]bool    // awaiting PUBREC/PUBCOMP
+	keepAlive     time.Duration
+	version       byte // 3, 4 (3.1.1) or 5
+	clean         bool
+	will          *Message
+	willRetain    bool
+	graceful      bool
 }
 
 func NewBroker() *Broker {
@@ -487,12 +522,17 @@ func (c *client) handleConnect(p []byte) bool {
 		}
 		return false
 	}
-	if c.broker.Auth != nil && !c.broker.Auth(clientID, username, password) {
+	if c.broker.Auth != nil && c.broker.Auth(clientID, username, password) {
+		c.authenticated = true
+	} else if c.broker.Auth != nil {
 		if level == 5 {
 			_ = c.write(0x20, []byte{0, 0x86, 0}) // bad user name or password
 		} else {
 			_ = c.write(0x20, []byte{0, 4})
 		}
+		return false
+	}
+	if c.will != nil && c.broker.ACL != nil && !c.broker.ACL(c.info(), "will", c.will.Topic) {
 		return false
 	}
 	// Persistent session handling.
@@ -578,6 +618,14 @@ func queuedMessagesBytes(messages []Message) int64 {
 	return total
 }
 
+func (c *client) info() ClientInfo {
+	remote := ""
+	if c.conn != nil && c.conn.RemoteAddr() != nil {
+		remote = c.conn.RemoteAddr().String()
+	}
+	return ClientInfo{ID: c.id, Username: c.username, Remote: remote, Authenticated: c.authenticated}
+}
+
 func (c *client) handlePublish(flags byte, p []byte) bool {
 	qos := (flags >> 1) & 0x3
 	retain := flags&0x1 != 0
@@ -602,6 +650,9 @@ func (c *client) handlePublish(flags byte, p []byte) bool {
 	}
 	if c.version == 5 && !skipProperties(p, &pos) {
 		return false
+	}
+	if c.broker.ACL != nil && !c.broker.ACL(c.info(), "publish", topic) {
+		return false // denied publish disconnects (no silent fanout/retained)
 	}
 	msg := Message{Topic: topic, Payload: append([]byte{}, p[pos:]...), QoS: qos}
 	switch qos {
@@ -716,7 +767,7 @@ func (b *Broker) publishFrom(msg Message, retain bool, src *client) bool {
 	if b.OnPublish != nil {
 		info := ClientInfo{}
 		if src != nil {
-			info = ClientInfo{ID: src.id, Username: src.username}
+			info = src.info()
 			if src.conn != nil && src.conn.RemoteAddr() != nil {
 				info.Remote = src.conn.RemoteAddr().String()
 			}
@@ -794,7 +845,7 @@ func (c *client) handleSubscribe(p []byte) bool {
 		}
 		reqQoS := p[pos] & 0x03
 		pos++
-		if reqQoS > 2 || !ValidFilter(filter) {
+		if reqQoS > 2 || !ValidFilter(filter) || (c.broker.ACL != nil && !c.broker.ACL(c.info(), "subscribe", filter)) {
 			granted = append(granted, 0x80)
 			continue
 		}

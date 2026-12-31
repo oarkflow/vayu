@@ -74,10 +74,13 @@ func TestCoreExtraMiddlewares(t *testing.T) {
 	app.Use(
 		Privacy(),
 		AcceptQuery(),
-		Tenant(TenantRequired(true)),
 		Actor(func(c vayu.Ctx) (vayu.Principal, bool) {
-			return vayu.Principal{ID: "u-1", Roles: []string{"admin"}}, true
+			// Tenant comes from the authenticated principal claim;
+			// X-Tenant-ID is ignored (Kavach P0).
+			return vayu.Principal{ID: "u-1", Roles: []string{"admin"}, Authenticated: true,
+				Claims: map[string]any{"tenant": "acme"}}, true
 		}),
+		Tenant(TenantRequired(true)),
 		Policy(func(c vayu.Ctx) (bool, string) {
 			return c.Principal().ID == "u-1", "denied"
 		}),

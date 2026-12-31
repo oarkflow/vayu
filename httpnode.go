@@ -44,9 +44,17 @@ func (a *App) httpRequestNode(n NodeDef) Handler {
 			}
 		}
 		if n.Credential != "" {
-			if secret, err := a.GetCredential(n.Credential); err == nil {
-				headers["Authorization"] = "Bearer " + secret
+			// Fail closed: a named credential that cannot be
+			// resolved must not silently become an unauthenticated
+			// call (grant check already ran in nodeHandler).
+			secret, err := a.GetCredential(n.Credential)
+			if err != nil {
+				return fmt.Errorf("vayu: credential %q: %w", n.Credential, err)
 			}
+			headers["Authorization"] = "Bearer " + secret
+		}
+		if err := a.authorizeNodeEgress(n, url); err != nil {
+			return err
 		}
 		if auth, ok := cfg["auth"].(map[string]any); ok {
 			applyAuth := func() {
@@ -80,7 +88,7 @@ func (a *App) httpRequestNode(n NodeDef) Handler {
 		to := getStr("to")
 		pagination, hasPagination := cfg["pagination"].(map[string]any)
 		if !hasPagination {
-			status, respBody, err := a.httpCallWithDigest(cc, cfg, method, url, headers, body)
+			status, respBody, err := a.httpCallWithDigest(cc, n, method, url, headers, body)
 			if err != nil {
 				return err
 			}
@@ -112,7 +120,15 @@ func (a *App) httpRequestNode(n NodeDef) Handler {
 		nextURL := url
 		pages := 0
 		for nextURL != "" && pages < maxPages {
-			status, respBody, err := a.httpCallWithDigest(cc, cfg, method, nextURL, headers, body)
+			// Credential origin-binding: the next URL is
+			// server-controlled; credentials bound to the first
+			// origin are stripped when it changes, and the egress
+			// grant is re-checked per hop.
+			if err := a.authorizeNodeEgress(n, nextURL); err != nil {
+				return err
+			}
+			pageHeaders := StripCredentialsForOrigin(headers, url, nextURL)
+			status, respBody, err := a.httpCallWithDigest(cc, n, method, nextURL, pageHeaders, body)
 			if err != nil {
 				return err
 			}
@@ -139,9 +155,10 @@ func (a *App) httpRequestNode(n NodeDef) Handler {
 }
 
 // httpCallWithDigest handles HTTP Digest auth challenge-response.
-func (a *App) httpCallWithDigest(c *ctx, cfg map[string]any, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
-	opts := HTTPCallOptions{}
-	opts.AllowPrivateAddresses, _ = cfg["allowPrivateAddresses"].(bool)
+func (a *App) httpCallWithDigest(c *ctx, n NodeDef, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
+	cfg := n.Config
+	policy := a.nodeEgressPolicy(n)
+	opts := HTTPCallOptions{Egress: &policy}
 	auth, _ := cfg["auth"].(map[string]any)
 	if auth == nil || auth["type"] != "digest" {
 		return HTTPCallWithOptions(c.Context(), method, url, headers, body, opts)

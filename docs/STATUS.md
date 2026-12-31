@@ -1,4 +1,99 @@
-# Vayu v7.2.0 — Implementation Status
+# Vayu v7.3.2 — Implementation Status
+
+> v7.3.0 "Kavach" implements the capability-closed security design
+> (caps, compartments, labels, seal, ledger, proof transport) on top of
+> v7.2.2 merged with the 2026-12-31 upload (`mw/` rename,
+> `app_runtime.go` timeout-clone, gap-fixes/signed-sessions/webhooks
+> examples). Requires Go 1.27+ (crypto/hpke, ML-KEM); core is still
+> standard-library only. Lean path invariant: routes declaring no
+> Kavach features run the previous path (alloc benchmarks unchanged,
+> see docs/BENCHMARKS.md).
+
+## Kavach: implemented + tested
+
+- **P0 fail-closed**: Hardened refuses start without `mw` hardener,
+  strong AuthSecret (or named `HardenedNoAuth`), or plain-HTTP
+  acknowledgement; `SecurityReport()`; late `Use()` error under
+  Hardened; secure cookies; harden MaxBody; internal surfaces
+  loopback-or-auth (metrics/prometheus/pprof/manifest/OpenAPI/Swagger
+  self-contained, no CDN/GraphQL); static/upload containment parity +
+  upload auth/quota/expiry; H3 TLS state; strict config decoding;
+  release refuses unsigned; non-root Dockerfile; systemd sandbox.
+- **P0 auth**: PBKDF2 malformed-hash rejection, TOTP one-time +
+  rate-limit, JWT exp/iss/aud/sub/kid rotation + >=32B HS256 secret,
+  session bounded locks + Secure/__Host- + signed-mandatory under
+  Hardened, tenant only from authenticated binding, nil policy denies,
+  signed device auth, OIDC fictional discovery removed + real ID-token
+  JWKS verification, API-key expiry/scopes/rotation, WasmClientAuth
+  retired to cooperative-client obfuscation (HKDF/HMAC/AES-GCM v2).
+- **Egress/workflow/MCP**: one resolve-validate-pin-dial egress plane
+  for client/raw/webhooks/pollers/RSS/AI/ACME/proxy/OIDC/SMTP/OTLP/
+  OCSP; cluster signed hop proof + credential strip; signed,
+  grant-scoped workflows (fs/SQL/egress/credential), redacted traces,
+  encrypted journal option; MCP allowlist + identity + cap check;
+  MQTT topic ACLs + authenticated provenance.
+- **P1 caps**: HMAC macaroon + Ed25519 caveat chains, closed typed
+  caveats, monotonic attenuation (property-tested, fuzzed parser),
+  `Require`/`ExchangeIdentity`, `c.Cap`/`Attenuate`/`c.Fetch`, epoch
+  revocation, canary caps, manifest export/diff/BCL + cmd/vayu-manifest.
+- **P2 proof/transport**: TLS 1.3-only profile + named legacy listener,
+  PQ negotiation telemetry/RequirePQ, ECH generate/rotate/DNS helper
+  (real ECH handshake tested), ACME ECDSA + OCSP stapler/verify,
+  exporter channel binding, RFC 9421/9530 sign/verify (Ed25519/ES256),
+  sharded fail-closed replay cache, DPoP, asymmetric JWT/JWKS, SPIFFE
+  SVID mTLS, per-route 0-RTT policy, signed responses/webhooks.
+- **P3 seal/labels**: Keyring interface + local dev keyring (loud
+  warning), envelope/field sealing AES-256-GCM with AAD, SealedStore,
+  blind indexes (leakage documented), per-subject crypto-shredding
+  (shred-then-restore gate tested), label sink checks, cap-gated
+  declassification, zeroing secure-buffer pool. ChaCha20-Poly1305 alg
+  byte reserved, not wired (in-tree chacha is !vayu_lite).
+- **P4 compartments**: WASM host-cap ABI (ungranted imports rejected
+  at load, per-tenant pools, zeroed memory, fuel), process workers
+  with Landlock/seccomp/namespaces/rlimits enforced on Linux
+  (cgroup limits reported unavailable when not delegated — start
+  fails unless degraded mode opted in), self-sandbox audit/enforce,
+  admin mTLS+cap listener, signed config reload anti-rollback.
+- **P5 ledger/privacy/IoT**: signed Merkle transparency log with
+  inclusion/consistency proofs, witness cosigning + fork detection,
+  trust-root publication; DBSC subset; passkey attestation
+  (none/packed-ES256/fido-u2f); Privacy Pass RSABSSA-SHA384-PSS;
+  OHTTP with HPKE; DTLS ECDHE-PSK + peer identity; CoAP dedup/rate
+  limit.
+
+## Interface-only / labelled subsets / blocked
+
+- KMS/HSM/threshold keyring, TEE attestation-bound key release:
+  interfaces + hooks only, unproven without hardware/provider.
+- EDHOC: interface + `ErrEDHOCBlocked`. OSCORE: AES-GCM context,
+  **not** RFC 8613 (stdlib lacks AES-CCM). DTLS 1.3 not implemented.
+- Privacy Pass envelope is not RFC 9578 wire; OHTTP inner encoding is
+  not RFC 9292 Binary HTTP; DBSC is a simplified JSON subset. Each is
+  labelled in code; no RFC wire-interop claim.
+- RFC 9421: self-consistency + tamper tests, no Appendix B vector;
+  cross-implementation interop unproven. Live ACME/OCSP/DNS
+  publication unproven (machinery + local fixtures tested).
+- E2EE sealed mode, ML-DSA proof algorithm, cluster-shared cap
+  registries (uses/denylist/epochs are per-process): not implemented.
+- Workflow action SHA pinning / image digest pinning: open (offline).
+- No independent security audit or penetration test.
+
+---
+
+
+> v7.2.2 fixes every item from a deep audit of the v7.2.1 ZIP
+> (v7.2.1 itself was a packaging correction of v7.2.0's duplicate
+> trees). See "What's new in v7.2.2" in the README for the full list.
+> Headlines: `vayu new` refuses to overwrite existing files and its
+> scaffold builds via a `replace` directive to a local checkout (no
+> invalid `v7.x` require; the `/v7` module-path decision is still
+> open); `h3-interop.sh` never overwrites/deletes existing certs;
+> root `go.mod` declares Go 1.24 with nested modules at their real
+> dependency minimums (1.26.2-1.27.4); `gen-dispatch` output compiles
+> against the `vayu.Ctx` interface; CLI help/version exit 0; bare
+> `vayu-release` creates nothing; `deploy/` is consistent (Go 1.24
+> builder, mounted certs, 8443 TCP+UDP, env honored). Regression tests
+> cover the CLI, scaffold and codegen fixes.
 
 Honest status against docs/ARCHITECTURE.md. Nothing below is claimed unless
 it is implemented and covered by `go test ./...` or a smoke-tested example.
@@ -15,7 +110,7 @@ it is implemented and covered by `go test ./...` or a smoke-tested example.
   allowlist `10.0.0.1` admitted `10.0.0.100`).
 - JWTSign: negative ttl yields an expired token, not a non-expiring one.
 - New fuzz targets: WebSocket, HPACK, gRPC frame, MQTT, CoAP, DTLS.
-- Security middleware test suite (mw/security_test.go).
+- Security middleware test suite (middlewares/security_test.go).
 - Pre-existing HTTP/1.1 bug fixed: a request head split across TCP segments
   could corrupt header/path strings (bufio buffer slide under zero-copy
   views). Heads are now copied into a per-request arena
@@ -135,12 +230,12 @@ pre-hardening code (see BENCHMARKS.md).
   components via named templates, static files with ETag + traversal
   protection, forms, redirects, cookies.
 - **API**: OpenAPI generation, management/admin API, outbound HTTPCall.
-- **Middleware**: full pack under `mw/` + core sessions/
+- **Middleware**: full pack under `middlewares/` + core sessions/
   observability/idempotency/wasm. Every middleware: config struct +
   functional options + honored Skip/Enabled/ErrorHandler, and
-  `mw.Configure(app)` config-tree defaults
-  (`mw.<name>.<field>`, call-site options override).
-  Skip/Enabled bypass proven by table-driven tests (40 mw);
+  `middlewares.Configure(app)` config-tree defaults
+  (`middlewares.<name>.<field>`, call-site options override).
+  Skip/Enabled bypass proven by table-driven tests (40 middlewares);
   config-tree application + override tested. See README v4.6 notes
   for the audit that found and fixed earlier gaps.
 - **Robust client** (v5.3, audit-fixed v5.4): parallel DoAll

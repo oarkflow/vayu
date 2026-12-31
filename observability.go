@@ -101,9 +101,13 @@ func (a *App) MetricsMiddleware(opts ...MetricsMiddlewareOption) Middleware {
 }
 
 // MountMetrics exposes Prometheus-format metrics at path.
-func (a *App) MountMetrics(path string) {
+// Internal surface: loopback-or-auth by default (see
+// InternalSurfaceConfig); pass InternalAuth/InternalAllowRemote
+// to expose it deliberately.
+func (a *App) MountMetrics(path string, opts ...InternalSurfaceOption) {
 	a.metricsOn.Store(true)
-	a.Get(path, func(c Ctx) error {
+	guard := InternalSurfaceGuard(a, "metrics", opts...)
+	a.Get(path, guard(func(c Ctx) error {
 		m := a.metricsStore()
 		var b strings.Builder
 		b.WriteString("# TYPE vayu_requests_total counter\n")
@@ -171,7 +175,7 @@ func (a *App) MountMetrics(path string) {
 		fmt.Fprintf(&b, "vayu_request_duration_seconds_max %f\n", max)
 		c.Set("Content-Type", "text/plain; version=0.0.4")
 		return c.SendString(b.String())
-	})
+	}))
 }
 
 // Span is a minimal tracing span passed to the tracer hook.
@@ -901,17 +905,19 @@ func (a *App) PrometheusMiddleware(opts ...PrometheusMiddlewareOption) Middlewar
 }
 
 // MountPrometheus exposes /metrics in Prometheus format.
-func (a *App) MountPrometheus(path string) *App {
+// Internal surface: loopback-or-auth by default.
+func (a *App) MountPrometheus(path string, opts ...InternalSurfaceOption) *App {
 	if path == "" {
 		path = "/metrics"
 	}
-	a.Get(path, func(c Ctx) error {
+	guard := InternalSurfaceGuard(a, "prometheus", opts...)
+	a.Get(path, guard(func(c Ctx) error {
 		cc := c.(*ctx)
 		cc.contentType = "text/plain; version=0.0.4"
 		cc.bodyStr = a.Metrics().Prometheus()
 		cc.respBody = nil
 		return nil
-	})
+	}))
 	return a
 }
 

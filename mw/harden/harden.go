@@ -2,6 +2,7 @@ package harden
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,15 +20,22 @@ import (
 var hardenedApps sync.Map
 
 type Config struct {
-	Secret         string
-	Skip           func(c vayu.Ctx) bool
-	APIKeys        *apikey.APIKeyStore
-	RateLimit      int
-	RateWindow     time.Duration
-	MaxBody        int64
-	SessionTTL     time.Duration
-	IdleTTL        time.Duration
-	SecureCookies  bool
+	Secret        string
+	Skip          func(c vayu.Ctx) bool
+	APIKeys       *apikey.APIKeyStore
+	RateLimit     int
+	RateWindow    time.Duration
+	MaxBody       int64
+	SessionTTL    time.Duration
+	IdleTTL       time.Duration
+	SecureCookies bool
+	// InsecureCookies opts out of Secure session cookies (local
+	// plain-HTTP development only). Secure is the default here.
+	InsecureCookies bool
+	// NoAuth disables default-deny authentication while keeping the
+	// rest of the hardened profile. Also set automatically when the
+	// app was created with Config.HardenedNoAuth.
+	NoAuth         bool
 	SameSite       string
 	CookieName     string
 	Store          vayu.Store
@@ -109,6 +117,12 @@ func New(a *vayu.App, cfg Config) *vayu.App {
 	if cfg.JSONAccept == "" {
 		cfg.JSONAccept = "application/json"
 	}
+	if a.Config().HardenedNoAuth {
+		cfg.NoAuth = true
+	}
+	if !cfg.InsecureCookies {
+		cfg.SecureCookies = true
+	}
 	a.SetServerHeader("-")
 	hardenedApps.Store(a, cfg)
 
@@ -117,14 +131,32 @@ func New(a *vayu.App, cfg Config) *vayu.App {
 		CrossOriginResource: "same-origin",
 	}))
 	a.Use(botguard.New())
+	// Enforce the hardened body cap (cfg.MaxBody, default 1 MiB) in
+	// the middleware chain, on top of the transport-level
+	// Config.MaxBodyBytes. Negative MaxBody disables this layer.
+	if cfg.MaxBody > 0 {
+		a.Use(maxBodyMiddleware(cfg.MaxBody))
+	}
 	a.Use(ratelimit.PerIP(cfg.RateLimit, cfg.RateWindow))
+	sessionSecret := cfg.Secret
+	if sessionSecret == "" {
+		// HardenedNoAuth (or direct harden.New without a secret):
+		// sessions still need a signing secret. Use an ephemeral
+		// one — sessions will not survive restart or be shared
+		// across replicas. JWT verification stays disabled because
+		// cfg.Secret itself remains empty.
+		sessionSecret = vayu.RandomToken() + vayu.RandomToken()
+		a.Logger().Warn("harden: no AuthSecret; using an ephemeral session signing secret (sessions reset on restart)", vayu.Map{"security": "kavach-p0"})
+	}
 	a.Use(a.Sessions(vayu.SessionConfig{
-		Store: cfg.Store, Secret: cfg.Secret, TTL: cfg.SessionTTL,
+		Store: cfg.Store, Secret: sessionSecret, TTL: cfg.SessionTTL,
 		IdleTTL: cfg.IdleTTL, Rolling: true, CookieName: cfg.CookieName,
 		Secure: cfg.SecureCookies, SameSite: cfg.SameSite,
 	}))
 	a.Use(csrf.New())
-	a.Use(requireAuth(a, cfg))
+	if !cfg.NoAuth {
+		a.Use(requireAuth(a, cfg))
+	}
 	return a
 }
 
@@ -329,4 +361,26 @@ func SkipRoute(a *vayu.App, method, path string) *vayu.App {
 		}
 	}
 	return a
+}
+
+// maxBodyMiddleware enforces the hardened body cap without draining
+// streaming bodies: a declared Content-Length over the cap is
+// rejected up front, an already-buffered body is measured, and a
+// streamed body without a length stays bounded by the transport
+// Config.MaxBodyBytes cap.
+func maxBodyMiddleware(max int64) vayu.Middleware {
+	return func(next vayu.Handler) vayu.Handler {
+		return func(c vayu.Ctx) error {
+			if cl := c.Get("Content-Length"); cl != "" {
+				if n, err := strconv.ParseInt(cl, 10, 64); err == nil && n > max {
+					return vayu.Err(413, "request body too large")
+				}
+			}
+			if bb, ok := c.(interface{ BufferedBodyLen() int }); ok &&
+				int64(bb.BufferedBodyLen()) > max {
+				return vayu.Err(413, "request body too large")
+			}
+			return next(c)
+		}
+	}
 }

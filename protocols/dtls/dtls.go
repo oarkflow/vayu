@@ -27,6 +27,9 @@ import (
 const (
 	CipherPSK_AES128_GCM_SHA256 = 0x00a8
 	CipherPSK_AES256_GCM_SHA384 = 0x00a9
+	// CipherECDHE_PSK_AES128_GCM_SHA256 is TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256
+	// (RFC 5489): PSK authentication with ECDHE forward secrecy (P-256).
+	CipherECDHE_PSK_AES128_GCM_SHA256 = 0xc037
 )
 
 var version = []byte{0xfe, 0xfd} // DTLS 1.2
@@ -54,6 +57,14 @@ type Config struct {
 	RootCAs            *x509.CertPool
 	ServerName         string
 	InsecureSkipVerify bool
+
+	// EnableECDHEPSK offers/selects TLS_ECDHE_PSK_WITH_AES_128_GCM_SHA256
+	// (forward secrecy) when both peers support it. RequireECDHEPSK
+	// additionally fails the handshake if ECDHE-PSK is not negotiated
+	// (no silent downgrade to plain PSK). Opt-in; default off keeps
+	// the pre-Kavach wire behaviour.
+	EnableECDHEPSK  bool
+	RequireECDHEPSK bool
 
 	// Listener limits (see NewListener). Zero selects the defaults.
 	MaxPeers        int
@@ -183,6 +194,25 @@ func deriveKeys(psk, clientRandom, serverRandom []byte, keyLen int) keys {
 	}
 }
 
+// deriveECDHEPSKKeys: RFC 5489 premaster is
+// len(Z) || Z || len(PSK) || PSK, Z the ECDHE shared secret.
+func deriveECDHEPSKKeys(z, psk, clientRandom, serverRandom []byte, keyLen int) keys {
+	pre := make([]byte, 0, 4+len(z)+len(psk))
+	pre = append(pre, byte(len(z)>>8), byte(len(z)))
+	pre = append(pre, z...)
+	pre = append(pre, byte(len(psk)>>8), byte(len(psk)))
+	pre = append(pre, psk...)
+	seed := append(append([]byte{}, clientRandom...), serverRandom...)
+	master := prf(pre, "master secret", seed, 48)
+	seed2 := append(append([]byte{}, serverRandom...), clientRandom...)
+	kb := prf(master, "key expansion", seed2, 2*keyLen+8)
+	return keys{
+		clientKey: kb[:keyLen], serverKey: kb[keyLen : 2*keyLen],
+		clientIV: kb[2*keyLen : 2*keyLen+4], serverIV: kb[2*keyLen+4 : 2*keyLen+8],
+		master: master,
+	}
+}
+
 func gcm(key []byte) cipher.AEAD {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -203,6 +233,10 @@ type Conn struct {
 	isServer bool
 	k        keys
 	keyLen   int
+
+	peerIdentity  string // authenticated PSK identity (server side)
+	cipherSuite   uint16
+	forwardSecret bool
 
 	mu       sync.Mutex
 	epochSeq [2]uint64 // send seq per epoch
@@ -360,6 +394,16 @@ func (c *Conn) sendRecordLocked(typ byte, epoch uint16, plain []byte) error {
 }
 
 func (c *Conn) RemoteAddr() net.Addr { return c.remote }
+
+// PeerIdentity returns the authenticated PSK identity of the peer
+// (server side; empty in certificate mode or on the client).
+func (c *Conn) PeerIdentity() string { return c.peerIdentity }
+
+// CipherSuite returns the negotiated cipher suite.
+func (c *Conn) CipherSuite() uint16 { return c.cipherSuite }
+
+// ForwardSecret reports whether ECDHE was negotiated.
+func (c *Conn) ForwardSecret() bool { return c.forwardSecret }
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	return c.pc.SetReadDeadline(t)
 }

@@ -261,4 +261,5 @@ func (a *App) printBanner(addr string) {
 		return
 	}
 	fmt.Fprintln(os.Stdout, a.Banner(addr))
+	fmt.Fprintln(os.Stdout, a.SecurityReport().String())
 }

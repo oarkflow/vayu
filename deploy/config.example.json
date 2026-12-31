@@ -1,5 +1,5 @@
 {
-  "addr": ":8080",
+  "addr": ":8443",
   "cells": 4,
   "reactor": "",
   "maxConns": 10000,
@@ -12,8 +12,8 @@
   "kvPath": "data/kv.json",
   "credentialsPath": "data/creds.json",
   "credentialsKeyEnv": "VAYU_CRED_KEY",
-  "tlsCert": "",
-  "tlsKey": "",
-  "http3Addr": "",
+  "tlsCert": "cert.pem",
+  "tlsKey": "key.pem",
+  "http3Addr": ":8443",
   "altSvc": ""
 }

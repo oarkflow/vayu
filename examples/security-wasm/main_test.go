@@ -6,7 +6,6 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -121,95 +120,63 @@ func TestSecurityWasmFrontendAndEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	kh := sha256.New()
-	_, _ = kh.Write(shared)
-	_, _ = kh.Write([]byte(hs.SessionID))
-	_, _ = kh.Write([]byte(wasmHex))
-	_, _ = kh.Write([]byte(jsHex))
-	digest := kh.Sum(nil)
-	keys := [4]uint32{
-		binary.LittleEndian.Uint32(digest[0:4]),
-		binary.LittleEndian.Uint32(digest[4:8]),
-		binary.LittleEndian.Uint32(digest[8:12]),
-		binary.LittleEndian.Uint32(digest[12:16]),
+	sessionKey, err := vayu.DeriveCooperativeKey(shared, hs.SessionID, wasmHex, jsHex)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Valid WASM-encrypted + signed request using ephemeral ECDH keys -> 200
-	nonce32 := uint32(0x1234abcd)
-	nonceHex := fmt.Sprintf("%08x", nonce32)
-	ts32 := uint32(time.Now().Unix())
-	tsStr := fmt.Sprintf("%d", ts32)
-	plain := []byte(`{"item":"keyboard","amount":149.5}`)
-	cipher := goRefCrypt(keys, plain, nonce32, ts32)
-	msg := append([]byte("POST\n/api/orders\n"+tsStr+"\n"+nonceHex+"\n"), cipher...)
-	sig := goRefMacHex(keys, msg, nonce32, ts32)
-
-	resSec, err := client.DoResponse(ctx, vayu.ClientRequest{
-		Method: "POST",
-		URL:    base + "/api/orders",
-		Body:   cipher,
-		Headers: map[string]string{
-			"X-Vayu-Client":    "wasm-v1",
-			"X-Vayu-Session":   hs.SessionID,
-			"X-Vayu-Timestamp": tsStr,
-			"X-Vayu-Nonce":     nonceHex,
-			"X-Vayu-Signature": sig,
-			"X-Vayu-Encrypted": "1",
-		},
-	})
-	if err != nil || resSec.Status != 200 {
-		t.Fatalf("secured /api/orders expected 200, got %d %s (err=%v)", resSec.Status, string(resSec.Body), err)
+	host := ln.Addr().String()
+	send := func(nonceHex string, tamper bool) (int, []byte, string, string, string) {
+		tsStr := fmt.Sprintf("%d", time.Now().Unix())
+		plain := []byte(`{"item":"keyboard","amount":149.5}`)
+		aad := vayu.CooperativeCanonical("POST", host, "/api/orders", "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, nil)
+		cipher, err := vayu.CooperativeEncrypt(sessionKey, plain, aad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := vayu.CooperativeSign(sessionKey, "POST", host, "/api/orders", "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, cipher)
+		if tamper {
+			cipher[0] ^= 0x01
+		}
+		res, err := client.DoResponse(ctx, vayu.ClientRequest{
+			Method: "POST", URL: base + "/api/orders", Body: cipher,
+			Headers: map[string]string{
+				"Content-Type":  "application/octet-stream",
+				"X-Vayu-Client": "cooperative-v2", "X-Vayu-Session": hs.SessionID,
+				"X-Vayu-Timestamp": tsStr, "X-Vayu-Nonce": nonceHex,
+				"X-Vayu-Signature": sig, "X-Vayu-Encrypted": "aesgcm-v2",
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Status, res.Body, res.Header("X-Vayu-Resp-Sig"), tsStr, nonceHex
 	}
-	respNonce := nonce32 ^ 0xA5A5A5A5
-	respMsg := append([]byte("200\n"+tsStr+"\n"+nonceHex+"\n"), resSec.Body...)
-	if resSec.Header("X-Vayu-Resp-Sig") != goRefMacHex(keys, respMsg, respNonce, ts32) {
+	nonceHex := "00112233445566778899aabbccddeeff"
+	status, respBody, respSig, tsStr, _ := send(nonceHex, false)
+	if status != 200 {
+		t.Fatalf("secured /api/orders expected 200, got %d %s", status, respBody)
+	}
+	expectSig := vayu.CooperativeSign(sessionKey, "200", host, "/api/orders", "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, respBody)
+	if respSig != expectSig {
 		t.Fatalf("response signature mismatch")
 	}
-	plainResp := string(goRefCrypt(keys, resSec.Body, respNonce, ts32))
-	if !strings.Contains(plainResp, `"order_id":"ord_1001"`) {
-		t.Fatalf("decrypted response unexpected: %s", plainResp)
+	aad := vayu.CooperativeCanonical("200", host, "/api/orders", "", "application/octet-stream", hs.SessionID, tsStr, nonceHex, nil)
+	plainResp, err := vayu.CooperativeDecrypt(sessionKey, respBody, aad)
+	if err != nil || !strings.Contains(string(plainResp), `"order_id":"ord_1001"`) {
+		t.Fatalf("decrypted response unexpected: %s err=%v", plainResp, err)
 	}
-
-	// Replay same nonce -> 409
-	resReplay, err := client.DoResponse(ctx, vayu.ClientRequest{
-		Method: "POST",
-		URL:    base + "/api/orders",
-		Body:   cipher,
-		Headers: map[string]string{
-			"X-Vayu-Client":    "wasm-v1",
-			"X-Vayu-Session":   hs.SessionID,
-			"X-Vayu-Timestamp": tsStr,
-			"X-Vayu-Nonce":     nonceHex,
-			"X-Vayu-Signature": sig,
-			"X-Vayu-Encrypted": "1",
-		},
-	})
-	if err != nil || resReplay.Status != 409 {
-		t.Fatalf("replay expected 409, got %d %s (err=%v)", resReplay.Status, string(resReplay.Body), err)
+	// Replay same nonce (fresh valid signature) -> 409
+	if status, _, _, _, _ := send(nonceHex, false); status != 409 {
+		t.Fatalf("replay expected 409, got %d", status)
 	}
-
-	// MITM tamper -> 401
-	nonce2 := uint32(0xdeadbeef)
-	nonce2Hex := fmt.Sprintf("%08x", nonce2)
-	cipher2 := goRefCrypt(keys, plain, nonce2, ts32)
-	msg2 := append([]byte("POST\n/api/orders\n"+tsStr+"\n"+nonce2Hex+"\n"), cipher2...)
-	sig2 := goRefMacHex(keys, msg2, nonce2, ts32)
-	cipher2[0] ^= 0x01
-	resMitm, err := client.DoResponse(ctx, vayu.ClientRequest{
-		Method: "POST",
-		URL:    base + "/api/orders",
-		Body:   cipher2,
-		Headers: map[string]string{
-			"X-Vayu-Client":    "wasm-v1",
-			"X-Vayu-Session":   hs.SessionID,
-			"X-Vayu-Timestamp": tsStr,
-			"X-Vayu-Nonce":     nonce2Hex,
-			"X-Vayu-Signature": sig2,
-			"X-Vayu-Encrypted": "1",
-		},
-	})
-	if err != nil || resMitm.Status != 401 {
-		t.Fatalf("MITM tamper expected 401, got %d %s (err=%v)", resMitm.Status, string(resMitm.Body), err)
+	// Tampered ciphertext -> 401, and must NOT burn the nonce:
+	// the same nonce then succeeds with a valid request.
+	tamperNonce := "ffeeddccbbaa99887766554433221100"
+	if status, _, _, _, _ := send(tamperNonce, true); status != 401 {
+		t.Fatalf("tamper expected 401, got %d", status)
+	}
+	if status, _, _, _, _ := send(tamperNonce, false); status != 200 {
+		t.Fatalf("nonce burned by forged request: got %d want 200", status)
 	}
 
 	// Server WASM policy & BuiltinWAF checks
@@ -222,34 +189,4 @@ func TestSecurityWasmFrontendAndEndpoints(t *testing.T) {
 	if status, _, err := client.Get(base + "/files/..%2fetc/passwd"); err != nil || status != 403 {
 		t.Fatalf("GET /files/..%%2fetc/passwd expected 403, got %d (err=%v)", status, err)
 	}
-}
-
-func goRefCrypt(keys [4]uint32, in []byte, nonce, ts uint32) []byte {
-	sec0 := keys[0]
-	out := make([]byte, len(in))
-	for i := 0; i < len(in); i++ {
-		s := (nonce ^ sec0) + ts*0x9e3779b1 + uint32(i)*0x85ebca6b
-		s = (s ^ (s >> 13)) * 0xc2b2ae35
-		s = s ^ (s >> 16)
-		out[i] = in[i] ^ byte(s&0xff)
-	}
-	return out
-}
-
-func goRefMacHalf(in []byte, kA, kB, p1, p2, nonce, ts uint32) uint32 {
-	h := kA ^ kB ^ nonce ^ ts
-	for _, b := range in {
-		h = (h ^ uint32(b)) * p1
-	}
-	h = (h ^ (h >> 15)) * p2
-	return h ^ (h >> 13)
-}
-
-func goRefMacHex(keys [4]uint32, in []byte, nonce, ts uint32) string {
-	lo := goRefMacHalf(in, keys[0], keys[1], 0x01000193, 0x85ebca6b, nonce, ts)
-	hi := goRefMacHalf(in, keys[2], keys[3], 0x85ebca6b, 0xc2b2ae35, nonce, ts)
-	var tag [8]byte
-	binary.BigEndian.PutUint32(tag[0:4], hi)
-	binary.BigEndian.PutUint32(tag[4:8], lo)
-	return hex.EncodeToString(tag[:])
 }

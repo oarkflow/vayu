@@ -187,7 +187,59 @@ func isSecretKey(k string) bool {
 	return false
 }
 
-// clipMap prepares a map for traces: bounded size, secrets redacted.
+// redactMapValues keeps keys, replaces every value (Kavach trace
+// redaction when workflow security is configured).
+func redactMapValues(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k := range m {
+		out[k] = "***"
+	}
+	return out
+}
+
+func redactTraceValues(from []string) map[string]any {
+	if len(from) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(from))
+	for _, f := range from {
+		out[f] = "***"
+	}
+	return out
+}
+
+// deepRedact redacts secret-keyed values at any nesting depth and
+// masks credential-looking strings, for traces and journals.
+func deepRedact(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			if isSecretKey(k) {
+				out[k] = "***"
+			} else {
+				out[k] = deepRedact(val)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, val := range t {
+			out[i] = deepRedact(val)
+		}
+		return out
+	case string:
+		return RedactSecrets(t)
+	default:
+		return v
+	}
+}
+
+// clipMap prepares a map for traces: bounded size, secrets redacted
+// (deep: nested secret keys and credential-looking strings).
 func clipMap(m map[string]any) map[string]any {
 	if len(m) == 0 {
 		return nil
@@ -207,7 +259,7 @@ func clipMap(m map[string]any) map[string]any {
 			out[k] = "***"
 			continue
 		}
-		out[k] = clipValue(m[k])
+		out[k] = clipValue(deepRedact(m[k]))
 	}
 	return out
 }

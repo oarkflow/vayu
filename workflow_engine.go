@@ -726,17 +726,27 @@ func (sc *wfScope) exec(name string, skip bool) {
 		tr.Error = runErr.Error()
 	}
 	if !sh.noTrace {
-		if len(rec.from) > 0 {
-			tr.Input = map[string]any{}
-			for _, f := range rec.from {
-				if m, ok := rec.prev[f].(map[string]any); ok {
-					tr.Input[f] = clipValue(m["output"])
+		if cfg, ok := sh.a.wfSecurity(); ok && !cfg.TraceData {
+			// Kavach: trace values redacted by default when
+			// workflow security is configured (keys kept for
+			// debugging shape); TraceData opts back in explicitly.
+			tr.Input = redactTraceValues(rec.from)
+			tr.Mapped = redactMapValues(rec.inputs)
+			tr.Output = redactMapValues(writes)
+			tr.Config = redactMapValues(n.Config)
+		} else {
+			if len(rec.from) > 0 {
+				tr.Input = map[string]any{}
+				for _, f := range rec.from {
+					if m, ok := rec.prev[f].(map[string]any); ok {
+						tr.Input[f] = clipValue(m["output"])
+					}
 				}
 			}
+			tr.Mapped = clipMap(rec.inputs)
+			tr.Output = clipMap(writes)
+			tr.Config = clipMap(n.Config)
 		}
-		tr.Mapped = clipMap(rec.inputs)
-		tr.Output = clipMap(writes)
-		tr.Config = clipMap(n.Config)
 	}
 	sh.mu.Lock()
 	sh.exec.Steps = append(sh.exec.Steps, tr)
@@ -1055,6 +1065,9 @@ func (sc *wfScope) runWhile(n *NodeDef, rec *nodeRec) error {
 // ---- entry point ----
 
 func (a *App) executeWorkflowDef(c *ctx, def *WorkflowDef) error {
+	if err := a.checkWorkflowAuthority(def); err != nil {
+		return err
+	}
 	id := atomic.AddInt64(&a.execSeq, 1)
 	exec := &Execution{ID: id, Workflow: def.Name, Status: "running", StartedAt: time.Now(), Input: append([]byte{}, c.body...)}
 	a.journalWrite(journalEvent{Type: "started", ID: id, Workflow: def.Name})
@@ -1121,7 +1134,12 @@ func (a *App) executeWorkflowDef(c *ctx, def *WorkflowDef) error {
 	}
 	exec.DurationMs = float64(time.Since(start).Microseconds()) / 1000
 	if !def.Settings.NoTraceData {
-		exec.Vars = clipMap(c.snapVars())
+		if cfg, ok := a.wfSecurity(); ok && !cfg.TraceData {
+			exec.Vars = redactMapValues(c.snapVars())
+			exec.Input = nil // trigger payload is input data
+		} else {
+			exec.Vars = clipMap(c.snapVars())
+		}
 	}
 	exec.Lineage = lin.nodes()
 	sort.SliceStable(exec.Steps, func(i, j int) bool { return exec.Steps[i].Seq < exec.Steps[j].Seq })

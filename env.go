@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,16 +100,74 @@ func (a *App) LoadEnvFile(path string) error {
 	a.env.path = path
 	a.env.hash = sha256.Sum256(data)
 	a.env.mu.Unlock()
+	if err := a.checkEnvKeys(values); err != nil {
+		return err
+	}
 	for k, v := range values {
 		os.Setenv(k, v)
 	}
-	a.applyEnvConfig(values)
+	if err := a.applyEnvConfig(values); err != nil {
+		return err
+	}
 	a.resolveConfig()
 	return nil
 }
 
+// knownEnvKeys are the VAYU_* keys the framework itself consumes.
+// An unknown VAYU_* key in .env is almost certainly a misspelling of
+// one of these (VAYU_HARDENEDD, VAYU_AUTH_SECRETT) that would
+// otherwise silently do nothing, so it fails load unless
+// Config.AllowUnknownConfigKeys opts out. Non-VAYU_ keys are the
+// application's own and are never rejected.
+var knownEnvKeys = map[string]bool{
+	"VAYU_ADDR": true, "VAYU_CELLS": true, "VAYU_REACTOR": true,
+	"VAYU_MAX_CONNS": true, "VAYU_ADMIN_PATH": true,
+	"VAYU_METRICS_PATH": true, "VAYU_HTTP3_ADDR": true,
+	"VAYU_APP_NAME": true, "VAYU_BANNER": true,
+	"VAYU_MAX_BODY_BYTES": true, "VAYU_VIEWS_DIR": true,
+	"VAYU_LAYOUT": true, "VAYU_AUTH_SECRET": true,
+	"VAYU_HARDENED": true, "VAYU_HARDENED_NO_AUTH": true,
+	"VAYU_ALLOW_PLAIN_HTTP":          true,
+	"VAYU_ALLOW_UNKNOWN_CONFIG_KEYS": true,
+	"VAYU_CRED_KEY":                  true, "VAYU_DEBUG": true, "VAYU_WORKER": true,
+	"VAYU_UPGRADE_FD": true, "VAYU_UPGRADE_READY_FD": true,
+	"AUTH_SECRET": true,
+}
+
+func (a *App) checkEnvKeys(values map[string]string) error {
+	if a.cfg.AllowUnknownConfigKeys {
+		return nil
+	}
+	var unknown []string
+	for k := range values {
+		if strings.HasPrefix(k, "VAYU_") && !knownEnvKeys[k] {
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("env: unknown VAYU_* key(s) %s (misspelling? set Config.AllowUnknownConfigKeys to ignore)",
+			strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func envBoolValue(values map[string]string, key string) (bool, bool, error) {
+	v, ok := values[key]
+	if !ok || v == "" {
+		return false, false, nil
+	}
+	switch strings.ToLower(v) {
+	case "true", "1", "yes", "on":
+		return true, true, nil
+	case "false", "0", "no", "off":
+		return false, true, nil
+	}
+	return false, true, fmt.Errorf("env: %s=%q is not a boolean", key, v)
+}
+
 // applyEnvConfig maps known VAYU_* keys onto app config + rendering.
-func (a *App) applyEnvConfig(values map[string]string) {
+func (a *App) applyEnvConfig(values map[string]string) error {
 	if v := values["VAYU_APP_NAME"]; v != "" {
 		a.cfg.AppName = v
 	}
@@ -118,10 +177,34 @@ func (a *App) applyEnvConfig(values map[string]string) {
 	if v := values["AUTH_SECRET"]; v != "" {
 		a.cfg.AuthSecret = v
 	}
+	if v := values["VAYU_AUTH_SECRET"]; v != "" {
+		a.cfg.AuthSecret = v
+	}
 	if v := values["VAYU_MAX_BODY_BYTES"]; v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			a.cfg.MaxBodyBytes = n
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("env: VAYU_MAX_BODY_BYTES=%q is not an integer", v)
 		}
+		a.cfg.MaxBodyBytes = n
+	}
+	// Hardened itself must be set in code (Config.Hardened) before
+	// New(), because the hardener installs middleware then. A .env
+	// that asks for it on a non-hardened app would silently do
+	// nothing, so it is an error instead.
+	if hardened, set, err := envBoolValue(values, "VAYU_HARDENED"); err != nil {
+		return err
+	} else if set && hardened && !a.cfg.Hardened {
+		return fmt.Errorf("env: VAYU_HARDENED=true cannot enable Hardened after New(); set Config.Hardened in code")
+	}
+	if noAuth, set, err := envBoolValue(values, "VAYU_HARDENED_NO_AUTH"); err != nil {
+		return err
+	} else if set {
+		a.cfg.HardenedNoAuth = noAuth
+	}
+	if plain, set, err := envBoolValue(values, "VAYU_ALLOW_PLAIN_HTTP"); err != nil {
+		return err
+	} else if set {
+		a.cfg.AllowPlainHTTP = plain
 	}
 	// Rendering config: views dir + layout, robust reload
 	// (parse into new engine; on error keep old templates).
@@ -136,6 +219,7 @@ func (a *App) applyEnvConfig(values map[string]string) {
 	} else if layout != "" {
 		a.Layout(layout)
 	}
+	return nil
 }
 
 // reloadTemplates atomically swaps templates; error keeps old set.

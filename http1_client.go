@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,9 +20,26 @@ type RawHTTPResponse struct {
 }
 
 // SendRawHTTP performs an HTTP/1.1 request over raw TCP or TLS without net/http.
+// The destination is operator-configured (cluster peer, proxy upstream,
+// webhook receiver), so private targets are permitted — but the dial
+// still goes through the Kavach egress plane (resolve once, pin IP).
+// For user-influenced URLs use SendRawHTTPWithPolicy with a zero
+// EgressPolicy (default-deny private).
 func SendRawHTTP(ctx context.Context, method, rawURL string, headers map[string][]string, body []byte, timeout time.Duration, tlsCfg *tls.Config) (*RawHTTPResponse, error) {
+	return SendRawHTTPWithPolicy(ctx, EgressPolicy{AllowPrivate: true, MaxBytes: -1}, method, rawURL, headers, body, timeout, tlsCfg)
+}
+
+// SendRawHTTPWithPolicy is SendRawHTTP under an explicit egress
+// policy: allowlist, private-IP denial, pinned-IP dial preserving
+// SNI/Host, and a response body cap (policy.MaxBytes; 0 = 32 MiB).
+// Redirects are not followed (raw transport); callers that follow
+// must revalidate each hop — Fetch does that for you.
+func SendRawHTTPWithPolicy(ctx context.Context, policy EgressPolicy, method, rawURL string, headers map[string][]string, body []byte, timeout time.Duration, tlsCfg *tls.Config) (*RawHTTPResponse, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
+		return nil, err
+	}
+	if err := policy.ValidateEgressURL(u); err != nil {
 		return nil, err
 	}
 	host := u.Host
@@ -37,8 +53,7 @@ func SendRawHTTP(ctx context.Context, method, rawURL string, headers map[string]
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	dialer := &net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(ctx, "tcp", host)
+	conn, err := policy.DialContextFor(timeout)(ctx, "tcp", host)
 	if err != nil {
 		return nil, err
 	}
@@ -47,6 +62,9 @@ func SendRawHTTP(ctx context.Context, method, rawURL string, headers map[string]
 		cfg := tlsCfg
 		if cfg == nil {
 			cfg = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
+		} else if cfg.ServerName == "" && !cfg.InsecureSkipVerify {
+			cfg = cfg.Clone()
+			cfg.ServerName = u.Hostname() // SNI/cert name = hostname, dial = pinned IP
 		}
 		tconn := tls.Client(conn, cfg)
 		if err := tconn.HandshakeContext(ctx); err != nil {
@@ -146,12 +164,21 @@ func SendRawHTTP(ctx context.Context, method, rawURL string, headers map[string]
 		}
 	}
 
+	maxBytes := policy.maxBytes()
 	var respBody []byte
 	if chunked {
-		respBody, err = readChunkedBody(br)
+		respBody, err = readChunkedBody(br, maxBytes)
 	} else if contentLen >= 0 {
+		if maxBytes > 0 && int64(contentLen) > maxBytes {
+			return nil, errors.New("vayu: raw HTTP response exceeds egress MaxBytes")
+		}
 		respBody = make([]byte, contentLen)
 		_, err = io.ReadFull(br, respBody)
+	} else if maxBytes > 0 {
+		respBody, err = io.ReadAll(io.LimitReader(br, maxBytes+1))
+		if err == nil && int64(len(respBody)) > maxBytes {
+			return nil, errors.New("vayu: raw HTTP response exceeds egress MaxBytes")
+		}
 	} else {
 		respBody, err = io.ReadAll(br)
 	}
@@ -161,7 +188,7 @@ func SendRawHTTP(ctx context.Context, method, rawURL string, headers map[string]
 	return &RawHTTPResponse{Status: code, Headers: respHeaders, Body: respBody}, nil
 }
 
-func readChunkedBody(br *bufio.Reader) ([]byte, error) {
+func readChunkedBody(br *bufio.Reader, maxBytes int64) ([]byte, error) {
 	var out []byte
 	for {
 		line, err := br.ReadString('\n')
@@ -178,6 +205,9 @@ func readChunkedBody(br *bufio.Reader) ([]byte, error) {
 		}
 		if sz == 0 {
 			break
+		}
+		if maxBytes > 0 && int64(len(out))+sz > maxBytes {
+			return nil, errors.New("vayu: raw HTTP response exceeds egress MaxBytes")
 		}
 		chunk := make([]byte, sz)
 		if _, err := io.ReadFull(br, chunk); err != nil {

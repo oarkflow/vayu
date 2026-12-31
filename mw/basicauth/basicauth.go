@@ -9,6 +9,10 @@ import (
 	"github.com/oarkflow/vayu/mw/base"
 )
 
+// dummyPBKDF2Hash is a well-formed hash of a random password, used only
+// to equalise timing for unknown users.
+const dummyPBKDF2Hash = "pbkdf2$600000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
 type Config struct {
 	base.Config
 	Realm string
@@ -94,6 +98,9 @@ func (cfg Config) checkPassword(users map[string]string, user, password string) 
 	}
 	stored, ok := users[user]
 	if !ok {
+		// Spend comparable work so unknown users are not trivially
+		// distinguishable by response time.
+		_ = vayu.CheckPasswordPBKDF2(password, dummyPBKDF2Hash)
 		return false
 	}
 	if strings.HasPrefix(stored, "pbkdf2$") {

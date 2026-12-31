@@ -238,11 +238,14 @@ func (a *App) GraphQLField(name string, fn GraphQLResolver) *App {
 }
 
 // MountGraphQL serves POST /graphql {query:"{ field(arg:\"x\") }"}.
-func (a *App) MountGraphQL(path string) *App {
+// Internal surface: loopback-or-auth by default; pass
+// InternalAllowRemote(true) or InternalAuth(...) for a public API.
+func (a *App) MountGraphQL(path string, opts ...InternalSurfaceOption) *App {
 	if path == "" {
 		path = "/graphql"
 	}
-	a.Post(path, func(c Ctx) error {
+	guard := InternalSurfaceGuard(a, "graphql", opts...)
+	a.Post(path, guard(func(c Ctx) error {
 		var req struct {
 			Query string `json:"query"`
 		}
@@ -280,7 +283,7 @@ func (a *App) MountGraphQL(path string) *App {
 			return c.JSONMap(Map{"errors": []Map{{"message": err.Error()}}})
 		}
 		return c.JSONMap(Map{"data": Map{field: result}})
-	})
+	}))
 	return a
 }
 

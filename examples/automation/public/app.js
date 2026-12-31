@@ -31,6 +31,8 @@
   const decoder = new TextDecoder();
   let wasmExports = null;
   let wasmSessionID = "";
+  let macKey = null;
+  let encKey = null;
 
   function bytesToHex(u8) {
     return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -40,26 +42,24 @@
     for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
     return out;
   }
-  function toHex32(n) {
-    return (n >>> 0).toString(16).padStart(8, "0");
+  function canonical(method, host, path, query, contentType, sid, ts, nonce) {
+    return encoder.encode(`v2\n${method}\n${host}\n${path}\n${query}\n${contentType}\n${sid}\n${ts}\n${nonce}\n`);
   }
-  function wasmCrypt(bytes, nonce32, ts32) {
-    if (!wasmExports || bytes.length === 0) return bytes;
-    const mem = new Uint8Array(wasmExports.memory.buffer);
-    const offset = 1024;
-    if (offset + bytes.length > mem.length) throw new Error("payload too large");
-    mem.set(bytes, offset);
-    wasmExports.xor_crypt(offset, bytes.length, nonce32 | 0, ts32 | 0);
-    return mem.slice(offset, offset + bytes.length);
+  async function hmacHex(prefixBytes, bodyBytes) {
+    const data = new Uint8Array(prefixBytes.length + bodyBytes.length);
+    data.set(prefixBytes, 0); data.set(bodyBytes, prefixBytes.length);
+    return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", macKey, data)));
   }
-  function wasmMacHex(bytes, nonce32, ts32) {
-    const mem = new Uint8Array(wasmExports.memory.buffer);
-    const offset = 1024;
-    if (offset + bytes.length > mem.length) throw new Error("mac input too large");
-    mem.set(bytes, offset);
-    const lo = wasmExports.mac_tag(offset, bytes.length, nonce32 | 0, ts32 | 0);
-    const hi = wasmExports.mac_tag_hi(offset, bytes.length, nonce32 | 0, ts32 | 0);
-    return toHex32(hi) + toHex32(lo);
+  async function aesEncrypt(plain, aad) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, encKey, plain));
+    const out = new Uint8Array(iv.length + ct.length);
+    out.set(iv, 0); out.set(ct, iv.length);
+    return out;
+  }
+  async function aesDecrypt(wire, aad) {
+    return new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: wire.slice(0, 12), additionalData: aad }, encKey, wire.slice(12)));
   }
 
   async function initWasm() {
@@ -94,23 +94,22 @@
       wasmSessionID = hs.session_id;
 
       const serverPubKey = await crypto.subtle.importKey("raw", hexToBytes(hs.server_pub), { name: "ECDH", namedCurve: "P-256" }, false, []);
-      const sharedBits = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: serverPubKey }, kp.privateKey, 256));
-      const sidBytes = encoder.encode(wasmSessionID);
-      const wBytes = encoder.encode(actualWasmHash);
-      const jBytes = encoder.encode(expectedJSHash);
-      const kdfInput = new Uint8Array(sharedBits.length + sidBytes.length + wBytes.length + jBytes.length);
-      let pos = 0;
-      kdfInput.set(sharedBits, pos); pos += sharedBits.length;
-      kdfInput.set(sidBytes, pos); pos += sidBytes.length;
-      kdfInput.set(wBytes, pos); pos += wBytes.length;
-      kdfInput.set(jBytes, pos);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", kdfInput));
-      const view = new DataView(digest.buffer);
-      wasmExports.set_session_key(view.getInt32(0, true), view.getInt32(4, true), view.getInt32(8, true), view.getInt32(12, true));
-      sharedBits.fill(0); kdfInput.fill(0); digest.fill(0);
+      const sharedBits = await crypto.subtle.deriveBits({ name: "ECDH", public: serverPubKey }, kp.privateKey, 256);
+      const hkdfBase = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveBits"]);
+      const sessionKeyBits = await crypto.subtle.deriveBits(
+        { name: "HKDF", hash: "SHA-256", salt: encoder.encode(wasmSessionID),
+          info: encoder.encode(`vayu-cooperative-client-v2|${actualWasmHash}|${expectedJSHash}`) },
+        hkdfBase, 256);
+      const sessionKey = await crypto.subtle.importKey("raw", sessionKeyBits, "HKDF", false, ["deriveKey"]);
+      macKey = await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: encoder.encode("vayu-cooperative-client-v2/mac") },
+        sessionKey, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign"]);
+      encKey = await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: encoder.encode("vayu-cooperative-client-v2/enc") },
+        sessionKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 
       if (wasmStatus) {
-        setSig("wasmStatus", `WASM: ECDH Verified (${wasmSessionID.slice(0, 8)}…)`, wasmStatus);
+        setSig("wasmStatus", `Cooperative v2 (not attestation) (${wasmSessionID.slice(0, 8)}…)`, wasmStatus);
         wasmStatus.className = "badge pass";
       }
     } catch (err) {
@@ -123,56 +122,41 @@
   }
 
   window.vayuUseWasm = () => Boolean(getSig("useWasm", wasmToggle ? wasmToggle.checked : false) && wasmExports && wasmSessionID);
-  window.vayuSecuredFetch = async function securedWasmFetch(method, path, bodyObj, { tamperBody = false } = {}) {
-    const plainStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : "";
-    const plainBytes = encoder.encode(plainStr);
-    const rand = new Uint32Array(1);
-    crypto.getRandomValues(rand);
-    const nonce32 = rand[0] >>> 0;
-    const nonceHex = toHex32(nonce32);
-    const ts32 = Math.floor(Date.now() / 1000) >>> 0;
-    const tsStr = String(ts32);
-
-    const cipherBytes = wasmCrypt(plainBytes, nonce32, ts32);
-    const prefix = encoder.encode(`${method}\n${path}\n${tsStr}\n${nonceHex}\n`);
-    const macInput = new Uint8Array(prefix.length + cipherBytes.length);
-    macInput.set(prefix, 0);
-    macInput.set(cipherBytes, prefix.length);
-    const sig = wasmMacHex(macInput, nonce32, ts32);
-
+  window.vayuSecuredFetch = async function securedFetch(method, path, bodyObj, { tamperBody = false } = {}) {
+    const plainBytes = encoder.encode(bodyObj !== undefined ? JSON.stringify(bodyObj) : "");
+    const nonceHex = bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
+    const tsStr = String(Math.floor(Date.now() / 1000));
+    const contentType = "application/octet-stream";
+    const prefix = canonical(method, location.host, path, "", contentType, wasmSessionID, tsStr, nonceHex);
+    const cipherBytes = await aesEncrypt(plainBytes, prefix);
+    const sig = await hmacHex(prefix, cipherBytes);
     const wireBytes = cipherBytes.slice();
     if (tamperBody && wireBytes.length > 0) wireBytes[0] ^= 0x01;
-
     const resp = await fetch(path, {
       method,
       headers: {
         Accept: "application/problem+json, application/json",
-        "Content-Type": "application/octet-stream",
-        "X-Vayu-Client": "wasm-v1",
+        "Content-Type": contentType,
+        "X-Vayu-Client": "cooperative-v2",
         "X-Vayu-Session": wasmSessionID,
         "X-Vayu-Timestamp": tsStr,
         "X-Vayu-Nonce": nonceHex,
         "X-Vayu-Signature": sig,
-        "X-Vayu-Encrypted": "1",
+        "X-Vayu-Encrypted": "aesgcm-v2",
       },
       body: wireBytes.length > 0 ? wireBytes : undefined,
     });
-
     const respBytes = new Uint8Array(await resp.arrayBuffer());
     const respSig = resp.headers.get("X-Vayu-Resp-Sig");
-    const respEnc = resp.headers.get("X-Vayu-Encrypted") === "1";
+    const respEnc = resp.headers.get("X-Vayu-Encrypted") === "aesgcm-v2";
     let text = "";
     if (respEnc && respSig) {
-      const respNonce = (nonce32 ^ 0xA5A5A5A5) >>> 0;
-      const rPrefix = encoder.encode(`${resp.status}\n${tsStr}\n${nonceHex}\n`);
-      const rMacInput = new Uint8Array(rPrefix.length + respBytes.length);
-      rMacInput.set(rPrefix, 0);
-      rMacInput.set(respBytes, rPrefix.length);
-      const expectedRespSig = wasmMacHex(rMacInput, respNonce, ts32);
-      if (expectedRespSig !== respSig.toLowerCase()) {
-        throw new Error(`MITM response tamper detected (got ${respSig}, want ${expectedRespSig})`);
+      const rPrefix = canonical(String(resp.status), location.host, path, "", contentType, wasmSessionID, tsStr, nonceHex);
+      const expected = await hmacHex(rPrefix, respBytes);
+      if (expected !== respSig.toLowerCase()) {
+        throw new Error(`response tamper detected (got ${respSig}, want ${expected})`);
       }
-      text = decoder.decode(wasmCrypt(respBytes, respNonce, ts32));
+      text = decoder.decode(await aesDecrypt(respBytes, rPrefix));
     } else {
       text = decoder.decode(respBytes);
     }

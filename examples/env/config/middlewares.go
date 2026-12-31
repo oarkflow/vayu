@@ -7,7 +7,7 @@ import (
 )
 
 func init() {
-	vayu.RegisterConfig("mw", vayu.Map{
+	vayu.RegisterConfig("middlewares", vayu.Map{
 		"csrf": vayu.Map{
 			"cookie_name": vayu.FromEnv("CSRF_COOKIE", "vayu_csrf"),
 			"same_site":   vayu.FromEnv("CSRF_SAMESITE", "Lax"),

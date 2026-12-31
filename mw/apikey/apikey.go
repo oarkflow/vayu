@@ -5,9 +5,10 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"fmt"
+	"encoding/hex"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/oarkflow/vayu"
 	"github.com/oarkflow/vayu/mw/base"
@@ -15,12 +16,15 @@ import (
 
 type AuthConfig struct {
 	base.Config
-	Keys      []string
-	Header    string
-	Message   string
-	Status    int
-	Challenge string
-	LocalsKey string
+	Keys []string
+	// StaticKeys carry owner/scopes/expiry per key (preferred over Keys).
+	StaticKeys     []StaticKey
+	RequiredScopes []string
+	Header         string
+	Message        string
+	Status         int
+	Challenge      string
+	LocalsKey      string
 }
 
 type AuthOption func(*AuthConfig)
@@ -36,6 +40,42 @@ func AuthErrorHandler(fn func(c vayu.Ctx, err error) error) AuthOption {
 	return func(c *AuthConfig) { c.ErrorHandler = fn }
 }
 func AuthEnabled(v bool) AuthOption { return func(c *AuthConfig) { c.Enabled = &v } }
+func AuthStaticKeys(v []StaticKey) AuthOption {
+	return func(c *AuthConfig) { c.StaticKeys = v }
+}
+func AuthRequiredScopes(v ...string) AuthOption {
+	return func(c *AuthConfig) { c.RequiredScopes = v }
+}
+
+// StaticKey is a configured API key with expiry and scopes.
+type StaticKey struct {
+	Key       string
+	Owner     string
+	Scopes    []string
+	ExpiresAt time.Time // zero = no expiry
+}
+
+func hasScopes(have, need []string) bool {
+	for _, n := range need {
+		found := false
+		for _, h := range have {
+			if h == n || h == "*" {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// constantTimeKeyEqual compares via hashes: no length/content timing leak.
+func constantTimeKeyEqual(a, b string) bool {
+	ha := sha256.Sum256([]byte(a))
+	hb := sha256.Sum256([]byte(b))
+	return subtle.ConstantTimeCompare(ha[:], hb[:]) == 1 && a != "" && b != ""
+}
 
 func AuthAPIKey(keys ...string) vayu.Middleware {
 	return AuthAPIKeyWithConfig(AuthConfig{Keys: keys})
@@ -64,16 +104,34 @@ func AuthAPIKeyWithConfig(cfg AuthConfig, opts ...AuthOption) vayu.Middleware {
 				return next(c)
 			}
 			got := c.Get(cfg.Header)
-			for _, k := range cfg.Keys {
-				if k == "" {
-					continue
+			matched := false
+			var matchedKey *StaticKey
+			for _, k := range cfg.Keys { // no early exit: timing
+				if constantTimeKeyEqual(got, k) {
+					matched = true
 				}
-				if subtle.ConstantTimeCompare([]byte(got), []byte(k)) == 1 {
-					if cfg.LocalsKey != "" {
-						c.Locals(cfg.LocalsKey, got)
-					}
-					return next(c)
+			}
+			now := time.Now()
+			for i := range cfg.StaticKeys {
+				sk := &cfg.StaticKeys[i]
+				if constantTimeKeyEqual(got, sk.Key) &&
+					(sk.ExpiresAt.IsZero() || now.Before(sk.ExpiresAt)) &&
+					hasScopes(sk.Scopes, cfg.RequiredScopes) {
+					matched = true
+					matchedKey = sk
 				}
+			}
+			if matched && (len(cfg.RequiredScopes) == 0 || matchedKey != nil) {
+				if cfg.LocalsKey != "" {
+					c.Locals(cfg.LocalsKey, got)
+				}
+				if matchedKey != nil {
+					c.Locals("api_owner", matchedKey.Owner)
+					c.Locals("api_scopes", matchedKey.Scopes)
+					c.SetPrincipal(vayu.Principal{ID: matchedKey.Owner, Authenticated: true,
+						Claims: map[string]any{"api_scopes": matchedKey.Scopes}})
+				}
+				return next(c)
 			}
 			if challenge != "-" {
 				c.Set("WWW-Authenticate", challenge)
@@ -83,39 +141,126 @@ func AuthAPIKeyWithConfig(cfg AuthConfig, opts ...AuthOption) vayu.Middleware {
 	}
 }
 
-type APIKeyStore struct {
-	mu   sync.RWMutex
-	keys map[string]string
+// KeyRecord is stored key metadata (never the key itself; keys are
+// stored only as SHA-256 hashes).
+type KeyRecord struct {
+	ID        string
+	Owner     string
+	Scopes    []string
+	CreatedAt time.Time
+	ExpiresAt time.Time // zero = no expiry
+	RotatedTo string    // ID of replacement key, if rotated
 }
 
-func NewAPIKeyStore() *APIKeyStore { return &APIKeyStore{keys: map[string]string{}} }
+type APIKeyStore struct {
+	mu   sync.RWMutex
+	keys map[string]*KeyRecord // sha256(key) hex -> record
+}
+
+func NewAPIKeyStore() *APIKeyStore { return &APIKeyStore{keys: map[string]*KeyRecord{}} }
 
 func hashKey(k string) string {
 	h := sha256.Sum256([]byte(k))
-	return fmt.Sprintf("%x", h)
+	return hex.EncodeToString(h[:])
+}
+
+type CreateOptions struct {
+	Scopes    []string
+	ExpiresAt time.Time
+	TTL       time.Duration // alternative to ExpiresAt
 }
 
 func (s *APIKeyStore) Create(owner string) string {
-	raw := make([]byte, 24)
-	rand.Read(raw)
-	key := "vayu_" + base64.RawURLEncoding.EncodeToString(raw)
-	s.mu.Lock()
-	s.keys[hashKey(key)] = owner
-	s.mu.Unlock()
+	key, _ := s.CreateWithOptions(owner, CreateOptions{})
 	return key
 }
 
-func (s *APIKeyStore) Verify(key string) (string, bool) {
+func (s *APIKeyStore) CreateWithOptions(owner string, opts CreateOptions) (string, KeyRecord) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		panic("apikey: crypto/rand unavailable: " + err.Error())
+	}
+	key := "vayu_" + base64.RawURLEncoding.EncodeToString(raw)
+	idRaw := make([]byte, 8)
+	_, _ = rand.Read(idRaw)
+	rec := &KeyRecord{
+		ID: hex.EncodeToString(idRaw), Owner: owner,
+		Scopes: append([]string{}, opts.Scopes...), CreatedAt: time.Now(),
+		ExpiresAt: opts.ExpiresAt,
+	}
+	if rec.ExpiresAt.IsZero() && opts.TTL > 0 {
+		rec.ExpiresAt = rec.CreatedAt.Add(opts.TTL)
+	}
+	s.mu.Lock()
+	s.keys[hashKey(key)] = rec
+	s.mu.Unlock()
+	return key, *rec
+}
+
+// Rotate mints a replacement for oldKey with the same owner/scopes and
+// expires the old key after grace (0 = immediately). Returns "" if
+// oldKey is unknown/expired.
+func (s *APIKeyStore) Rotate(oldKey string, grace time.Duration) (string, bool) {
+	s.mu.Lock()
+	old, ok := s.keys[hashKey(oldKey)]
+	if !ok || old == nil || (!old.ExpiresAt.IsZero() && !time.Now().Before(old.ExpiresAt)) {
+		s.mu.Unlock()
+		return "", false
+	}
+	owner, scopes := old.Owner, append([]string{}, old.Scopes...)
+	s.mu.Unlock()
+	key, rec := s.CreateWithOptions(owner, CreateOptions{Scopes: scopes})
+	s.mu.Lock()
+	if cur, ok := s.keys[hashKey(oldKey)]; ok {
+		cur.RotatedTo = rec.ID
+		cur.ExpiresAt = time.Now().Add(grace)
+	}
+	s.mu.Unlock()
+	return key, true
+}
+
+func (s *APIKeyStore) lookup(key string) (KeyRecord, bool) {
+	if s == nil || key == "" {
+		return KeyRecord{}, false
+	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	owner, ok := s.keys[hashKey(key)]
-	return owner, ok
+	rec, ok := s.keys[hashKey(key)]
+	s.mu.RUnlock()
+	if !ok || rec == nil {
+		return KeyRecord{}, false
+	}
+	if !rec.ExpiresAt.IsZero() && !time.Now().Before(rec.ExpiresAt) {
+		return KeyRecord{}, false
+	}
+	out := *rec
+	out.Scopes = append([]string{}, rec.Scopes...)
+	return out, true
+}
+
+func (s *APIKeyStore) Verify(key string) (string, bool) {
+	rec, ok := s.lookup(key)
+	return rec.Owner, ok
+}
+
+// VerifyRecord returns full metadata for a valid, unexpired key.
+func (s *APIKeyStore) VerifyRecord(key string) (KeyRecord, bool) { return s.lookup(key) }
+
+// VerifyScoped additionally requires all scopes.
+func (s *APIKeyStore) VerifyScoped(key string, scopes ...string) (KeyRecord, bool) {
+	rec, ok := s.lookup(key)
+	if !ok || !hasScopes(rec.Scopes, scopes) {
+		return KeyRecord{}, false
+	}
+	return rec, true
 }
 
 func (s *APIKeyStore) Revoke(key string) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.keys, hashKey(key))
+	s.mu.Unlock()
 }
 
 type Config struct {
@@ -126,6 +271,7 @@ type Config struct {
 	Status         int
 	FallbackHeader string
 	FallbackScheme string
+	RequiredScopes []string
 }
 
 type Option func(*Config)
@@ -141,6 +287,9 @@ func LocalsKey(v string) Option      { return func(c *Config) { c.LocalsKey = v 
 func Status(v int) Option            { return func(c *Config) { c.Status = v } }
 func FallbackHeader(v string) Option { return func(c *Config) { c.FallbackHeader = v } }
 func FallbackScheme(v string) Option { return func(c *Config) { c.FallbackScheme = v } }
+func RequiredScopes(v ...string) Option {
+	return func(c *Config) { c.RequiredScopes = v }
+}
 
 func New(store *APIKeyStore, opts ...Option) vayu.Middleware {
 	cfg := Config{Header: "X-API-Key", Message: "invalid API key", LocalsKey: "api_owner", Status: 401, FallbackHeader: "Authorization", FallbackScheme: "Bearer"}
@@ -159,7 +308,8 @@ func New(store *APIKeyStore, opts ...Option) vayu.Middleware {
 					key = strings.TrimPrefix(key, cfg.FallbackScheme+" ")
 				}
 			}
-			owner, ok := store.Verify(key)
+			rec, ok := store.VerifyScoped(key, cfg.RequiredScopes...)
+			owner := rec.Owner
 			if !ok {
 				status := cfg.Status
 				if status == 0 {
@@ -172,6 +322,10 @@ func New(store *APIKeyStore, opts ...Option) vayu.Middleware {
 				localsKey = "api_owner"
 			}
 			c.Locals(localsKey, owner)
+			c.Locals("api_key_id", rec.ID)
+			c.Locals("api_scopes", rec.Scopes)
+			c.SetPrincipal(vayu.Principal{ID: owner, Authenticated: true,
+				Claims: map[string]any{"api_key_id": rec.ID, "api_scopes": rec.Scopes}})
 			return next(c)
 		}
 	}

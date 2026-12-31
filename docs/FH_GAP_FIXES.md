@@ -1,4 +1,4 @@
-# fh gap fixes (v7.2.0)
+# fh gap fixes (v7.2.0, repackaged as v7.2.1)
 
 Implemented from FH_GAP_ANALYSIS.md, vayu way (no fh API copy):
 security section 2 (injection, panic, timeout panic, IP spoof,

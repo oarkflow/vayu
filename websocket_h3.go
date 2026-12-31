@@ -92,6 +92,7 @@ func (c *quicConnState) tryStartH3WebSocket(st *h3Stream) bool {
 	st.buf = rest
 	ctx := getCtx(c.app)
 	ctx.protocol = "http3"
+	ctx.tlsState = c.tlsConnectionState()
 	ctx.remoteIP = c.remote.IP.String()
 	for _, h := range headers {
 		switch h[0] {

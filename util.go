@@ -28,27 +28,24 @@ func (c *ctx) setOutput(name string, v any) {
 	c.outputs[name] = v
 }
 
-var dateCache struct {
-	sync.Mutex
+// cachedDate returns the HTTP Date header value, recomputed once/second.
+// One atomic pointer load on the hit path; concurrent refreshers in the
+// same second format the same value, so no CAS dance is needed.
+type dateEntry struct {
 	sec int64
 	val string
 }
 
-// cachedDate returns the HTTP Date header value, recomputed once/second.
-var dateAtomic atomic.Value // string, refreshed once per second
-var dateSec atomic.Int64
+var datePtr atomic.Pointer[dateEntry]
 
 func cachedDate() string {
 	now := time.Now().Unix()
-	if dateSec.Load() != now {
-		if dateSec.CompareAndSwap(dateSec.Load(), now) {
-			dateAtomic.Store(time.Unix(now, 0).UTC().Format(httpTimeFormat))
-		}
+	if e := datePtr.Load(); e != nil && e.sec == now {
+		return e.val
 	}
-	if v := dateAtomic.Load(); v != nil {
-		return v.(string)
-	}
-	return time.Unix(now, 0).UTC().Format(httpTimeFormat)
+	val := time.Unix(now, 0).UTC().Format(httpTimeFormat)
+	datePtr.Store(&dateEntry{sec: now, val: val})
+	return val
 }
 
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }

@@ -100,19 +100,26 @@ func (c *ctx) EncryptedCookie(name, secret string) (string, bool) {
 // ---- Sessions (complete) ----
 
 type SessionConfig struct {
-	CookieName   string        // default vayu_session
-	TTL          time.Duration // absolute, default 7d
-	IdleTTL      time.Duration // inactivity timeout (0 = TTL)
-	Rolling      bool          // refresh expiry on each request
-	Secure       bool
-	SameSite     string // default Lax
-	Domain       string
-	Path         string
-	Store        Store  // default app Store (memory)
-	Secret       string // if set, session id cookie is signed
-	Skip         func(c Ctx) bool
-	ErrorHandler func(c Ctx, err error) error
-	Enabled      *bool
+	CookieName string        // default vayu_session
+	TTL        time.Duration // absolute, default 7d
+	IdleTTL    time.Duration // inactivity timeout (0 = TTL)
+	Rolling    bool          // refresh expiry on each request
+	Secure     bool
+	SameSite   string // default Lax
+	Domain     string
+	Path       string
+	Store      Store  // default app Store (memory)
+	Secret     string // if set, session id cookie is signed
+	// RequireSigned refuses to run unsigned (implied under Hardened,
+	// where Secret falls back to Config.AuthSecret; with neither set
+	// the middleware fails closed instead of issuing unsigned cookies).
+	RequireSigned bool
+	// InsecureAllowHTTP disables the Secure/__Host- defaults that apply
+	// under TLS/Hardened. Explicit opt-out for local http development.
+	InsecureAllowHTTP bool
+	Skip              func(c Ctx) bool
+	ErrorHandler      func(c Ctx, err error) error
+	Enabled           *bool
 }
 
 func (cfg SessionConfig) skipped(c Ctx) bool {
@@ -180,13 +187,15 @@ type sessionPayload struct {
 	Seen    time.Time      `json:"seen"`
 }
 
-func (s *Session) save() {
+func (s *Session) save() error {
+	if s.store == nil {
+		return Err(500, "session store not configured")
+	}
 	if s.destroy {
-		s.store.Delete("sess:" + s.ID)
-		return
+		return s.store.Delete("sess:" + s.ID)
 	}
 	if !s.dirty && !s.cfg.Rolling {
-		return
+		return nil
 	}
 	ttl := s.cfg.TTL
 	if s.cfg.IdleTTL > 0 {
@@ -202,24 +211,83 @@ func (s *Session) save() {
 		ttl = remain
 	}
 	if ttl <= 0 {
-		s.store.Delete("sess:" + s.ID)
-		return
+		return s.store.Delete("sess:" + s.ID)
 	}
 	payload := sessionPayload{Data: s.data, Flash: s.flash, Created: created, Seen: time.Now()}
-	StoreSetJSON(s.store, "sess:"+s.ID, payload, ttl)
+	return StoreSetJSON(s.store, "sess:"+s.ID, payload, ttl)
 }
 
-var sessionLocks sync.Map // id -> *sync.Mutex
+// Bounded session locks: an entry exists only while a request holds or
+// waits for it (refcounted), so attacker-chosen session IDs cannot
+// grow this map without bound.
+type sessionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var sessionLocks = struct {
+	mu sync.Mutex
+	m  map[string]*sessionLockEntry
+}{m: map[string]*sessionLockEntry{}}
+
+const maxSessionLocks = 100000
 
 func lockSession(id string) func() {
-	mu, _ := sessionLocks.LoadOrStore(id, &sync.Mutex{})
-	m := mu.(*sync.Mutex)
-	m.Lock()
-	return m.Unlock
+	sessionLocks.mu.Lock()
+	e, ok := sessionLocks.m[id]
+	if !ok {
+		if len(sessionLocks.m) >= maxSessionLocks {
+			// Refuse new lock entries rather than grow unbounded;
+			// caller still proceeds under a private lock (session
+			// store remains the source of truth).
+			sessionLocks.mu.Unlock()
+			var private sync.Mutex
+			private.Lock()
+			return private.Unlock
+		}
+		e = &sessionLockEntry{}
+		sessionLocks.m[id] = e
+	}
+	e.refs++
+	sessionLocks.mu.Unlock()
+	e.mu.Lock()
+	return func() {
+		e.mu.Unlock()
+		sessionLocks.mu.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(sessionLocks.m, id)
+		}
+		sessionLocks.mu.Unlock()
+	}
+}
+
+func sessionLockCount() int {
+	sessionLocks.mu.Lock()
+	defer sessionLocks.mu.Unlock()
+	return len(sessionLocks.m)
+}
+
+// secureSessionCookie decides Secure + __Host- naming for a request.
+func secureSessionCookie(cfg SessionConfig, hardened bool, c *ctx) (name string, secure bool) {
+	secure = cfg.Secure || hardened || c.TLSState() != nil ||
+		c.Protocol() == "https" || c.Protocol() == "http3"
+	if cfg.InsecureAllowHTTP {
+		secure = cfg.Secure
+	}
+	name = cfg.CookieName
+	// __Host- requires Secure, Path=/, no Domain.
+	if secure && cfg.Domain == "" && (cfg.Path == "" || cfg.Path == "/") &&
+		!strings.HasPrefix(name, "__Host-") && !strings.HasPrefix(name, "__Secure-") {
+		name = "__Host-" + name
+	}
+	return name, secure
 }
 
 // Sessions middleware: loads/creates session, saves after handler,
-// sets cookie (signed if Secret), rolling/idle expiry.
+// sets cookie (signed if Secret; signing is mandatory under Hardened),
+// rolling/idle expiry. Under TLS/Hardened the cookie is Secure and
+// __Host--prefixed. Save failures are returned, never swallowed.
 func (a *App) Sessions(cfg SessionConfig, opts ...SessionOption) Middleware {
 	for _, o := range opts {
 		o(&cfg)
@@ -233,6 +301,13 @@ func (a *App) Sessions(cfg SessionConfig, opts ...SessionOption) Middleware {
 	if cfg.SameSite == "" {
 		cfg.SameSite = "Lax"
 	}
+	hardened := a != nil && a.cfg.Hardened
+	if hardened {
+		cfg.RequireSigned = true
+		if cfg.Secret == "" {
+			cfg.Secret = a.cfg.AuthSecret
+		}
+	}
 	store := cfg.Store
 	if store == nil {
 		store = a.Store()
@@ -243,23 +318,44 @@ func (a *App) Sessions(cfg SessionConfig, opts ...SessionOption) Middleware {
 			if cfg.skipped(c) {
 				return next(c)
 			}
+			if cfg.RequireSigned && cfg.Secret == "" {
+				// Unsigned sessions are impossible under Hardened.
+				return Err(500, "sessions require a signing secret (Config.AuthSecret or SessionConfig.Secret)")
+			}
 			cc := c.(*ctx)
+			cookieName, secure := secureSessionCookie(cfg, hardened, cc)
 			id := ""
 			if cfg.Secret != "" {
-				if v, ok := cc.SignedCookie(cfg.CookieName, cfg.Secret); ok {
+				if v, ok := cc.SignedCookie(cookieName, cfg.Secret); ok {
 					id = v
+				} else if cookieName != cfg.CookieName {
+					// Migrate a pre-__Host- signed cookie once.
+					if v, ok := cc.SignedCookie(cfg.CookieName, cfg.Secret); ok {
+						id = v
+					}
 				}
 			} else {
-				id = cc.Cookie(cfg.CookieName)
+				id = cc.Cookie(cookieName)
 			}
 			sess := &Session{store: store, cfg: cfg, data: map[string]any{}}
-			if id != "" {
+			if id == "" {
+				id = randomToken()
+				sess.isNew = true
+				sess.dirty = true
+				sess.created = time.Now()
+			}
+			sess.ID = id
+			unlock := lockSession(id)
+			if !sess.isNew {
 				var payload sessionPayload
 				if StoreGetJSON(store, "sess:"+id, &payload) {
 					if !payload.Created.IsZero() && time.Since(payload.Created) > cfg.TTL {
-						store.Delete("sess:" + id)
+						_ = store.Delete("sess:" + id)
+						sess.ID = randomToken()
+						sess.created = time.Now()
+						sess.isNew = true
+						sess.dirty = true
 					} else {
-						sess.ID = id
 						sess.created = payload.Created
 						sess.data = payload.Data
 						sess.flash = payload.Flash
@@ -267,32 +363,38 @@ func (a *App) Sessions(cfg SessionConfig, opts ...SessionOption) Middleware {
 							sess.data = map[string]any{}
 						}
 					}
+				} else {
+					// Unknown/expired ID: never adopt a client-chosen
+					// session ID (fixation); mint a fresh one.
+					sess.ID = randomToken()
+					sess.created = time.Now()
+					sess.isNew = true
+					sess.dirty = true
 				}
 			}
-			if sess.ID == "" {
-				sess.ID = randomToken()
-				sess.created = time.Now()
-				sess.isNew = true
-				sess.dirty = true
-			}
 			cc.session = sess
-			unlock := lockSession(sess.ID)
 			err := next(c)
+			saveErr := sess.save()
 			unlock()
-			sess.save()
-			opts := CookieOptions{
-				HTTPOnly: true, Secure: cfg.Secure, SameSite: cfg.SameSite,
+			copts := CookieOptions{
+				HTTPOnly: true, Secure: secure, SameSite: cfg.SameSite,
 				Domain: cfg.Domain, Path: cfg.Path,
 				MaxAge: int(cfg.TTL.Seconds()),
 			}
 			if sess.destroy {
-				cc.ClearCookie(cfg.CookieName)
+				cc.SetCookieOpts(cookieName, "", CookieOptions{MaxAge: -1, HTTPOnly: true, Secure: secure, Path: cfg.Path})
 			} else if cfg.Secret != "" {
-				cc.SetSignedCookie(cfg.CookieName, sess.ID, cfg.Secret, opts)
+				cc.SetSignedCookie(cookieName, sess.ID, cfg.Secret, copts)
 			} else {
-				cc.SetCookieOpts(cfg.CookieName, sess.ID, opts)
+				cc.SetCookieOpts(cookieName, sess.ID, copts)
 			}
-			return err
+			if err != nil {
+				return err
+			}
+			if saveErr != nil {
+				return Err(500, "session save failed")
+			}
+			return nil
 		}
 	}
 }

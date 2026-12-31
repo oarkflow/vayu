@@ -39,6 +39,15 @@ type ACMEConfig struct {
 	Domains      []string
 	// AccountKey is generated if nil (persist it yourself to reuse).
 	AccountKey *ecdsa.PrivateKey
+	// Egress overrides the default policy (deny-private, pinned IPs).
+	// CA-returned URLs (order/authz/cert) go through the same plane,
+	// so a compromised/mitm directory cannot bounce the client to
+	// internal addresses. Set AllowPrivate only for a local test CA.
+	Egress *EgressPolicy
+	// CertKeyType selects the certificate key: "" or "ecdsa" (default,
+	// P-256 — Kavach preference: smaller, faster, TLS 1.3-native) or
+	// "rsa" (2048-bit, only for legacy clients that cannot do ECDSA).
+	CertKeyType string
 }
 
 type acmeClient struct {
@@ -130,7 +139,7 @@ func (ac *acmeClient) post(url string, payload any) (int, http.Header, []byte, e
 		if err != nil {
 			return 0, nil, nil, err
 		}
-		data, _ := io.ReadAll(resp.Body)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if n := resp.Header.Get("Replay-Nonce"); n != "" {
 			ac.nonce = n
@@ -198,7 +207,13 @@ func (a *App) ObtainCertificate(cfg ACMEConfig) (tls.Certificate, error) {
 			return tls.Certificate{}, err
 		}
 	}
-	ac := &acmeClient{cfg: cfg, key: key, http: &http.Client{Timeout: 30 * time.Second},
+	policy := EgressPolicy{Timeout: 30 * time.Second}
+	if cfg.Egress != nil {
+		policy = *cfg.Egress
+	} else if lp := policyForConfiguredURL(cfg.DirectoryURL); lp.AllowPrivate {
+		policy.AllowPrivate = true // operator literally configured a local CA
+	}
+	ac := &acmeClient{cfg: cfg, key: key, http: policy.HTTPClient(),
 		tokens: map[string]string{}}
 	a.acme = ac
 	if err := ac.fetchDirectory(); err != nil {
@@ -288,10 +303,32 @@ func (a *App) ObtainCertificate(cfg ACMEConfig) (tls.Certificate, error) {
 			return tls.Certificate{}, fmt.Errorf("vayu acme: authorization timed out")
 		}
 	}
-	// Finalize with CSR (RSA cert key).
-	certKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return tls.Certificate{}, err
+	// Finalize with CSR. ECDSA P-256 cert key by default (Kavach P2);
+	// RSA only when explicitly requested for legacy clients.
+	var certKey crypto.Signer
+	var keyPEM []byte
+	switch cfg.CertKeyType {
+	case "", "ecdsa":
+		ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		certKey = ecKey
+		der, err := x509.MarshalECPrivateKey(ecKey)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+	case "rsa":
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		certKey = rsaKey
+		keyPEM = pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
+			Bytes: x509.MarshalPKCS1PrivateKey(rsaKey)})
+	default:
+		return tls.Certificate{}, fmt.Errorf("vayu acme: unknown CertKeyType %q", cfg.CertKeyType)
 	}
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
 		Subject:  pkix.Name{CommonName: cfg.Domains[0]},
@@ -327,8 +364,6 @@ func (a *App) ObtainCertificate(cfg ACMEConfig) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(certKey)})
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
 

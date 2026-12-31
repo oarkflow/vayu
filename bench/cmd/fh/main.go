@@ -3,9 +3,25 @@ package main
 import (
 	"flag"
 	"log"
+	"os"
 
 	"github.com/oarkflow/fh"
+	"github.com/oarkflow/fh/mw/apikey"
 )
+
+// benchBearer is the fh/Fiber secured-shape credential: a static bearer
+// token, ambient until rotated (no expiry, scope, or revocation epoch).
+// Bench-only; see bench/README.md for the asymmetry vs a Kavach cap.
+const benchBearer = "bench-bearer-token-0123456789abcdef"
+
+func writeAuthFile(path, headerLine string) {
+	if path == "" {
+		return
+	}
+	if err := os.WriteFile(path, []byte(headerLine+"\n"), 0o600); err != nil {
+		log.Fatalf("write auth file: %v", err)
+	}
+}
 
 type echoPayload struct {
 	Name  string   `json:"name"`
@@ -34,7 +50,9 @@ func largePayload() map[string]any {
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:28082", "listen address")
+	authFile := flag.String("auth-file", "", "write secured-shape Authorization header line to this file")
 	flag.Parse()
+	writeAuthFile(*authFile, "Authorization: Bearer "+benchBearer)
 
 	app := fh.New(fh.WithDebug(false))
 	app.Get("/text", func(c fh.Ctx) error {
@@ -68,6 +86,19 @@ func main() {
 			"tags":  payload.Tags,
 		})
 	})
+
+	// Secured shape: fh's own apikey middleware, constant-time compare
+	// (hmac.Equal) against the static bearer token. Note: fh's extractor
+	// strips an "apikey " scheme but not "Bearer ", so the configured key
+	// is the full header value.
+	app.Get("/secured",
+		apikey.New(apikey.Config{
+			Header: "Authorization",
+			Keys:   []string{"Bearer " + benchBearer},
+		}),
+		func(c fh.Ctx) error {
+			return c.JSON(map[string]bool{"secured": true})
+		})
 
 	log.Printf("fh listening on %s", *addr)
 	if err := app.Listen(*addr); err != nil {

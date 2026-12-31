@@ -3,6 +3,7 @@ package vayu
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -75,8 +76,11 @@ func (a *App) Schemas() map[string]routeSchema {
 // ---- Self-describing manifest ----
 
 // MountManifest serves /.well-known/vayu (discovery for tools/agents).
-func (a *App) MountManifest() *App {
-	a.Get("/.well-known/vayu", func(c Ctx) error {
+// Internal surface: loopback-or-auth by default; it enumerates every
+// route, workflow, plugin and schema.
+func (a *App) MountManifest(opts ...InternalSurfaceOption) *App {
+	guard := InternalSurfaceGuard(a, "manifest", opts...)
+	a.Get("/.well-known/vayu", guard(func(c Ctx) error {
 		routes := []Map{}
 		for _, rt := range a.Routes() {
 			routes = append(routes, Map{"method": rt.Method, "path": rt.Pattern, "name": rt.Name})
@@ -92,15 +96,71 @@ func (a *App) MountManifest() *App {
 			"protocols": []string{"http/1.1", "http/2", "http/3", "websocket", "sse"},
 			"mcp":       "/mcp", "openapi": "/openapi.json", "health": "/healthz",
 		})
-	})
+	}))
 	return a
 }
 
 // ---- MCP server (Model Context Protocol, JSON-RPC over HTTP) ----
 
+// MCPConfig governs MountMCPWithConfig (Kavach): tools are an
+// explicit allowlist, the caller identity propagates into the
+// invoked route (never an anonymous superuser), and invocation can
+// require a capability check.
+type MCPConfig struct {
+	// AllowedTools is the tool allowlist (names as in tools/list,
+	// e.g. "get_items"). Nil/empty denies every tool (fail closed).
+	AllowedTools []string
+	// RequireAuth refuses tools/list and tools/call for
+	// unauthenticated callers (principal from auth middleware).
+	RequireAuth bool
+	// RequireCap refuses invocation when no capability is present
+	// in ctx locals "kavach.cap" and no CapCheck is configured.
+	RequireCap bool
+	// CapCheck, when set, authorizes each invocation. Integrator:
+	// wire to Cap.Check once caps land; until then a ctx local
+	// "kavach.cap" implementing Check(action, resource string) error
+	// is honoured automatically.
+	CapCheck func(c Ctx, tool string) error
+	// Sink receives mcp.deny events.
+	Sink SecurityEventSink
+}
+
+type capChecker interface {
+	Check(action, resource string) error
+}
+
+func (cfg MCPConfig) toolAllowed(name string) bool {
+	for _, t := range cfg.AllowedTools {
+		if t == name {
+			return true
+		}
+	}
+	return false
+}
+
+func mcpToolName(rt *Route) string {
+	name := strings.ToLower(rt.Method) + "_" +
+		strings.Trim(strings.ReplaceAll(rt.Pattern, "/", "_"), "_")
+	if name == strings.ToLower(rt.Method)+"_" {
+		name += "root"
+	}
+	return name
+}
+
 // MountMCP exposes routes as MCP tools at path (default /mcp).
 // Methods: initialize, tools/list, tools/call, ping.
+// Legacy form: every route is a tool. Prefer MountMCPWithConfig
+// with an allowlist; caller identity propagates either way.
 func (a *App) MountMCP(path string) *App {
+	return a.mountMCP(path, nil)
+}
+
+// MountMCPWithConfig exposes only allowlisted routes as MCP tools.
+func (a *App) MountMCPWithConfig(path string, cfg MCPConfig) *App {
+	return a.mountMCP(path, &cfg)
+}
+
+func (a *App) mountMCP(path string, cfg *MCPConfig) *App {
 	if path == "" {
 		path = "/mcp"
 	}
@@ -127,15 +187,17 @@ func (a *App) MountMCP(path string) *App {
 		case "ping":
 			return reply(Map{})
 		case "tools/list":
+			if cfg != nil && cfg.RequireAuth && !c.Principal().Authenticated {
+				return Err(401, "mcp authentication required")
+			}
 			tools := []Map{}
 			for _, rt := range a.Routes() {
 				if strings.HasPrefix(rt.Pattern, "/mcp") || strings.HasPrefix(rt.Pattern, "/.well-known") {
 					continue
 				}
-				name := strings.ToLower(rt.Method) + "_" +
-					strings.Trim(strings.ReplaceAll(rt.Pattern, "/", "_"), "_")
-				if name == strings.ToLower(rt.Method)+"_" {
-					name += "root"
+				name := mcpToolName(rt)
+				if cfg != nil && !cfg.toolAllowed(name) {
+					continue
 				}
 				tool := Map{
 					"name":        name,
@@ -154,14 +216,29 @@ func (a *App) MountMCP(path string) *App {
 				Arguments Map    `json:"arguments"`
 			}
 			_ = json.Unmarshal(rpc.Params, &params)
+			if cfg != nil {
+				if err := a.authorizeMCPCall(c, *cfg, params.Name); err != nil {
+					return reply(Map{
+						"content": []Map{{"type": "text", "text": err.Error()}},
+						"isError": true,
+					})
+				}
+			}
 			for _, rt := range a.Routes() {
-				name := strings.ToLower(rt.Method) + "_" +
-					strings.Trim(strings.ReplaceAll(rt.Pattern, "/", "_"), "_")
+				name := mcpToolName(rt)
 				if name == params.Name {
 					body, _ := json.Marshal(params.Arguments)
 					req, _ := http.NewRequest(rt.Method, rt.Pattern, bytes.NewReader(body))
 					req.Header.Set("Content-Type", "application/json")
-					resp := a.Test(req)
+					// Caller identity propagates: principal, auth
+					// headers, remote IP, and cap local — the route
+					// runs as the caller, never anonymous superuser.
+					for _, h := range []string{"Authorization", "Cookie"} {
+						if v := c.Get(h); v != "" {
+							req.Header.Set(h, v)
+						}
+					}
+					resp := a.testAs(req, c)
 					return reply(Map{
 						"content": []Map{{"type": "text", "text": resp.String()}},
 						"isError": resp.Status >= 400,
@@ -179,6 +256,86 @@ func (a *App) MountMCP(path string) *App {
 		})
 	})
 	return a
+}
+
+func (a *App) authorizeMCPCall(c Ctx, cfg MCPConfig, tool string) error {
+	deny := func(reason string) error {
+		if cfg.Sink != nil {
+			_ = cfg.Sink.AppendSecurityEvent(SecurityEvent{
+				Kind: "mcp.deny", Actor: c.Principal().ID, Subject: tool,
+				Detail: map[string]string{"reason": reason},
+			})
+		}
+		return Err(403, "mcp tool denied: "+reason)
+	}
+	if !cfg.toolAllowed(tool) {
+		return deny("tool not in allowlist")
+	}
+	if cfg.RequireAuth && !c.Principal().Authenticated {
+		return deny("authentication required")
+	}
+	if cfg.CapCheck != nil {
+		if err := cfg.CapCheck(c, tool); err != nil {
+			return deny(err.Error())
+		}
+		return nil
+	}
+	if capv := c.Cap("mcp.call"); capv.Valid() {
+		cl := capv.Claims()
+		if err := capv.Consume("mcp.call", tool, cl.Tenant, 0, 0); err != nil {
+			return deny(err.Error())
+		}
+		return nil
+	}
+	if capv, ok := c.Locals("kavach.cap").(capChecker); ok && capv != nil {
+		if err := capv.Check("mcp.call", tool); err != nil {
+			return deny(err.Error())
+		}
+		return nil
+	}
+	if cfg.RequireCap {
+		return deny("capability required")
+	}
+	return nil
+}
+
+// testAs dispatches req in-process carrying the caller's identity.
+func (a *App) testAs(req *http.Request, caller Ctx) *TestResponse {
+	cc := getCtx(a)
+	cc.method = req.Method
+	cc.path = req.URL.Path
+	cc.rawQuery = req.URL.RawQuery
+	cc.host = req.Host
+	cc.remoteIP = caller.RemoteIP()
+	cc.principal = caller.Principal()
+	if capv := caller.Locals("kavach.cap"); capv != nil {
+		cc.Locals("kavach.cap", capv)
+	}
+	if capv := caller.Ext(CapExtKey); capv != nil {
+		cc.SetExt(CapExtKey, capv)
+	}
+	for k, vs := range req.Header {
+		key := strings.ToLower(k)
+		if !cc.setCommonHeader(key, vs[0]) {
+			cc.headers[key] = append([]string{}, vs...)
+		}
+	}
+	if req.Body != nil {
+		cc.body, _ = io.ReadAll(req.Body)
+	}
+	a.dispatch(cc)
+	resp := &TestResponse{Status: cc.status, Headers: map[string][]string{},
+		Body: append([]byte{}, cc.ResponseBody()...)}
+	if cc.contentType != "" {
+		resp.Headers["Content-Type"] = []string{cc.contentType}
+	}
+	for k, vs := range cc.respHeader {
+		if len(vs) > 0 {
+			resp.Headers[k] = append([]string{}, vs...)
+		}
+	}
+	putCtx(cc)
+	return resp
 }
 
 // ---- Client SDK generation (TypeScript) ----
@@ -226,11 +383,19 @@ type OTLPExporter struct {
 	Endpoint string // e.g. http://localhost:4318/v1/traces
 	Service  string
 	Client   *http.Client
+	// Egress overrides the default policy (bound to the endpoint
+	// host; loopback/private only when literally configured).
+	Egress *EgressPolicy
 }
 
 func (e *OTLPExporter) Export(spans []TraceSpan) {
 	if e.Client == nil {
-		e.Client = &http.Client{Timeout: 5 * time.Second}
+		p := policyForConfiguredURL(e.Endpoint)
+		if e.Egress != nil {
+			p = *e.Egress
+		}
+		e.Client = p.HTTPClient()
+		e.Client.Timeout = 5 * time.Second
 	}
 	otlpSpans := []Map{}
 	for _, s := range spans {

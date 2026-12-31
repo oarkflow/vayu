@@ -62,6 +62,7 @@ func h3Header(headers [][2]string, name string) string {
 func (c *quicConnState) buildH3Ctx(headers [][2]string) *ctx {
 	ctx := getCtx(c.app)
 	ctx.protocol = "http3"
+	ctx.tlsState = c.tlsConnectionState()
 	ctx.remoteIP = c.remote.IP.String()
 	for _, h := range headers {
 		switch h[0] {
@@ -106,10 +107,20 @@ func (c *quicConnState) tryEarlyDispatch(st *h3Stream) bool {
 		return false
 	}
 	method := strings.ToUpper(h3Header(headers, ":method"))
-	if st.early && !h3EarlySafe(method) {
-		st.handled = true
-		c.respondTooEarly(st)
-		return true
+	if st.early {
+		// Kavach per-route 0-RTT policy: only routes explicitly marked
+		// ReplaySafe (idempotent + no auth dependence), and only
+		// without an Authorization header, may be served from
+		// replayable early data. Everything else gets 425.
+		earlyPath := h3Header(headers, ":path")
+		if i := strings.Index(earlyPath, "?"); i >= 0 {
+			earlyPath = earlyPath[:i]
+		}
+		if !c.app.earlyDataAllowed(method, h3Header(headers, ":authority"), earlyPath, headers) {
+			st.handled = true
+			c.respondTooEarly(st)
+			return true
+		}
 	}
 	protocol := h3Header(headers, ":protocol")
 	path := h3Header(headers, ":path")
@@ -235,14 +246,14 @@ func (c *quicConnState) endWTSessionIfClosed(st *h3Stream) bool {
 	return true
 }
 
-// h3EarlySafe reports whether a request received in 0-RTT may be processed.
-// 0-RTT data can be replayed by an attacker (RFC 9001 §9.2, RFC 8470), so
-// only safe methods are served; everything else gets 425 Too Early.
+// h3EarlySafe is retained for the buffered H3 path (http3.go
+// handleRequest), which does not yet consult the per-route policy.
+// Kavach: method alone never makes early data safe (a GET can mutate,
+// and auth-dependent GETs replay credentials), so this now fails
+// closed — buffered early requests always get 425 until that path is
+// switched to App.earlyDataAllowed (one-line integrator change; the
+// streaming/early-dispatch path above already uses it).
 func h3EarlySafe(method string) bool {
-	switch strings.ToUpper(method) {
-	case "GET", "HEAD", "OPTIONS", "QUERY":
-		return true
-	}
 	return false
 }
 

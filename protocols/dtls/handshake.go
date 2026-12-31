@@ -2,6 +2,7 @@ package dtls
 
 import (
 	"bytes"
+	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -64,13 +65,30 @@ func parseClientHello(m handshakeMsg) (*clientHello, error) {
 }
 
 func buildClientHello(random, cookie []byte) []byte {
+	return buildClientHelloOpts(random, cookie, false)
+}
+
+func buildClientHelloOpts(random, cookie []byte, ecdhePSK bool) []byte {
 	body := append([]byte{}, version...)
 	body = append(body, random...)
 	body = append(body, 0) // session id
 	body = append(body, byte(len(cookie)))
 	body = append(body, cookie...)
-	body = append(body, 0, 4, 0x00, 0xa8, 0x00, 0xa9) // cipher suites
-	body = append(body, 1, 0)                         // compression: null
+	if ecdhePSK {
+		body = append(body, 0, 6, 0xc0, 0x37, 0x00, 0xa8, 0x00, 0xa9)
+	} else {
+		body = append(body, 0, 4, 0x00, 0xa8, 0x00, 0xa9) // cipher suites
+	}
+	body = append(body, 1, 0) // compression: null
+	if ecdhePSK {
+		ext := []byte{
+			0x00, 0x0a, 0, 4, 0, 2, 0, groupP256, // supported_groups
+			0x00, 0x0b, 0, 2, 1, 0, // ec_point_formats: uncompressed
+			0xff, 0x01, 0, 1, 0, // renegotiation_info
+		}
+		body = append(body, byte(len(ext)>>8), byte(len(ext)))
+		body = append(body, ext...)
+	}
 	return body
 }
 
@@ -130,19 +148,36 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 	if cfg.certMode() && (hasU16(ch.ciphers, CipherECDHE_ECDSA_AES128_GCM_SHA256) || hasU16(ch.ciphers, CipherECDHE_RSA_AES128_GCM_SHA256)) {
 		return serverCertFlight(pc, conn, cfg, ch, buf)
 	}
-	// Cipher selection.
+	// Cipher selection. ECDHE-PSK (forward secrecy) is preferred when
+	// enabled and offered; RequireECDHEPSK refuses plain PSK.
 	cipherSuite, keyLen := uint16(0), 0
-	for _, cs := range ch.ciphers {
-		if cs == CipherPSK_AES128_GCM_SHA256 {
-			cipherSuite, keyLen = cs, 16
-			break
-		}
-		if cs == CipherPSK_AES256_GCM_SHA384 && cipherSuite == 0 {
-			cipherSuite, keyLen = cs, 32
+	if (cfg.EnableECDHEPSK || cfg.RequireECDHEPSK) && hasU16(ch.ciphers, CipherECDHE_PSK_AES128_GCM_SHA256) {
+		cipherSuite, keyLen = CipherECDHE_PSK_AES128_GCM_SHA256, 16
+	} else if cfg.RequireECDHEPSK {
+		return nil, errors.New("dtls: ECDHE-PSK required but not offered by client")
+	} else {
+		for _, cs := range ch.ciphers {
+			if cs == CipherPSK_AES128_GCM_SHA256 {
+				cipherSuite, keyLen = cs, 16
+				break
+			}
+			if cs == CipherPSK_AES256_GCM_SHA384 && cipherSuite == 0 {
+				cipherSuite, keyLen = cs, 32
+			}
 		}
 	}
 	if cipherSuite == 0 {
 		return nil, errors.New("dtls: no supported PSK cipher suite offered")
+	}
+	conn.cipherSuite = cipherSuite
+	conn.forwardSecret = cipherSuite == CipherECDHE_PSK_AES128_GCM_SHA256
+	var ecdhePriv *ecdh.PrivateKey
+	if conn.forwardSecret {
+		var err error
+		ecdhePriv, err = ecdh.P256().GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	serverRandom := make([]byte, 32)
 	_, _ = rand.Read(serverRandom)
@@ -163,6 +198,12 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 	}
 	hint := cfg.Identity
 	skeBody := append([]byte{byte(len(hint) >> 8), byte(len(hint))}, hint...)
+	if ecdhePriv != nil {
+		// RFC 5489 ServerKeyExchange: psk_identity_hint + ServerECDHParams.
+		pub := ecdhePriv.PublicKey().Bytes()
+		skeBody = append(skeBody, 3, 0, groupP256, byte(len(pub)))
+		skeBody = append(skeBody, pub...)
+	}
 	ske := marshalHandshake(12, serverMsgSeq, skeBody)
 	serverMsgSeq++
 	transcript = append(transcript, ske)
@@ -177,6 +218,7 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 	}
 	// Flight 3: ClientKeyExchange, CCS, Finished (encrypted).
 	var identity string
+	var ecdheZ []byte
 	var clientFinished []byte
 	for identity == "" || clientFinished == nil {
 		n, addr, err := pc.ReadFrom(buf)
@@ -205,6 +247,22 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 					return nil, errors.New("dtls: short identity")
 				}
 				identity = string(m.body[2 : 2+idLen])
+				if ecdhePriv != nil {
+					rest := m.body[2+idLen:]
+					if len(rest) < 1 || int(rest[0]) != len(rest)-1 {
+						return nil, errors.New("dtls: bad ECDHE ClientKeyExchange point")
+					}
+					peer, err := ecdh.P256().NewPublicKey(rest[1:])
+					if err != nil {
+						return nil, fmt.Errorf("dtls: bad client ECDHE key: %w", err)
+					}
+					z, err := ecdhePriv.ECDH(peer)
+					if err != nil {
+						return nil, err
+					}
+					ecdheZ = z
+				}
+				conn.peerIdentity = identity
 				transcript = append(transcript, m.raw)
 			case r.typ == 20: // ChangeCipherSpec
 			case r.typ == 22 && r.epoch == 1:
@@ -212,7 +270,7 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 				// stash record for decrypt below
 				conn.recvMax = r.seq
 				conn.recvWin = 1
-				plain, err := decryptWith(conn, r, identity, cfg, ch.random, serverRandom, keyLen)
+				plain, err := decryptWith(conn, r, identity, cfg, ch.random, serverRandom, keyLen, ecdheZ)
 				if err != nil {
 					return nil, err
 				}
@@ -239,7 +297,7 @@ func ServerHandshake(pc net.PacketConn, cfg Config) (*Conn, error) {
 	return conn, nil
 }
 
-func decryptWith(conn *Conn, r record, identity string, cfg Config, clientRandom, serverRandom []byte, keyLen int) ([]byte, error) {
+func decryptWith(conn *Conn, r record, identity string, cfg Config, clientRandom, serverRandom []byte, keyLen int, ecdheZ []byte) ([]byte, error) {
 	if identity == "" {
 		return nil, errors.New("dtls: Finished before ClientKeyExchange")
 	}
@@ -253,7 +311,11 @@ func decryptWith(conn *Conn, r record, identity string, cfg Config, clientRandom
 	if !ok || len(psk) == 0 {
 		return nil, fmt.Errorf("dtls: unknown PSK identity %q", identity)
 	}
-	conn.k = deriveKeys(psk, clientRandom, serverRandom, keyLen)
+	if ecdheZ != nil {
+		conn.k = deriveECDHEPSKKeys(ecdheZ, psk, clientRandom, serverRandom, keyLen)
+	} else {
+		conn.k = deriveKeys(psk, clientRandom, serverRandom, keyLen)
+	}
 	// decryptRecord replay check already seeded by caller.
 	savedMax, savedWin := conn.recvMax, conn.recvWin
 	conn.recvMax, conn.recvWin = 0, 0
@@ -290,10 +352,12 @@ func ClientHandshake(pc net.PacketConn, remote net.Addr, cfg Config) (*Conn, err
 	var cookie []byte
 	var serverRandom []byte
 	var transcript [][]byte
+	var cipherSuite uint16
+	var skeBody []byte
 	msgSeq := uint16(0)
 	// Flights 1-2 with HelloVerifyRequest retry.
 	for serverRandom == nil {
-		chBody := buildClientHello(clientRandom, cookie)
+		chBody := buildClientHelloOpts(clientRandom, cookie, cfg.EnableECDHEPSK || cfg.RequireECDHEPSK)
 		chMsg := marshalHandshake(1, msgSeq, chBody)
 		msgSeq++
 		if err := conn.sendRecord(22, 0, chMsg); err != nil {
@@ -337,9 +401,17 @@ func ClientHandshake(pc net.PacketConn, remote net.Addr, cfg Config) (*Conn, err
 						return nil, errors.New("dtls: short ServerHello")
 					}
 					serverRandom = append([]byte{}, m.body[2:34]...)
+					sidLen := int(m.body[34])
+					if len(m.body) < 35+sidLen+2 {
+						return nil, errors.New("dtls: short ServerHello cipher suite")
+					}
+					cipherSuite = binary.BigEndian.Uint16(m.body[35+sidLen:])
 					transcript = [][]byte{chMsg, m.raw}
 					gotFlight = true
 				case 12, 14: // ServerKeyExchange, ServerHelloDone
+					if m.typ == 12 {
+						skeBody = append([]byte{}, m.body...)
+					}
 					transcript = append(transcript, m.raw)
 					if m.typ == 14 {
 						gotFlight = true
@@ -358,9 +430,48 @@ func ClientHandshake(pc net.PacketConn, remote net.Addr, cfg Config) (*Conn, err
 			}
 		}
 	}
-	conn.k = deriveKeys(cfg.Key, clientRandom, serverRandom, 16)
-	// Flight 3: ClientKeyExchange, CCS, Finished.
+	conn.cipherSuite = cipherSuite
+	conn.forwardSecret = cipherSuite == CipherECDHE_PSK_AES128_GCM_SHA256
+	if cfg.RequireECDHEPSK && !conn.forwardSecret {
+		return nil, errors.New("dtls: ECDHE-PSK required but server selected plain PSK (downgrade refused)")
+	}
+	keyLen := 16
+	if cipherSuite == CipherPSK_AES256_GCM_SHA384 {
+		keyLen = 32
+	}
+	conn.keyLen = keyLen
 	ckeBody := append([]byte{byte(len(cfg.Identity) >> 8), byte(len(cfg.Identity))}, cfg.Identity...)
+	if conn.forwardSecret {
+		// SKE: psk_identity_hint + ServerECDHParams (named curve P-256).
+		if len(skeBody) < 2 {
+			return nil, errors.New("dtls: missing ECDHE ServerKeyExchange")
+		}
+		hintLen := int(binary.BigEndian.Uint16(skeBody))
+		params := skeBody[2+hintLen:]
+		if len(params) < 4 || params[0] != 3 || binary.BigEndian.Uint16(params[1:3]) != groupP256 ||
+			int(params[3]) != len(params)-4 {
+			return nil, errors.New("dtls: unsupported ECDHE ServerKeyExchange params")
+		}
+		peer, err := ecdh.P256().NewPublicKey(params[4:])
+		if err != nil {
+			return nil, fmt.Errorf("dtls: bad server ECDHE key: %w", err)
+		}
+		priv, err := ecdh.P256().GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		z, err := priv.ECDH(peer)
+		if err != nil {
+			return nil, err
+		}
+		conn.k = deriveECDHEPSKKeys(z, cfg.Key, clientRandom, serverRandom, keyLen)
+		pub := priv.PublicKey().Bytes()
+		ckeBody = append(ckeBody, byte(len(pub)))
+		ckeBody = append(ckeBody, pub...)
+	} else {
+		conn.k = deriveKeys(cfg.Key, clientRandom, serverRandom, keyLen)
+	}
+	// Flight 3: ClientKeyExchange, CCS, Finished.
 	cke := marshalHandshake(16, msgSeq, ckeBody)
 	msgSeq++
 	transcript = append(transcript, cke)

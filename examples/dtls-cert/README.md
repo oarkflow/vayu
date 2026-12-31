@@ -5,7 +5,9 @@ Serves CoAP over DTLS 1.2 with a server certificate
 concurrently; unauthenticated datagrams cost the server no state.
 
 ```sh
-go run ./examples/dtls-cert          # writes ./dtls-cert.pem
+go run ./examples/dtls-cert          # writes ./dtls-cert.pem (refuses to
+                                     # overwrite an existing file; set
+                                     # DTLS_CERT_FORCE=1 to replace it)
 ./examples/dtls-cert/test.sh         # checks it with OpenSSL (independent implementation)
 ```
 

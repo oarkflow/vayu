@@ -42,7 +42,7 @@ const (
 
 // Version is the Vayu release version (single source of truth:
 // SBOM, MCP manifest, CLI and banner all read it).
-const Version = "7.2.0"
+const Version = "7.3.2"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
@@ -102,8 +102,28 @@ type Config struct {
 	// leanest path. Individual fields always win: set a positive value to
 	// enable one limit alone, or a negative value to switch it off under
 	// Hardened.
-	Hardened         bool
-	AuthSecret       string         // secret for hardened sessions/JWT
+	Hardened   bool
+	AuthSecret string // secret for hardened sessions/JWT; must be >= 32 bytes under Hardened
+	// HardenedNoAuth is the explicit, named opt-out from default-deny
+	// authentication under Hardened (network limits stay on). Without
+	// it, Hardened with a missing/short AuthSecret refuses to start.
+	// Setting it logs a loud warning at startup and in SecurityReport.
+	HardenedNoAuth bool
+	// AllowPlainHTTP acknowledges serving plain HTTP under Hardened
+	// (e.g. TLS terminated by a trusted local proxy). Without it,
+	// Listen/Start (plain) refuse to start under Hardened; TLS and
+	// Unix-socket entry points are unaffected.
+	AllowPlainHTTP bool
+	// AllowUnknownConfigKeys opts out of strict config decoding:
+	// unknown VAYU_* keys in the .env file are then ignored instead
+	// of failing startup (misspellings included). JSON file config
+	// has its own allowUnknownKeys field / LoadFileConfigOpts.
+	AllowUnknownConfigKeys bool
+	// InsecureCookies opts out of forcing the Secure flag on cookies
+	// under Hardened (TLS requests still get Secure unless the
+	// individual CookieOptions.Insecure is set). Local plain-HTTP
+	// development only.
+	InsecureCookies  bool
 	EnvFile          string         // .env path loaded at startup (e.g. ".env")
 	EnvReload        bool           // reload entire app when .env changes
 	Defaults         Map            // config tree defaults (dot notation, FromEnv leaves)
@@ -136,7 +156,26 @@ type Config struct {
 	AllowedHosts            []string          // host allowlist, "*.example.com" wildcard (empty=all)
 	SecureByDefault         bool              // default security headers on every response
 	RequestHeadHandler      func(c Ctx) error // called after headers, before body read (H1); error rejects
+	// Kavach (v7.3.0) opt-in security surfaces. Nil = feature off, lean path.
+	Caps    *CapConfig        // capability issuer/Require defaults
+	Keyring Keyring           // seal key hierarchy root (KMS/HSM/local-dev)
+	Ledger  SecurityEventSink // transparency/audit sink for security events
+	Egress  *EgressPolicy     // outbound policy for c.Fetch (nil = deny-private)
+	// RouteCache configures the param-route template cache (v7.3.2).
+	// Nil = enabled at default capacity 1024 templates. Set
+	// &RouteCacheConfig{Enabled: vayu.Bool(false)} to disable, or
+	// Capacity to bound it (negative disables, >65536 clamped).
+	RouteCache *RouteCacheConfig
+	// RouteMemo toggles the ctx-local last-route memo (v7.3.2):
+	// repeated same-route requests on a pooled ctx skip routing.
+	// Nil = enabled. Set vayu.Bool(false) to disable; runtime
+	// toggle via App.SetRouteMemoEnabled.
+	RouteMemo *bool
 }
+
+// Bool returns a pointer to b, for *bool config fields such as
+// RouteCacheConfig.Enabled.
+func Bool(b bool) *bool { return &b }
 
 func (cfg *Config) defaults() {
 	if cfg.Protocols == 0 {
@@ -347,6 +386,15 @@ func New(cfg ...Config) *App {
 	if c.Hardened && hardenerFn != nil {
 		hardenerFn(a, c.AuthSecret)
 	}
+	if c.Caps != nil {
+		SetDefaultCapConfig(c.Caps)
+	}
+	if c.RouteCache != nil {
+		a.router.setCacheConfig(*c.RouteCache)
+	}
+	if c.RouteMemo != nil {
+		a.SetRouteMemoEnabled(*c.RouteMemo)
+	}
 	merged := mergeConfig(RegisteredConfig(), c.Defaults)
 	if len(merged) > 0 {
 		a.SetDefaults(merged)
@@ -356,6 +404,15 @@ func New(cfg ...Config) *App {
 
 // Config returns the app config.
 func (a *App) Config() Config { return a.cfg }
+
+// SetRouteCacheConfig applies param-route cache settings at runtime
+// (same semantics as Config.RouteCache); existing templates are
+// invalidated. Safe to call concurrently with dispatch.
+func (a *App) SetRouteCacheConfig(cfg RouteCacheConfig) *App {
+	a.cfg.RouteCache = &cfg
+	a.router.setCacheConfig(cfg)
+	return a
+}
 
 // EnableProtocol enables one or more protocol flags on the app.
 func (a *App) EnableProtocol(p Protocols) *App {
@@ -374,8 +431,13 @@ func (a *App) ProtocolEnabled(p Protocols) bool {
 	return a.cfg.Protocols&p != 0
 }
 
-// Use adds global middleware.
+// Use adds global middleware. Call it before registering routes:
+// middleware is chained into each route at registration time, so
+// Use() after the first route does not apply to earlier routes.
+// That is recorded, warned about in SecurityReport, and is a
+// startup error under Config.Hardened.
 func (a *App) Use(mw ...Middleware) *App {
+	a.noteLateUse()
 	a.middleware = append(a.middleware, mw...)
 	return a
 }
@@ -470,7 +532,7 @@ func (a *App) dispatch(c *ctx) {
 			}
 		}()
 	}
-	route, params, allow := a.router.match(c.method, c.host, c.path, c.paramBuf[:0])
+	route, params, allow := a.router.matchCtx(c)
 	if route == nil {
 		if len(allow) > 0 {
 			c.Set("Allow", strings.Join(allow, ", "))
@@ -750,7 +812,17 @@ type ctx struct {
 	paramBuf  [8]param
 	route     *Route
 	routeName string
-	headers   map[string][]string // lower-case keys
+	// Last-route memo (router_cache.go): survives putCtx so a pooled
+	// ctx serving repeated requests to one route skips the lookup.
+	// memoTmpl != nil = param template memo; otherwise memoPath is the
+	// exact static request path. Generation-checked on every hit.
+	memoRouter *router
+	memoRoute  *Route
+	memoTmpl   *routeTemplate
+	memoGen    uint64
+	memoMethod string
+	memoPath   string
+	headers    map[string][]string // lower-case keys
 	// common request headers kept in fields (no map store on hot path)
 	hdrHost, hdrUserAgent, hdrAccept, hdrContentType, hdrAuthorization, hdrCookie string
 	query                                                                         url.Values
@@ -819,28 +891,58 @@ func (c *ctx) wantsClose() bool {
 }
 
 func putCtx(c *ctx) {
-	if c.abandoned || c.streaming || c.ws != nil || (c.reqCtx != nil && c.reqCtx.Err() == context.DeadlineExceeded) {
+	if c.abandoned || c.streaming || c.ws != nil ||
+		(c.reqCtx != nil && c.reqCtx != context.Background() && c.reqCtx.Err() == context.DeadlineExceeded) {
 		return
 	}
-	mu := c.stateMu
-	if mu == nil {
-		mu = &sync.Mutex{}
+	if c.stateMu == nil {
+		c.stateMu = &sync.Mutex{}
 	}
-	jb := c.jsonBuf
-	jbd := c.jsonBuilder
-	*c = ctx{
-		headers:     c.headers,
-		respHeader:  c.respHeader,
-		stateMu:     mu,
-		jsonBuf:     jb[:0],
-		jsonBuilder: jbd,
-	}
+	c.jsonBuf = c.jsonBuf[:0]
+	// Targeted reset of every per-request field. This replaces
+	// *c = ctx{...}: ctx is >1KB and the whole-struct assignment pays
+	// a typed memclr (pointer-map scan + bulk write barrier) on every
+	// request, which profiled as the single hottest dispatch cost.
+	// Retained across pooling: headers/respHeader (emptied below),
+	// stateMu, jsonBuf/jsonBuilder, and the last-route memo
+	// (generation-checked, holds no request data; params are
+	// re-extracted on every hit — see router_cache.go).
+	// TestPutCtxResetsAllFields fills every field via reflection and
+	// fails if a field added later is not reset here.
+	c.app, c.session, c.tlsState, c.route = nil, nil, nil, nil
+	c.method, c.path, c.host, c.protocol = "", "", "", ""
+	c.operation, c.target, c.authority, c.remoteIP = "", "", "", ""
+	c.principal = Principal{}
+	c.ext, c.query, c.vars, c.outputs, c.locals = nil, nil, nil, nil, nil
+	c.params, c.routeName, c.rawQuery = nil, "", ""
+	c.paramBuf = [8]param{}
+	c.hdrHost, c.hdrUserAgent, c.hdrAccept = "", "", ""
+	c.hdrContentType, c.hdrAuthorization, c.hdrCookie = "", "", ""
+	c.body, c.jsonData, c.jsonOK = nil, nil, false
+	c.contentType, c.respBody, c.bodyStr = "", nil, ""
+	c.written, c.streaming, c.headOnly = false, false, false
+	c.headLen, c.hasHeadLen = 0, false
+	c.conn, c.bufReader, c.flushFn, c.bodyReader = nil, nil, nil, nil
+	c.streamStarted, c.streamEnded = false, false
+	c.flowPort, c.ws, c.h3wsR, c.h3wsW = "", nil, nil, nil
+	c.trailers, c.reqTrailers, c.nrec = nil, nil, nil
+	c.abandoned = false
 	// Keep header slices (cap) for reuse; empty values read as absent.
-	for k, vs := range c.headers {
-		c.headers[k] = vs[:0]
+	// Skip iteration for the common empty-map case (text hot path);
+	// drop maps that grew unboundedly many distinct keys.
+	if len(c.headers) > 64 {
+		c.headers = map[string][]string{}
+	} else if len(c.headers) > 0 {
+		for k, vs := range c.headers {
+			c.headers[k] = vs[:0]
+		}
 	}
-	for k, vs := range c.respHeader {
-		c.respHeader[k] = vs[:0]
+	if len(c.respHeader) > 64 {
+		c.respHeader = map[string][]string{}
+	} else if len(c.respHeader) > 0 {
+		for k, vs := range c.respHeader {
+			c.respHeader[k] = vs[:0]
+		}
 	}
 	c.reqCtx = context.Background()
 	c.status = 200
@@ -1104,6 +1206,12 @@ func (c *ctx) Body() []byte {
 	return c.body
 }
 
+// BufferedBodyLen returns the length of the already-buffered request
+// body without draining a streaming body (0 when streaming). It is
+// deliberately not part of the Ctx interface; middleware can
+// type-assert for it.
+func (c *ctx) BufferedBodyLen() int { return len(c.body) }
+
 // SetBody replaces the request body.
 func (c *ctx) SetBody(b []byte) {
 	c.body = b
@@ -1316,21 +1424,41 @@ func (c *ctx) materializeBody() {
 	}
 }
 
-// JSON sends a JSON response.
+// JSON sends a JSON response. Map, map[string]any, map[string]string
+// and scalar/slice fast shapes encode directly into the pooled ctx
+// buffer (see json_map.go for the exact escaping/order semantics,
+// which match encoding/json); everything else falls back to vayu/json
+// appended into the same buffer. Status is left untouched (set it
+// with c.Status first); Content-Type is set to application/json. On
+// an encode error nothing is written: status, content-type and any
+// previous body are preserved.
 func (c *ctx) JSON(v any) error {
-	if m, ok := v.(Map); ok {
+	switch m := v.(type) {
+	case Map:
 		if b, ok := encodeMapJSONInto(c.jsonBuf[:0], m); ok {
-			c.jsonBuf = b
-			c.contentType = "application/json"
-			c.respBody = b
-			c.bodyStr = ""
-			return nil
+			return c.sendJSONBuf(b)
+		}
+	case map[string]any:
+		if b, ok := encodeMapJSONInto(c.jsonBuf[:0], Map(m)); ok {
+			return c.sendJSONBuf(b)
+		}
+	case map[string]string:
+		return c.sendJSONBuf(encodeStringMapJSONInto(c.jsonBuf[:0], m))
+	default:
+		if b, ok := appendJSONValue(c.jsonBuf[:0], v); ok {
+			return c.sendJSONBuf(b)
 		}
 	}
-	b, err := json.Marshal(v)
+	b, err := json.MarshalAppend(c.jsonBuf[:0], v)
 	if err != nil {
+		c.jsonBuf = b[:0] // keep capacity; body/content-type untouched
 		return err
 	}
+	return c.sendJSONBuf(b)
+}
+
+func (c *ctx) sendJSONBuf(b []byte) error {
+	c.jsonBuf = b
 	c.contentType = "application/json"
 	c.respBody = b
 	c.bodyStr = ""
@@ -1340,13 +1468,14 @@ func (c *ctx) JSON(v any) error {
 // JSONMap sends a Map as JSON without interface boxing.
 func (c *ctx) JSONMap(m Map) error {
 	if b, ok := encodeMapJSONInto(c.jsonBuf[:0], m); ok {
-		c.jsonBuf = b
-		c.contentType = "application/json"
-		c.respBody = b
-		c.bodyStr = ""
-		return nil
+		return c.sendJSONBuf(b)
 	}
-	return c.JSON(m)
+	b, err := json.MarshalAppend(c.jsonBuf[:0], m)
+	if err != nil {
+		c.jsonBuf = b[:0]
+		return err
+	}
+	return c.sendJSONBuf(b)
 }
 
 // JSONString sends pre-encoded JSON (zero allocation).
@@ -1364,6 +1493,7 @@ func (c *ctx) JSONString(s string) error {
 type JSONBuilder struct {
 	c     *ctx
 	first bool
+	err   error
 }
 
 func (c *ctx) JSONBuilder() *JSONBuilder {
@@ -1373,6 +1503,7 @@ func (c *ctx) JSONBuilder() *JSONBuilder {
 	}
 	c.jsonBuilder.c = c
 	c.jsonBuilder.first = true
+	c.jsonBuilder.err = nil
 	return c.jsonBuilder
 }
 
@@ -1397,9 +1528,16 @@ func (b *JSONBuilder) Int(k string, v int64) *JSONBuilder {
 	return b
 }
 
+// Float adds a float64 field with encoding/json formatting.
+// Inf/NaN record an error that Send returns (encoding/json rejects
+// them too) instead of emitting invalid JSON.
 func (b *JSONBuilder) Float(k string, v float64) *JSONBuilder {
 	b.key(k)
-	b.c.jsonBuf = strconv.AppendFloat(b.c.jsonBuf, v, 'g', -1, 64)
+	var ok bool
+	b.c.jsonBuf, ok = appendJSONFloat(b.c.jsonBuf, v)
+	if !ok && b.err == nil {
+		b.err = errJSONUnsupportedFloat
+	}
 	return b
 }
 
@@ -1417,6 +1555,9 @@ func (b *JSONBuilder) Raw(k, rawJSON string) *JSONBuilder {
 }
 
 func (b *JSONBuilder) Send() error {
+	if b.err != nil {
+		return b.err
+	}
 	b.c.jsonBuf = append(b.c.jsonBuf, '}')
 	b.c.contentType = "application/json"
 	b.c.respBody = b.c.jsonBuf

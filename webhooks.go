@@ -36,6 +36,12 @@ type WebhookDispatcherConfig struct {
 	Timeout      time.Duration // default 5s
 	OnDelivered  func(ev WebhookEvent, status int, attempts int)
 	OnDeadLetter func(ev WebhookEvent, err error, attempts int)
+	// Egress is the Kavach policy for delivery. Nil = zero policy:
+	// private/loopback/metadata targets denied (webhook URLs are
+	// commonly user-registered). Set AllowPrivate explicitly for
+	// trusted internal receivers. Redirects are never followed, so
+	// the signed payload cannot be bounced to another origin.
+	Egress *EgressPolicy
 }
 
 // WebhookDispatcher delivers signed outbound webhooks with retries, backoff,
@@ -172,7 +178,11 @@ func (d *WebhookDispatcher) deliver(ev WebhookEvent) {
 		for k, v := range ev.Headers {
 			hdrs[k] = []string{v}
 		}
-		resp, err := SendRawHTTP(context.Background(), "POST", ev.URL, hdrs, body, d.cfg.Timeout, nil)
+		policy := EgressPolicy{MaxBytes: 1 << 20}
+		if d.cfg.Egress != nil {
+			policy = *d.cfg.Egress
+		}
+		resp, err := SendRawHTTPWithPolicy(context.Background(), policy, "POST", ev.URL, hdrs, body, d.cfg.Timeout, nil)
 		if err == nil && resp.Status >= 200 && resp.Status < 300 {
 			if d.cfg.OnDelivered != nil {
 				d.cfg.OnDelivered(ev, resp.Status, attempt)

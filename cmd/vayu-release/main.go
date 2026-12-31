@@ -2,9 +2,13 @@
 // writes SHA256SUMS and a CycloneDX SBOM, and signs the checksum file with
 // ed25519. Standard library only.
 //
-//	vayu-release -version v1.2.3 -out dist          build + checksum + SBOM (+ sign if key set)
+//	vayu-release -build -version v1.2.3 -out dist   build + checksum + SBOM + sign (key required;
+//	                                                -allow-unsigned explicitly opts out)
 //	vayu-release -genkey                            print a new key pair (hex)
 //	vayu-release -verify dist -pub <hex>            verify SHA256SUMS signature and every file hash
+//
+// Running with no action flag only prints usage and exits non-zero; it
+// never creates dist/ or starts a build.
 //
 // The signing key is read from $VAYU_RELEASE_KEY (hex ed25519 private key).
 package main
@@ -33,31 +37,91 @@ var targets = []struct{ os, arch string }{
 }
 
 func main() {
-	version := flag.String("version", "dev", "release version")
-	out := flag.String("out", "dist", "output directory")
-	genkey := flag.Bool("genkey", false, "generate an ed25519 key pair")
-	verify := flag.String("verify", "", "verify the release in this directory")
-	pub := flag.String("pub", "", "hex ed25519 public key for -verify")
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "-help" || a == "help" {
+			fs := flag.NewFlagSet("vayu-release", flag.ContinueOnError)
+			fs.SetOutput(stdout)
+			fs.Bool("build", false, "build release binaries + SHA256SUMS + SBOM (explicit action)")
+			fs.Bool("allow-unsigned", false, "allow building without VAYU_RELEASE_KEY (unsigned SHA256SUMS)")
+			fs.String("version", "dev", "release version (with -build)")
+			fs.String("out", "dist", "output directory (with -build)")
+			fs.Bool("genkey", false, "generate an ed25519 key pair")
+			fs.String("verify", "", "verify the release in this directory")
+			fs.String("pub", "", "hex ed25519 public key for -verify")
+			fmt.Fprintln(stdout, "usage: vayu-release -build [-version vX.Y.Z] [-out dist]")
+			fmt.Fprintln(stdout, "       vayu-release -genkey")
+			fmt.Fprintln(stdout, "       vayu-release -verify <dir> -pub <hex>")
+			fs.PrintDefaults()
+			return 0
+		}
+	}
+	fs := flag.NewFlagSet("vayu-release", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	build := fs.Bool("build", false, "build release binaries + SHA256SUMS + SBOM (explicit action)")
+	allowUnsigned := fs.Bool("allow-unsigned", false, "allow building without VAYU_RELEASE_KEY (unsigned SHA256SUMS)")
+	version := fs.String("version", "dev", "release version (with -build)")
+	out := fs.String("out", "dist", "output directory (with -build)")
+	genkey := fs.Bool("genkey", false, "generate an ed25519 key pair")
+	verify := fs.String("verify", "", "verify the release in this directory")
+	pub := fs.String("pub", "", "hex ed25519 public key for -verify")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "vayu-release: unexpected argument %q\n", fs.Arg(0))
+		fs.Usage()
+		return 2
+	}
+	// -version/-out explicitly given also count as asking for a build, for
+	// compatibility with the previously documented invocation. Bare
+	// vayu-release (no action at all) must not create dist/ or build.
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 	switch {
 	case *genkey:
 		p, k, _ := ed25519.GenerateKey(rand.Reader)
-		fmt.Printf("public:  %s\nprivate: %s\n", hex.EncodeToString(p), hex.EncodeToString(k))
+		fmt.Fprintf(stdout, "public:  %s\nprivate: %s\n", hex.EncodeToString(p), hex.EncodeToString(k))
+		return 0
 	case *verify != "":
 		if err := verifyDir(*verify, *pub); err != nil {
-			fmt.Fprintln(os.Stderr, "VERIFY FAILED:", err)
-			os.Exit(1)
+			fmt.Fprintln(stderr, "VERIFY FAILED:", err)
+			return 1
 		}
-		fmt.Println("ok")
+		fmt.Fprintln(stdout, "ok")
+		return 0
+	case *build || explicit["version"] || explicit["out"]:
+		if err := release(*version, *out, *allowUnsigned); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
 	default:
-		if err := release(*version, *out); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
+		fmt.Fprintln(stderr, "vayu-release: no action given; pass -build, -genkey or -verify (nothing was created)")
+		fs.Usage()
+		return 2
 	}
 }
 
-func release(version, out string) error {
+func release(version, out string, allowUnsigned bool) error {
+	// Fail before building or creating anything: an unsigned release
+	// is a deliberate opt-out (-allow-unsigned), never an accident of
+	// a missing environment variable.
+	key := os.Getenv("VAYU_RELEASE_KEY")
+	if key == "" && !allowUnsigned {
+		return fmt.Errorf("VAYU_RELEASE_KEY is not set: refusing to build an unsigned release (pass -allow-unsigned to opt out explicitly)")
+	}
+	if key != "" {
+		if raw, err := hex.DecodeString(strings.TrimSpace(key)); err != nil || len(raw) != ed25519.PrivateKeySize {
+			return fmt.Errorf("VAYU_RELEASE_KEY must be a hex ed25519 private key")
+		}
+	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return err
 	}
@@ -105,7 +169,7 @@ func release(version, out string) error {
 		}
 		fmt.Println("signed SHA256SUMS")
 	} else {
-		fmt.Println("VAYU_RELEASE_KEY not set: SHA256SUMS left unsigned")
+		fmt.Println("WARNING: -allow-unsigned given: SHA256SUMS left UNSIGNED")
 	}
 	fmt.Println("wrote", len(names), "artifacts to", out)
 	return nil
