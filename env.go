@@ -362,6 +362,7 @@ func (a *App) signalDone() {
 	if !a.closing {
 		close(a.done)
 		a.closing = true
+		a.closingFlag.Store(true)
 	}
 }
 
@@ -370,6 +371,7 @@ func (a *App) resetForReload() {
 	a.mu.Lock()
 	a.done = make(chan struct{})
 	a.closing = false
+	a.closingFlag.Store(false)
 	a.reloadRequested = false
 	a.listeners = nil
 	a.mu.Unlock()

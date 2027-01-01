@@ -324,11 +324,10 @@ func requireMiddleware(name string, spec CapSpec, opts []RequireOption) Middlewa
 			if status, reason := checkSpec(cap, spec, c, rc, now); status != 0 {
 				return denyRequire(c, rc, spec, sink, status, reason, "capability does not cover this route", cap.claims.ID)
 			}
-			if err := cap.consume(); err != nil {
+			if err := cap.consumeAt(now); err != nil {
 				return denyRequire(c, rc, spec, sink, 403, denyReason(err), "capability exhausted", cap.claims.ID)
 			}
-			c.SetExt(CapExtKey, cap)
-			c.SetExt(CapClaimsExtKey, cap.claims)
+			storeCapExt(c, cap)
 			return next(c)
 		}
 	}
@@ -601,8 +600,7 @@ func ExchangeIdentity(issuer *CapIssuer, fn func(c Ctx) (CapClaims, error), opts
 			if err != nil {
 				return fail(500, "capability mint failed")
 			}
-			c.SetExt(CapExtKey, cap)
-			c.SetExt(CapClaimsExtKey, cap.claims)
+			storeCapExt(c, cap)
 			if ec.header != "" {
 				c.Set(ec.header, cap.Token())
 			}

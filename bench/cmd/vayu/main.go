@@ -79,7 +79,14 @@ func main() {
 		Cells:                 -1,
 		DisableStartupMessage: true,
 		Reactor:               "goroutine",
-		Caps:                  vayu.NewCapConfig(vayu.WithCapIssuer(issuer)),
+		// Fairness (bench/README.md "Fairness audit"): MaxConns /
+		// MaxConnsPerIP default to unlimited (0) outside Hardened;
+		// pin the same explicit 10,000-connection ceiling as the
+		// fh/Fiber bench servers. Admission is accept-time only and
+		// the engine is already "goroutine", so no path changes.
+		MaxConns:      10_000,
+		MaxConnsPerIP: 10_000,
+		Caps:          vayu.NewCapConfig(vayu.WithCapIssuer(issuer)),
 	})
 	app.Get("/text", func(c vayu.Ctx) error {
 		return c.SendString("Hello, World!")

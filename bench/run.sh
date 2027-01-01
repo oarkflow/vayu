@@ -35,6 +35,7 @@ for n in 65536 16384 8192; do
 done
 
 failures=0
+invalid=0
 workdir=$(mktemp -d)
 server_pid=""
 cleanup() {
@@ -96,17 +97,26 @@ run_server() {
 		# byte-identical to the pre-secured bench.
 		local shape_header=""
 		if [[ "$shape" == "secured" ]]; then shape_header="$auth_header"; fi
-		echo -n "  "
 		# A shape with errors (e.g. a server dropping connections at high
 		# concurrency) is a result, not a reason to abort the whole sweep:
-		# record it, keep going, exit nonzero at the end.
+		# record it, keep going, exit nonzero at the end. Legs the load
+		# generator marks validity=INVALID (errors>0 or achieved
+		# concurrency <90% of target) are counted separately and called
+		# out in the summary: they must not enter any ranking.
+		local leg_out leg_rc=0
 		if [[ -n "$load_gomaxprocs" ]]; then
-			GOMAXPROCS="$load_gomaxprocs" "$workdir/load" -addr "${url#http://}" -shape "$shape" \
-				-duration "$duration" -concurrency "$conc" -header "$shape_header" || failures=$((failures + 1))
+			leg_out=$(GOMAXPROCS="$load_gomaxprocs" "$workdir/load" -addr "${url#http://}" -shape "$shape" \
+				-duration "$duration" -concurrency "$conc" -header "$shape_header") || leg_rc=$?
 		else
-			"$workdir/load" -addr "${url#http://}" -shape "$shape" \
-				-duration "$duration" -concurrency "$conc" -header "$shape_header" || failures=$((failures + 1))
+			leg_out=$("$workdir/load" -addr "${url#http://}" -shape "$shape" \
+				-duration "$duration" -concurrency "$conc" -header "$shape_header") || leg_rc=$?
 		fi
+		echo "  $leg_out"
+		if [[ "$leg_out" == *"validity=INVALID"* ]]; then
+			invalid=$((invalid + 1))
+			echo "  *** INVALID leg (server=$name shape=$shape concurrency=$conc): errors>0 or achieved_concurrency <90% of target — DO NOT RANK ***" >&2
+		fi
+		if ((leg_rc != 0)); then failures=$((failures + 1)); fi
 	done
 
 	kill "$server_pid" 2>/dev/null || true
@@ -121,6 +131,8 @@ echo "  server_gomaxprocs=${server_gomaxprocs:-default} load_gomaxprocs=${load_g
 echo "  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown) fd_limit=$(ulimit -n)"
 echo "  load-bound check: if load_cpu_cores approaches load_gomaxprocs (or cpus when unset),"
 echo "  the load generator is the ceiling — rps is then a floor for all servers, not a ranking."
+echo "  validity: legs with errors>0 or achieved_concurrency <90% of target are marked"
+echo "  validity=INVALID and counted in the summary — never rank an INVALID leg."
 echo
 
 IFS=',' read -ra conc_list <<<"$concurrency"
@@ -143,6 +155,10 @@ for conc in "${conc_list[@]}"; do
 	done
 done
 
+if ((invalid > 0)); then
+	echo "WARNING: $invalid INVALID leg(s) (validity=INVALID above: errors>0 or achieved_concurrency <90% of target)." >&2
+	echo "WARNING: INVALID legs ran at reduced/unequal concurrency — exclude them from any ranking or median." >&2
+fi
 if ((failures > 0)); then
 	echo "WARNING: $failures shape run(s) reported errors (see errors= above); sweep completed." >&2
 	exit 1

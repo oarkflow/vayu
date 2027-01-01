@@ -166,10 +166,7 @@ func (r *iocpReactor) serve(ic *iocpConn, c *ctx, leftover []byte, keepAlive boo
 	defer r.app.conns.Done()
 	_ = ic.conn.SetDeadline(time.Time{})
 	c.bufReader = io.MultiReader(bytes.NewReader(leftover), ic.conn)
-	c.flushFn = func(b []byte) error {
-		_, err := ic.conn.Write(b)
-		return err
-	}
+	c.flushConn = ic.conn
 	r.app.dispatch(c)
 	if c.streaming || c.ws != nil {
 		r.closeConn(ic)

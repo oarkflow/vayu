@@ -285,6 +285,8 @@ func (a *App) serveHTTP1(conn net.Conn) {
 		return
 	}
 	bw := bufio.NewWriterSize(conn, 8192)
+	var respBuf []byte // per-connection response buffer (no pool churn)
+	var reuse *ctx     // per-connection ctx (no pool churn, memo stays)
 	var deadlineSet time.Time
 	for first := true; ; first = false {
 		// While draining, a connection that was accepted just before the
@@ -305,7 +307,8 @@ func (a *App) serveHTTP1(conn net.Conn) {
 		if !first {
 			hr.expect, hr.started = true, false
 		}
-		c, keepAlive, err := a.readRequestArena(conn, br, &arena)
+		c, keepAlive, err := a.readRequestArenaReuse(conn, br, &arena, reuse)
+		reuse = nil
 		hr.expect = false
 		if err != nil {
 			var ne net.Error
@@ -328,12 +331,7 @@ func (a *App) serveHTTP1(conn net.Conn) {
 			deadlineSet = time.Now()
 		}
 		c.bufReader = br
-		c.flushFn = func(b []byte) error {
-			if _, err := bw.Write(b); err != nil {
-				return err
-			}
-			return bw.Flush()
-		}
+		c.flushBW = bw
 		a.dispatch(c)
 		if c.streaming || c.ws != nil {
 			// SSE/WS handlers already wrote to the wire.
@@ -341,14 +339,25 @@ func (a *App) serveHTTP1(conn net.Conn) {
 		}
 		keepAlive = keepAlive && !c.wantsClose()
 		keepAlive = keepAlive && !a.isClosing()
-		if err := a.writeResponse(bw, c, keepAlive); err != nil {
+		// Steady state is one read + one write syscall: the
+		// response is already assembled in respBuf, so write it
+		// straight to the conn instead of copying through bw and
+		// flushing. bw is empty here unless a streaming write
+		// buffered without flushing (flush() always flushes);
+		// keep wire order by falling back to bw then.
+		var w io.Writer = bw
+		if bw.Buffered() == 0 {
+			w = conn
+		}
+		if err := a.writeResponseBuf(w, c, keepAlive, &respBuf); err != nil {
 			return
 		}
-		if err := bw.Flush(); err != nil {
-			putCtx(c)
-			return
+		if w == io.Writer(bw) {
+			if err := bw.Flush(); err != nil {
+				return
+			}
 		}
-		putCtx(c)
+		reuse = resetCtxForReuse(c)
 		if !keepAlive {
 			return
 		}
@@ -376,6 +385,13 @@ func (a *App) readRequest(conn net.Conn, br *bufio.Reader) (*ctx, bool, error) {
 // head; it is only rewritten when the next request on the connection starts,
 // i.e. after the previous request (and its ctx) is finished.
 func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte) (*ctx, bool, error) {
+	return a.readRequestArenaReuse(conn, br, arenaBuf, nil)
+}
+
+// readRequestArenaReuse is readRequestArena with a connection-local
+// ctx to reuse (nil = pool). On error the ctx is dropped, as before:
+// the connection is closing anyway.
+func (a *App) readRequestArenaReuse(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte, reuse *ctx) (*ctx, bool, error) {
 	// Request line.
 	// bufio's ReadSlice results are only valid until the next read, and a
 	// later fill slides the buffer over earlier lines. Every head line is
@@ -439,7 +455,12 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	target := unsafeStr(line[sp1+1 : sp2])
 	version := unsafeStr(line[sp2+1:])
 
-	c := getCtx(a)
+	c := reuse
+	if c == nil {
+		c = getCtx(a)
+	} else {
+		c.app = a
+	}
 	c.method = method
 	c.protocol = "http1"
 	c.conn = conn
@@ -495,6 +516,7 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	chunked := false
 	keepAlive := version == "HTTP/1.1" && !a.cfg.DisableKeepAlive
 	headerCount := 0
+	expectContinue, expectSeen := false, false
 	for {
 		hl, err := readLineBytes(br, a.cfg.MaxHeaderBytes)
 		if err != nil {
@@ -536,16 +558,20 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 			}
 			contentLength = n
 		case "transfer-encoding":
-			if strings.Contains(strings.ToLower(val), "chunked") {
+			if containsFold(val, "chunked") {
 				chunked = true
 			}
 		case "connection":
-			lv := strings.ToLower(val)
-			if strings.Contains(lv, "close") {
+			if containsFold(val, "close") {
 				keepAlive = false
 			}
-			if strings.Contains(lv, "keep-alive") {
+			if containsFold(val, "keep-alive") {
 				keepAlive = true
+			}
+		case "expect":
+			if !expectSeen { // first Expect wins, as c.Get returned it
+				expectSeen = true
+				expectContinue = strings.EqualFold(val, "100-continue")
 			}
 		}
 	}
@@ -557,7 +583,7 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 			return nil, false, err
 		}
 	}
-	if strings.EqualFold(c.Get("Expect"), "100-continue") {
+	if expectContinue && conn != nil {
 		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\n")
 	}
 
@@ -565,7 +591,9 @@ func (a *App) readRequestArena(conn net.Conn, br *bufio.Reader, arenaBuf *[]byte
 	// Per-route streaming: dispatch after headers for routes marked
 	// .Streaming(), without the global StreamRequestBody switch.
 	streamBody := a.cfg.StreamRequestBody
-	if !streamBody {
+	if !streamBody && a.streamingRoutes.Load() {
+		// Second router match only when a .Streaming() route
+		// exists; the common app pays one atomic load.
 		if rt := a.routeFor(method, c.host, c.path); rt != nil && rt.streaming {
 			streamBody = true
 		}
@@ -746,6 +774,20 @@ var respBufPool = sync.Pool{New: func() any {
 }}
 
 func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
+	bufPtr := respBufPool.Get().(*[]byte)
+	err := a.writeResponseBuf(bw, c, keepAlive, bufPtr)
+	if cap(*bufPtr) <= 64<<10 {
+		respBufPool.Put(bufPtr)
+	}
+	return err
+}
+
+// writeResponseBuf is writeResponse with a caller-owned scratch
+// buffer (per-connection on the goroutine engine: no pool get/put
+// per request). *bufPtr is updated for reuse, or dropped to nil if
+// it grew past 64 KiB so one large response does not pin memory on
+// the connection.
+func (a *App) writeResponseBuf(bw io.Writer, c *ctx, keepAlive bool, bufPtr *[]byte) error {
 	if c.written {
 		return nil
 	}
@@ -754,10 +796,16 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 	if status == 0 {
 		status = 200
 	}
+	buf := (*bufPtr)[:0]
+	defer func() {
+		if cap(buf) <= 64<<10 {
+			*bufPtr = buf
+		} else {
+			*bufPtr = nil
+		}
+	}()
 	// Fast path: 200, keep-alive, no extra headers/trailers.
 	if status == 200 && keepAlive && len(c.respHeader) == 0 && len(c.trailers) == 0 && a.cfg.AltSvc == "" && !c.headOnly {
-		bufPtr := respBufPool.Get().(*[]byte)
-		buf := (*bufPtr)[:0]
 		buf = append(buf, "HTTP/1.1 200 OK\r\n"...)
 		if a.cfg.ServerHeader != "-" {
 			buf = append(buf, "Server: "...)
@@ -784,20 +832,8 @@ func (a *App) writeResponse(bw io.Writer, c *ctx, keepAlive bool) error {
 		buf = append(buf, "\r\n\r\n"...)
 		buf = c.appendRespBody(buf)
 		_, err := bw.Write(buf)
-		if cap(buf) <= 64<<10 {
-			*bufPtr = buf
-			respBufPool.Put(bufPtr)
-		}
 		return err
 	}
-	bufPtr := respBufPool.Get().(*[]byte)
-	buf := (*bufPtr)[:0]
-	defer func() {
-		if cap(buf) <= 64<<10 {
-			*bufPtr = buf
-			respBufPool.Put(bufPtr)
-		}
-	}()
 	buf = append(buf, "HTTP/1.1 "...)
 	buf = strconv.AppendInt(buf, int64(status), 10)
 	buf = append(buf, ' ')
@@ -946,6 +982,7 @@ var commonHeaderKeys = map[string]string{
 	"x-request-id": "x-request-id", "X-Request-Id": "x-request-id",
 	"if-none-match": "if-none-match", "If-None-Match": "if-none-match",
 	"if-modified-since": "if-modified-since", "If-Modified-Since": "if-modified-since",
+	"expect": "expect", "Expect": "expect",
 }
 
 func internHeaderKey(k string) string {
@@ -1025,6 +1062,8 @@ func internHeaderKeyBytes(b []byte) string {
 		return "if-none-match"
 	case "if-modified-since", "If-Modified-Since":
 		return "if-modified-since"
+	case "expect", "Expect":
+		return "expect"
 	}
 	// string(b) in map lookup does not allocate.
 	if v, ok := commonHeaderKeys[string(b)]; ok {

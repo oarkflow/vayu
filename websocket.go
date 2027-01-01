@@ -289,7 +289,7 @@ func (c *ctx) StartSSE() error {
 			}
 		}
 		b.WriteString("Transfer-Encoding: chunked\r\n\r\n")
-		if err := c.flushFn([]byte(b.String())); err != nil {
+		if err := c.flush([]byte(b.String())); err != nil {
 			return err
 		}
 	}
@@ -304,9 +304,9 @@ func (c *ctx) sseWrite(payload string) error {
 	}
 	if c.conn != nil {
 		chunk := fmt.Sprintf("%x\r\n%s\r\n", len(payload), payload)
-		return c.flushFn([]byte(chunk))
+		return c.flush([]byte(chunk))
 	}
-	return c.flushFn([]byte(payload))
+	return c.flush([]byte(payload))
 }
 
 // SSEvent sends one SSE event. data may be string, []byte, or JSON-marshalable.

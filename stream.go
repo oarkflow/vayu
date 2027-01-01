@@ -17,7 +17,7 @@ import (
 // Content-Length), never buffering whole upload. Body() lazily
 // materializes if called.
 // Write: c.ResponseWriter() / c.WriteStream() / c.Stream() emit
-// chunked HTTP/1.1 (DATA frames on H2/H3 via flushFn) incrementally
+// chunked HTTP/1.1 (DATA frames on H2/H3 via flush) incrementally
 // with backpressure from the socket; nothing buffered whole.
 
 type bodyStreamReader struct {
@@ -140,7 +140,7 @@ func (c *ctx) WriteStream(p []byte) error {
 	if c.streamEnded {
 		return errors.New("vayu: WriteStream after EndStream")
 	}
-	if c.flushFn == nil {
+	if !c.hasFlush() {
 		c.respBody = append(c.respBody, p...)
 		return nil
 	}
@@ -167,7 +167,7 @@ func (c *ctx) WriteStream(p []byte) error {
 				}
 			}
 			b.WriteString("Transfer-Encoding: chunked\r\n\r\n")
-			if err := c.flushFn([]byte(b.String())); err != nil {
+			if err := c.flush([]byte(b.String())); err != nil {
 				return err
 			}
 		}
@@ -181,9 +181,9 @@ func (c *ctx) WriteStream(p []byte) error {
 		chunk = append(chunk, '\r', '\n')
 		chunk = append(chunk, p...)
 		chunk = append(chunk, '\r', '\n')
-		return c.flushFn(chunk)
+		return c.flush(chunk)
 	}
-	return c.flushFn(p)
+	return c.flush(p)
 }
 
 // EndStream terminates chunked response.
@@ -192,8 +192,8 @@ func (c *ctx) EndStream() error {
 		return nil // idempotent: a second 0-chunk corrupts keep-alive
 	}
 	c.streamEnded = true
-	if c.streamStarted && (c.protocol == "http1" || c.protocol == "") && c.flushFn != nil {
-		return c.flushFn([]byte("0\r\n\r\n"))
+	if c.streamStarted && (c.protocol == "http1" || c.protocol == "") && c.hasFlush() {
+		return c.flush([]byte("0\r\n\r\n"))
 	}
 	return nil
 }

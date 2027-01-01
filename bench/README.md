@@ -47,13 +47,24 @@ machine-parseable and carries its own `concurrency=`:
 
 ```
 server=vayu concurrency=200
-  shape=secured concurrency=200 achieved_concurrency=200 requests=… errors=0 dial_errors=0 io_errors=0 status_errors=0 rps=… p50=… p95=… p99=… load_cpu_s=… load_cpu_cores=… load_gomaxprocs=…
+  shape=secured concurrency=200 achieved_concurrency=200 requests=… errors=0 dial_errors=0 io_errors=0 status_errors=0 rps=… p50=… p95=… p99=… load_cpu_s=… load_cpu_cores=… load_gomaxprocs=… validity=VALID
 ```
 
 A shape that reports errors (e.g. a server dropping connections at high
 concurrency) does not abort the sweep; the script finishes all levels,
 prints a warning, and exits nonzero. `dial_errors` / `io_errors` /
 `status_errors` break the error count down.
+
+**Validity:** a leg with `errors > 0` or `achieved_concurrency` below
+90% of the target `concurrency` is marked `validity=INVALID` on its
+result line, flagged with a `*** INVALID leg … DO NOT RANK ***` line,
+counted in the end-of-sweep summary warning, and makes the sweep exit
+nonzero. INVALID legs ran at reduced or unequal concurrency (or with
+dropped/reset connections) — exclude them from rankings and medians.
+Note `achieved_concurrency` alone does not catch post-connect drops:
+workers dial before the clock starts, so a server that accepts then
+drops connections still peaks at full concurrency; the `errors > 0`
+half of the rule is what catches that case.
 
 ### Why sweep concurrency
 
@@ -117,14 +128,83 @@ concurrency, raise it in your shell first (`ulimit -n 8192`) or the
 high levels will fail with dial/io errors that say nothing about the
 servers.
 
-Observed on the shared Linux VM (4 vCPU, other work running): fh
-v0.0.39 with default config dropped exactly 100 of 200 keep-alive
-connections on every shape (`io_errors=100`, EOF/reset — it appears
-to serve ~100 concurrent connections and drop the rest)
-while Vayu and Fiber held all 200 with `errors=0`. fh defaults were
-left untouched — that is competitor behaviour to report, not tune
-away. Re-check on the Mac; if it reproduces there it is a real
-high-concurrency result, if not it was VM co-tenancy.
+That fh drop reproduced on Sujit's Mac (c200: `io_errors=100` every
+shape; c500: `io_errors=400` every shape) and is now root-caused and
+fixed in the bench config — see "Fairness audit" below. Pre-fix fh
+legs above 100 concurrency ran at ~100 achieved concurrency and are
+INVALID for ranking; a rerun with the fixed config is required for
+valid c200/c500 numbers.
+
+## Fairness audit
+
+Audited 2026-12-31 after Sujit's Mac sweep showed fh dropping exactly
+100 of 200 (and 400 of 500) keep-alive connections per shape while
+Vayu/Fiber held theirs — a bench-config fairness defect, not a server
+result. What each side now runs, and the asymmetries that remain:
+
+### Connection limits (equalized)
+
+All bench load originates from 127.0.0.1, so per-IP caps bind exactly
+like global caps. Every bench server now has an explicit
+10,000-connection ceiling, far above the 500-conn sweep top:
+
+| | Config in bench | Default if unset | Source |
+|---|---|---|---|
+| Vayu | `MaxConns: 10_000`, `MaxConnsPerIP: 10_000` | both unlimited (`0`) outside `Hardened` (100,000 global under Hardened) | `conn_limits.go`, `vayu.go` Config |
+| fh v0.0.39 | `fh.WithMaxConnections(10_000)`, `fh.WithMaxConnectionsPerIP(10_000)` | global 10,000, **per-IP 100** | fh `app.go` `defaultConfig`; `compliance.go` `applyComplianceDefaults` |
+| Fiber v3.8.0 | `fiber.Config{Concurrency: 10_000}` | 256×1024 | Fiber `app.go` `DefaultConcurrency`; fasthttp v1.83.0 `server.go` `DefaultConcurrency` |
+
+The fh trap: `fh.New()` defaults `Mode` to `ModeProduction`, and
+`applyComplianceDefaults` then sets `MaxConnectionsPerIP = 100` when
+unset (the field comment only mentions `SecureByDefault`, which also
+caps it at 100). With all load from one loopback IP, fh silently
+served ~100 concurrent connections and dropped the rest
+(`io_errors=100` at c200, p50 1.17ms vs Vayu/Fiber 2.35ms — half the
+concurrency, half the queueing). An explicit positive
+`WithMaxConnectionsPerIP` overrides the default. Vayu's admission
+check is accept-time only and its bench engine is already
+`Reactor: "goroutine"` with `Cells: -1` (SO_REUSEPORT acceptors =
+NumCPU), so pinning its caps changes no request path. Fiber has no
+per-IP cap in this config; `Concurrency` is its global ceiling.
+
+### Handler payload types (identical bodies, idiomatic types)
+
+Handlers/payloads are unchanged by the fairness fix. Response bodies
+are byte-identical; the Go value handed to each framework's JSON
+encoder is each framework's idiomatic type, which is itself part of
+what is being measured — do not read these as identical encoder work:
+
+| Shape | Vayu | fh | Fiber |
+|---|---|---|---|
+| text | `SendString` | `SendString` | `SendString` |
+| json, param | `vayu.Map` (`map[string]any`, dedicated Map encoder) | `map[string]string` | `map[string]string` |
+| query (not in default shapes) | `vayu.Map` | `map[string]string` | `fiber.Map` (`map[string]any`) |
+| echo | bind struct, reply `vayu.Map` | `BodyParser` struct, reply `map[string]any` | `Bind().JSON` struct, reply `fiber.Map` |
+| secured | `vayu.Map{"secured": true}` | `map[string]bool` | `map[string]bool` |
+| json/large (not in default shapes) | nested `vayu.Map` | nested `map[string]any` | nested `fiber.Map` |
+
+### Auth asymmetry (secured shape)
+
+Not equal work, by design — see "Secured shape" below. Vayu verifies
+an attenuated, bound, expiring, revocable Kavach cap (~221-byte
+header, reusable within expiry in this bench, not single-use);
+fh/Fiber constant-time-compare a static ambient bearer token
+(58-byte header, no expiry/scope/revocation). Rank secured only as
+own-plain overhead or as cost of the stronger guarantee.
+
+### GOMAXPROCS, keep-alive, transport
+
+- `SERVER_GOMAXPROCS` / `LOAD_GOMAXPROCS` unset → Go default
+  (= NumCPU) for every server and the load generator alike; set →
+  the same value for all three servers, printed in the environment
+  header, with `load_gomaxprocs=` on every result line. Partitioning
+  (e.g. 5/5 on a 10-core Mac) is the recommended co-located setup.
+- Keep-alive: raw HTTP/1.1, one connection per worker, no
+  `Connection: close`, all workers dialed before the measured clock,
+  0.7s warmup on fresh connections per shape. No TLS, loopback only.
+- Server order rotates per round; each server restarts per round.
+- Versions: fh `v0.0.39`, Fiber `v3.8.0` on fasthttp `v1.83.0`,
+  Vayu local checkout; Go version printed in the environment header.
 
 ## Secured shape — read the asymmetry before quoting
 
@@ -175,7 +255,7 @@ The benchmark pins:
 
 - Vayu: local checkout
 - FH: `github.com/oarkflow/fh v0.0.39`
-- GoFiber: `github.com/gofiber/fiber/v3 v3.8.0`
+- GoFiber: `github.com/gofiber/fiber/v3 v3.8.0` (fasthttp `v1.83.0`)
 
 For meaningful comparisons, run on dedicated hardware, report CPU, Go
 version, GOMAXPROCS split, kernel, concurrency level, and all rounds.

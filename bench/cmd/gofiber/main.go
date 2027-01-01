@@ -57,6 +57,11 @@ func main() {
 
 	app := fiber.New(fiber.Config{
 		AppName: "gofiber-v3",
+		// Fairness (bench/README.md "Fairness audit"): Fiber/fasthttp
+		// default Concurrency is 256*1024, already far above the sweep;
+		// pin the same explicit 10,000-connection ceiling as the
+		// Vayu/fh bench servers so the cap is equal and visible.
+		Concurrency: 10_000,
 	})
 	app.Get("/text", func(c fiber.Ctx) error {
 		return c.SendString("Hello, World!")

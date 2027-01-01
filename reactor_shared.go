@@ -195,15 +195,14 @@ func (a *App) parseBuffered(conn net.Conn, buf []byte) (c *ctx, consumed int, ke
 			}
 			contentLength = n
 		case "transfer-encoding":
-			if strings.Contains(strings.ToLower(val), "chunked") {
+			if containsFold(val, "chunked") {
 				chunked = true
 			}
 		case "connection":
-			lv := strings.ToLower(val)
-			if strings.Contains(lv, "close") {
+			if containsFold(val, "close") {
 				keepAlive = false
 			}
-			if strings.Contains(lv, "keep-alive") {
+			if containsFold(val, "keep-alive") {
 				keepAlive = true
 			}
 		}
@@ -294,4 +293,36 @@ func decodeChunkedBytes(buf []byte, max int64) (body []byte, trailers map[string
 		body = append(body, buf[pos:pos+int(size)]...)
 		pos += int(size) + 2
 	}
+}
+
+// containsFold reports whether s contains the lower-case ASCII token
+// sub, case-insensitively, without allocating a lower-cased copy of
+// s (strings.ToLower on every Connection/Transfer-Encoding header).
+// Non-ASCII input falls back to the exact strings.ToLower semantics.
+func containsFold(s, sub string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return strings.Contains(strings.ToLower(s), sub)
+		}
+	}
+	if len(sub) == 0 {
+		return true
+	}
+	for i := 0; i+len(sub) <= len(s); i++ {
+		match := true
+		for j := 0; j < len(sub); j++ {
+			c := s[i+j]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != sub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }

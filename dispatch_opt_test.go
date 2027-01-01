@@ -397,7 +397,7 @@ func TestPutCtxResetsAllFields(t *testing.T) {
 	c := newCtx(app)
 	kept := map[string]bool{
 		"headers": true, "respHeader": true, "stateMu": true,
-		"jsonBuf": true, "jsonBuilder": true,
+		"jsonBuf": true, "jsonBuilder": true, "capBox": true, // retained, contents cleared
 		"memoRouter": true, "memoRoute": true, "memoTmpl": true,
 		"memoGen": true, "memoMethod": true, "memoPath": true,
 		"reqCtx": true, "status": true, // reset to Background / 200

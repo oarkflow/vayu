@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -184,9 +185,16 @@ type CapIssuer struct {
 
 	hmacKey  []byte            // current minting key (hmac mode)
 	hmacKeys map[string][]byte // keyID -> key, incl. previous (verify)
-	edPriv   ed25519.PrivateKey
-	edPub    ed25519.PublicKey            // current pub (verify fast path)
-	edPubs   map[string]ed25519.PublicKey // keyID -> pub, incl. previous
+	// Precomputed HMAC ipad/opad SHA-256 midstates for the current
+	// key (hmacPads) and each previous key (hmacKeyPads). Key-
+	// equivalent material: process-local only, never persisted or
+	// logged. Root verify/mint clones a midstate instead of
+	// re-compressing both pad blocks per request.
+	hmacPads    hmacPadState
+	hmacKeyPads map[string]hmacPadState
+	edPriv      ed25519.PrivateKey
+	edPub       ed25519.PublicKey            // current pub (verify fast path)
+	edPubs      map[string]ed25519.PublicKey // keyID -> pub, incl. previous
 
 	sink         SecurityEventSink
 	sinkRequired bool
@@ -370,6 +378,11 @@ func NewHMACCapIssuer(key []byte, opts ...CapIssuerOption) (*CapIssuer, error) {
 		iss.hmacKeys = map[string][]byte{}
 	}
 	iss.hmacKeys[iss.keyID] = iss.hmacKey
+	iss.hmacPads = newHMACPadState(iss.hmacKey)
+	iss.hmacKeyPads = make(map[string]hmacPadState, len(iss.hmacKeys))
+	for id, k := range iss.hmacKeys {
+		iss.hmacKeyPads[id] = newHMACPadState(k)
+	}
 	return iss, nil
 }
 
@@ -567,6 +580,20 @@ func validCapBytes(b []byte) bool {
 	if len(b) > defaultCapStringBytes {
 		return false
 	}
+	// SWAR scan: 8 bytes per step. hasless(w,0x20) detects a byte
+	// below 0x20; haszero(w^0x7f..) detects DEL. Pinned against
+	// validCapString by TestCapValidBytesMatchesString.
+	for len(b) >= 8 {
+		w := binary.LittleEndian.Uint64(b)
+		if (w-0x2020202020202020)&^w&0x8080808080808080 != 0 {
+			return false
+		}
+		x := w ^ 0x7f7f7f7f7f7f7f7f
+		if (x-0x0101010101010101)&^x&0x8080808080808080 != 0 {
+			return false
+		}
+		b = b[8:]
+	}
 	for _, c := range b {
 		if c < 0x20 || c == 0x7f {
 			return false
@@ -596,6 +623,30 @@ func validActionPattern(s string) bool {
 	if !validCapString(s) {
 		return false
 	}
+	if s == "" || s == "*" {
+		return true
+	}
+	if strings.HasSuffix(s, ":*") {
+		return !strings.Contains(s[:len(s)-2], "*") && len(s) > 2
+	}
+	return !strings.Contains(s, "*")
+}
+
+// Wire variants of the pattern checks: the token parser already
+// enforced validCapString-equivalent byte rules, so only the
+// pattern shape remains. Keep shape rules identical to the
+// non-wire versions.
+func validResourcePatternWire(s string) bool {
+	if s == "" || s == "*" {
+		return true
+	}
+	if strings.HasSuffix(s, "/*") {
+		return !strings.Contains(s[:len(s)-2], "*") && len(s) > 2
+	}
+	return !strings.Contains(s, "*")
+}
+
+func validActionPatternWire(s string) bool {
 	if s == "" || s == "*" {
 		return true
 	}
@@ -672,6 +723,9 @@ func sourcePinMatches(pin, remoteIP string) bool {
 // actionSubset reports whether child authority is within parent.
 // Parent "" or "*" is unrestricted. Child must be non-empty.
 func actionSubset(child, parent string) bool {
+	if child == parent && child != "" {
+		return true
+	}
 	if parent == "" || parent == "*" {
 		return child != ""
 	}
@@ -689,6 +743,9 @@ func actionSubset(child, parent string) bool {
 // "*" is unrestricted; parent "a/*" covers "a/..." exacts and narrower
 // prefixes. Child must be non-empty.
 func resourceSubset(child, parent string) bool {
+	if child == parent && child != "" {
+		return true
+	}
 	if parent == "" || parent == "*" {
 		return child != ""
 	}
@@ -950,11 +1007,16 @@ func (cap Cap) Consume(action, resource, tenant string, amount, bytes int64) err
 }
 
 func (cap Cap) consume() error {
+	return cap.consumeAt(cap.now())
+}
+
+// consumeAt is consume against a caller-supplied now (Require reads
+// the clock once for verify+spec+consume).
+func (cap Cap) consumeAt(now time.Time) error {
 	cl := cap.claims
 	if cl.MaxUses == 0 && cl.RatePerMin == 0 {
 		return nil
 	}
-	now := cap.now()
 	if cap.uses != nil {
 		return consumeCounter(cap.uses, cl, now)
 	}

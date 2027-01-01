@@ -745,7 +745,7 @@ func (c *ctx) CheckETag() bool {
 // fall back to buffered seek).
 func (c *ctx) Stream(contentType string, r io.Reader) error {
 	c.contentType = contentType
-	if c.Get("Range") == "" && c.flushFn != nil {
+	if c.Get("Range") == "" && c.hasFlush() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := r.Read(buf)

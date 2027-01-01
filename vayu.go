@@ -4,6 +4,7 @@
 package vayu
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/oarkflow/vayu/json"
 )
@@ -42,7 +44,7 @@ const (
 
 // Version is the Vayu release version (single source of truth:
 // SBOM, MCP manifest, CLI and banner all read it).
-const Version = "7.3.2"
+const Version = "7.3.4"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
@@ -73,6 +75,7 @@ type Config struct {
 	MaxConns                    int           // max concurrent TCP connections (0 = unlimited, 100000 under Hardened)
 	MaxConnsPerIP               int           // max concurrent connections per source IP (0 = unlimited; set behind no proxy)
 	MaxInFlight                 int64         // max concurrent in-flight requests (0 = unlimited)
+	InFlightShards              int           // in-flight counter shards (0 = 32, rounded up to a power of two, max 256; 1 = single counter)
 	MaxGoroutines               int           // max goroutines before 503 load shedding (0 = unlimited)
 	MaxHeapBytes                uint64        // max HeapAlloc bytes before 503 load shedding (0 = unlimited)
 	ResourceCheckInterval       time.Duration // sampling window for goroutines/heap (default 250ms)
@@ -290,7 +293,10 @@ type App struct {
 	broker             atomic.Pointer[brokerHolder]
 	tcpGuard           atomic.Pointer[tcpGuardHolder]
 	customEditorUI     Handler
-	inFlightReqs       atomic.Int64
+	inFlightReqs       *inFlightCounter
+	closingFlag        atomic.Bool // lock-free mirror of closing (hot path: isClosing)
+	streamingRoutes    atomic.Bool // any route marked .Streaming() (hot-path gate)
+	promotionRoutes    atomic.Bool // any route marked .Streaming()/.Blocking()
 	lastResSample      atomic.Pointer[resourceSample]
 	resSampleMu        sync.Mutex
 	metricsReg         *Metrics
@@ -358,15 +364,16 @@ func New(cfg ...Config) *App {
 	}
 	c.defaults()
 	a := &App{
-		cfg:       c,
-		router:    newRouter(c.StrictRouting),
-		methods:   newMethodRegistry(),
-		templates: newPageEngine(),
-		active:    map[net.Conn]bool{},
-		done:      make(chan struct{}),
-		flows:     map[string]*Flow{},
-		workflows: map[string]*WorkflowDef{},
-		nodes:     map[string]Handler{},
+		cfg:          c,
+		inFlightReqs: newInFlightCounter(c.InFlightShards),
+		router:       newRouter(c.StrictRouting),
+		methods:      newMethodRegistry(),
+		templates:    newPageEngine(),
+		active:       map[net.Conn]bool{},
+		done:         make(chan struct{}),
+		flows:        map[string]*Flow{},
+		workflows:    map[string]*WorkflowDef{},
+		nodes:        map[string]Handler{},
 	}
 	if c.Authorizer != nil {
 		a.SetAuthorizer(c.Authorizer)
@@ -461,7 +468,10 @@ type resourceSample struct {
 
 func (a *App) checkResourceLimits() error {
 	if a.cfg.MaxInFlight > 0 {
-		if a.inFlightReqs.Load() >= a.cfg.MaxInFlight {
+		// dispatch counts the request before this check, so the
+		// limit is exceeded only above MaxInFlight (admission is
+		// exact under concurrency, not check-then-add).
+		if a.inFlightReqs.Load() > a.cfg.MaxInFlight {
 			return Err(503, "server busy: max in-flight requests reached")
 		}
 	}
@@ -505,15 +515,16 @@ func (a *App) checkResourceLimits() error {
 // dispatch routes a context and runs the handler chain. It is the single
 // entry point shared by HTTP/1.1, HTTP/2, and tests.
 func (a *App) dispatch(c *ctx) {
+	shard := a.inFlightReqs.addFor(c, 1)
 	if a.cfg.MaxInFlight > 0 || a.cfg.MaxGoroutines > 0 || a.cfg.MaxHeapBytes > 0 {
 		if err := a.checkResourceLimits(); err != nil {
+			a.inFlightReqs.addShard(shard, -1)
 			c.Set("Retry-After", "1")
 			a.fail(c, err)
 			return
 		}
 	}
-	a.inFlightReqs.Add(1)
-	defer a.inFlightReqs.Add(-1)
+	defer a.inFlightReqs.addShard(shard, -1)
 	a.applySecureDefaults(c)
 	if !a.hostAllowed(c.host) {
 		if err := a.runGlobal(c, func(c Ctx) error { return Err(403, "host not allowed") }); err != nil {
@@ -714,6 +725,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	a.closing = true
+	a.closingFlag.Store(true)
 	close(a.done)
 	lns := append([]net.Listener(nil), a.listeners...)
 	a.mu.Unlock()
@@ -780,10 +792,91 @@ forceClose:
 	}
 }
 
-func (a *App) isClosing() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.closing
+// isClosing is on the per-request hot path (twice per keep-alive
+// request), so it reads the atomic mirror instead of taking a.mu,
+// which contended with admitConn/forgetConn at high concurrency.
+// Every write to a.closing under a.mu mirrors into closingFlag.
+func (a *App) isClosing() bool { return a.closingFlag.Load() }
+
+// inFlightCounter is a sharded in-flight request counter. A single
+// atomic Add(1)/Add(-1) per request puts every core on one cache
+// line at high concurrency; sharding by ctx pointer spreads the
+// RMWs while Load() still returns the exact total (sum of shards),
+// so MaxInFlight enforcement, metrics, InFlight() and shutdown
+// drain observe the same values as the single counter. A Load()
+// racing dispatch can miss a request that increments its shard
+// after that shard was read — the same race the single atomic had
+// with a request starting after the load.
+type inFlightCounter struct {
+	shards []inFlightShard
+	mask   uintptr
+}
+
+type inFlightShard struct {
+	n atomic.Int64
+	_ [56]byte // one shard per cache line
+}
+
+func newInFlightCounter(n int) *inFlightCounter {
+	if n <= 0 {
+		n = 32
+	}
+	if n > 256 {
+		n = 256
+	}
+	pow := 1
+	for pow < n {
+		pow <<= 1
+	}
+	return &inFlightCounter{shards: make([]inFlightShard, pow), mask: uintptr(pow - 1)}
+}
+
+// addFor adds delta on the shard hashed from c and returns the shard
+// index; the matching decrement must use addShard with that index so
+// a request always nets to zero on one shard.
+func (c *inFlightCounter) addFor(ctx *ctx, delta int64) int {
+	if c == nil {
+		return -1
+	}
+	x := uintptr(unsafe.Pointer(ctx)) >> 4
+	x ^= x >> 33
+	x *= 0x9e3779b97f4a7c15
+	x ^= x >> 29
+	shard := int(x & c.mask)
+	c.shards[shard].n.Add(delta)
+	return shard
+}
+
+func (c *inFlightCounter) addShard(shard int, delta int64) {
+	if c == nil || shard < 0 {
+		return
+	}
+	c.shards[shard].n.Add(delta)
+}
+
+// Load returns the exact total across shards.
+func (c *inFlightCounter) Load() int64 {
+	if c == nil {
+		return 0
+	}
+	var total int64
+	for i := range c.shards {
+		total += c.shards[i].n.Load()
+	}
+	return total
+}
+
+// Store sets the total to v (shard 0) and zeroes the rest. It is not
+// safe against concurrent dispatch; it exists for tests and for
+// seeding a known count before serving.
+func (c *inFlightCounter) Store(v int64) {
+	if c == nil {
+		return
+	}
+	for i := range c.shards {
+		c.shards[i].n.Store(0)
+	}
+	c.shards[0].n.Store(v)
 }
 
 // ---------------- Ctx ----------------
@@ -804,6 +897,10 @@ type ctx struct {
 	target    string // canonical target override (e.g. MQTT topic)
 	principal Principal
 	ext       map[string]any
+	// capBox is the typed Kavach cap/claims slot (exchange.go):
+	// retained across pooling like jsonBuf, contents cleared in
+	// putCtx, so Require pays no ext-map alloc or interface boxing.
+	capBox    *capExtBox
 	authority string // CONNECT target
 	remoteIP  string
 	tlsState  *tls.ConnectionState
@@ -845,8 +942,18 @@ type ctx struct {
 	hasHeadLen  bool
 
 	// transport hooks
-	conn          net.Conn
-	bufReader     io.Reader // buffered reader over conn (H1)
+	conn      net.Conn
+	bufReader io.Reader // buffered reader over conn (H1)
+	// Flush target for streaming writes, exactly one set by the
+	// transport: flushBW (goroutine H1: write+flush), flushConn
+	// (kqueue/IOCP/io_uring: direct conn write), flushFDSet+flushFD
+	// (epoll: fd write), or flushFn (custom transports). Fields
+	// instead of a per-request closure capturing the writer, which
+	// allocated on every keep-alive request.
+	flushBW       *bufio.Writer
+	flushConn     net.Conn
+	flushFD       int
+	flushFDSet    bool
 	flushFn       func([]byte) error
 	bodyReader    io.Reader
 	streamStarted bool
@@ -891,9 +998,28 @@ func (c *ctx) wantsClose() bool {
 }
 
 func putCtx(c *ctx) {
+	if resetCtx(c) {
+		ctxPool.Put(c)
+	}
+}
+
+// resetCtxForReuse resets c for the next request on the same
+// connection and returns it, or nil when c must not be reused
+// (streaming/WS/abandoned: same gate as pooling). Connection-local
+// reuse skips sync.Pool get/put churn at high concurrency and keeps
+// the last-route memo on the connection that earned it.
+func resetCtxForReuse(c *ctx) *ctx {
+	if resetCtx(c) {
+		return c
+	}
+	return nil
+}
+
+// resetCtx clears every per-request field; false = do not reuse.
+func resetCtx(c *ctx) bool {
 	if c.abandoned || c.streaming || c.ws != nil ||
 		(c.reqCtx != nil && c.reqCtx != context.Background() && c.reqCtx.Err() == context.DeadlineExceeded) {
-		return
+		return false
 	}
 	if c.stateMu == nil {
 		c.stateMu = &sync.Mutex{}
@@ -914,6 +1040,9 @@ func putCtx(c *ctx) {
 	c.operation, c.target, c.authority, c.remoteIP = "", "", "", ""
 	c.principal = Principal{}
 	c.ext, c.query, c.vars, c.outputs, c.locals = nil, nil, nil, nil, nil
+	if c.capBox != nil {
+		*c.capBox = capExtBox{}
+	}
 	c.params, c.routeName, c.rawQuery = nil, "", ""
 	c.paramBuf = [8]param{}
 	c.hdrHost, c.hdrUserAgent, c.hdrAccept = "", "", ""
@@ -923,6 +1052,7 @@ func putCtx(c *ctx) {
 	c.written, c.streaming, c.headOnly = false, false, false
 	c.headLen, c.hasHeadLen = 0, false
 	c.conn, c.bufReader, c.flushFn, c.bodyReader = nil, nil, nil, nil
+	c.flushBW, c.flushConn, c.flushFD, c.flushFDSet = nil, nil, 0, false
 	c.streamStarted, c.streamEnded = false, false
 	c.flowPort, c.ws, c.h3wsR, c.h3wsW = "", nil, nil, nil
 	c.trailers, c.reqTrailers, c.nrec = nil, nil, nil
@@ -946,7 +1076,44 @@ func putCtx(c *ctx) {
 	}
 	c.reqCtx = context.Background()
 	c.status = 200
-	ctxPool.Put(c)
+	return true
+}
+
+// hasFlush reports whether the transport gave this ctx a streaming
+// write target.
+func (c *ctx) hasFlush() bool {
+	return c.flushFn != nil || c.flushBW != nil || c.flushConn != nil || c.flushFDSet
+}
+
+// flush writes b to the transport flush target, flushing buffered
+// writers. It replaces the per-request flushFn closure.
+func (c *ctx) flush(b []byte) error {
+	switch {
+	case c.flushFn != nil:
+		return c.flushFn(b)
+	case c.flushBW != nil:
+		if _, err := c.flushBW.Write(b); err != nil {
+			return err
+		}
+		return c.flushBW.Flush()
+	case c.flushConn != nil:
+		for len(b) > 0 {
+			n, err := c.flushConn.Write(b)
+			if n > 0 {
+				b = b[n:]
+			}
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return io.ErrShortWrite
+			}
+		}
+		return nil
+	case c.flushFDSet:
+		return writeFlushFD(c.flushFD, b)
+	}
+	return Err(501, "streaming not supported on this transport")
 }
 
 func newCtx(app *App) *ctx {
@@ -991,7 +1158,12 @@ func (c *ctx) RouteName() string { return c.routeName }
 // (streaming/websocket hooks are dropped).
 func (c *ctx) Clone() Ctx {
 	cp := *c
+	if c.capBox != nil {
+		box := *c.capBox
+		cp.capBox = &box
+	}
 	cp.conn, cp.flushFn, cp.ws = nil, nil, nil
+	cp.flushBW, cp.flushConn, cp.flushFD, cp.flushFDSet = nil, nil, 0, false
 	cp.streaming, cp.written = false, true
 	return &cp
 }
@@ -1005,6 +1177,7 @@ func (c *ctx) cloneForTimeout() *ctx {
 	cp.abandoned = false
 	cp.stateMu = &sync.Mutex{}
 	cp.conn, cp.bufReader, cp.flushFn, cp.ws = nil, nil, nil, nil
+	cp.flushBW, cp.flushConn, cp.flushFD, cp.flushFDSet = nil, nil, 0, false
 	cp.params = append([]param(nil), c.params...)
 	cp.body = append([]byte(nil), c.body...)
 	cp.respBody = append([]byte(nil), c.respBody...)
@@ -1153,6 +1326,10 @@ func (c *ctx) Get(key string) string {
 	case "Cookie", "cookie":
 		if c.hdrCookie != "" {
 			return c.hdrCookie
+		}
+	case "Expect":
+		if vs := c.headers["expect"]; len(vs) > 0 {
+			return vs[0]
 		}
 	}
 	if vs := c.headers[strings.ToLower(key)]; len(vs) > 0 {

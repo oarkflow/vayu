@@ -129,7 +129,7 @@ func (c *quicConnState) tryEarlyDispatch(st *h3Stream) bool {
 	}
 	isWT := method == "CONNECT" && protocol == "webtransport"
 	streaming := c.app.cfg.StreamRequestBody
-	if !streaming && !isWT {
+	if !streaming && !isWT && c.app.streamingRoutes.Load() {
 		if rt := c.app.routeFor(method, h3Header(headers, ":authority"), path); rt != nil && rt.streaming {
 			streaming = true
 		}

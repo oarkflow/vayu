@@ -196,10 +196,7 @@ func (r *kqueueReactor) serve(kc *kqueueConn, c *ctx, leftover []byte, keepAlive
 	_ = syscall.SetNonblock(kc.fd, false)
 	_ = kc.conn.SetDeadline(time.Time{})
 	c.bufReader = io.MultiReader(bytes.NewReader(leftover), kc.conn)
-	c.flushFn = func(b []byte) error {
-		_, err := kc.conn.Write(b)
-		return err
-	}
+	c.flushConn = kc.conn
 	r.app.dispatch(c)
 	if c.streaming || c.ws != nil {
 		r.closeConn(kc)

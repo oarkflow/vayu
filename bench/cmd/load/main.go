@@ -10,6 +10,14 @@ package main
 // approaches LOAD_GOMAXPROCS (or the machine's core count when unset),
 // the load generator — not the server — is the ceiling and the rps
 // numbers are a floor for every server, not a ranking.
+//
+// Validity: a leg is INVALID for ranking when errors > 0 or
+// achieved_concurrency < 90% of the target concurrency. The result
+// line appends validity=VALID|INVALID (existing keys unchanged) and
+// the process exits nonzero, so a server that drops connections
+// (e.g. fh's old default 100-per-IP cap at c200: io_errors=100 while
+// achieved_concurrency still peaked at 200 because workers connected
+// before being dropped) can never silently enter a ranking table.
 import (
 	"bufio"
 	"flag"
@@ -192,10 +200,17 @@ func main() {
 		}
 		return lat[int(float64(len(lat)-1)*p)]
 	}
-	fmt.Printf("shape=%s concurrency=%d achieved_concurrency=%d requests=%d errors=%d dial_errors=%d io_errors=%d status_errors=%d rps=%.0f p50=%s p95=%s p99=%s load_cpu_s=%.2f load_cpu_cores=%.2f load_gomaxprocs=%d\n",
+	valid := errs == 0 && peak*10 >= int64(*conc)*9
+	validity := "VALID"
+	if !valid {
+		validity = "INVALID"
+	}
+	fmt.Printf("shape=%s concurrency=%d achieved_concurrency=%d requests=%d errors=%d dial_errors=%d io_errors=%d status_errors=%d rps=%.0f p50=%s p95=%s p99=%s load_cpu_s=%.2f load_cpu_cores=%.2f load_gomaxprocs=%d validity=%s\n",
 		*shape, *conc, peak, done, errs, dialErrs, ioErrs, statusErrs, float64(done)/dur.Seconds(),
-		pct(.5), pct(.95), pct(.99), loadCPU, loadCores, runtime.GOMAXPROCS(0))
-	if errs > 0 {
+		pct(.5), pct(.95), pct(.99), loadCPU, loadCores, runtime.GOMAXPROCS(0), validity)
+	if !valid {
+		fmt.Fprintf(os.Stderr, "INVALID leg: shape=%s concurrency=%d achieved_concurrency=%d errors=%d — do not rank this leg (errors>0 or achieved <90%% of target)\n",
+			*shape, *conc, peak, errs)
 		os.Exit(1)
 	}
 }

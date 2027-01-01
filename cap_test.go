@@ -1047,6 +1047,27 @@ func TestCapValidBytesMatchesString(t *testing.T) {
 			t.Fatalf("validCapBytes(%q) != validCapString", s)
 		}
 	}
+	// SWAR boundary sweep: every byte value at every position in
+	// strings straddling the 8-byte step, plus random strings.
+	for _, n := range []int{1, 7, 8, 9, 15, 16, 17, 24, 31} {
+		for pos := 0; pos < n; pos++ {
+			for v := 0; v < 256; v++ {
+				b := bytes.Repeat([]byte("x"), n)
+				b[pos] = byte(v)
+				if validCapBytes(b) != validCapString(string(b)) {
+					t.Fatalf("validCapBytes len=%d pos=%d v=%d mismatch", n, pos, v)
+				}
+			}
+		}
+	}
+	rng := mathrand.New(mathrand.NewSource(1))
+	for i := 0; i < 2000; i++ {
+		b := make([]byte, rng.Intn(40))
+		rng.Read(b)
+		if validCapBytes(b) != validCapString(string(b)) {
+			t.Fatalf("validCapBytes random %q mismatch", b)
+		}
+	}
 }
 
 // Revocation fast path transitions: verify succeeds with no
@@ -1259,4 +1280,163 @@ func TestCapVerifyRequireConcurrent(t *testing.T) {
 	if _, err := iss.Verify(token); err != nil {
 		t.Fatalf("verify after concurrent unrelated revocations: %v", err)
 	}
+}
+
+// The single-pass verify (scan -> chain -> foldScanned) must derive
+// exactly the claims the slice-based parse+foldBlocks path derives,
+// for root and attenuated tokens in both modes.
+func TestCapFoldScannedMatchesFoldBlocks(t *testing.T) {
+	now := time.Now()
+	iss := hmacIssuer(t)
+	edIss, _ := edIssuer(t)
+	mk := func(iss *CapIssuer) []string {
+		root, err := iss.Mint(baseClaims(now))
+		if err != nil {
+			t.Fatal(err)
+		}
+		child, err := root.Attenuate(CaveatResource("invoice/42"), CaveatMaxUses(2),
+			CaveatExpiresAt(now.Add(5*time.Minute)), CaveatPurpose("billing"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		grand, err := child.Attenuate(CaveatMaxAmount(1000), CaveatNotBefore(now.Add(-time.Minute)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return []string{root.Token(), child.Token(), grand.Token()}
+	}
+	for _, tok := range append(mk(iss), mk(edIss)...) {
+		parsed, err := parseCapToken(tok, defaultCapMaxTokenBytes, defaultCapMaxCaveats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, wantCanary, err := foldBlocks(&parsed, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf [8]capBlockRef
+		scan, err := scanCapToken(tok, defaultCapMaxTokenBytes, defaultCapMaxCaveats, buf[:0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, gotCanary, err := foldScanned(&scan, defaultCapMaxCaveats, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want || gotCanary != wantCanary {
+			t.Fatalf("fold mismatch:\n got %+v canary=%v\nwant %+v canary=%v", got, gotCanary, want, wantCanary)
+		}
+	}
+}
+
+// Caveats are parsed only after the chain verifies: a malformed
+// caveat under a bad signature reports ErrCapSignature, the same
+// bytes under a valid chain report ErrCapInvalid.
+func TestCapVerifyMalformedCaveatErrorPrecedence(t *testing.T) {
+	now := time.Now()
+	iss := hmacIssuer(t)
+	parent, err := iss.Mint(baseClaims(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseCapToken(parent.Token(), iss.maxTokenBytes, iss.maxCaveats)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block with an unknown caveat kind (0x7f) and a string payload.
+	block := []byte{1, 0x7f, 1, 'x'}
+	sig := hmacSign(parsed.blocks[0].sig, attenuateSignInput(block))
+	payload := encodePayload(parsed.keyID,
+		[][]byte{parsed.blocks[0].raw, block},
+		[][]byte{parsed.blocks[0].sig, sig})
+	if _, err := iss.Verify(capPrefixHMAC + capB64(payload)); !errors.Is(err, ErrCapInvalid) {
+		t.Fatalf("valid-chain malformed caveat err=%v, want ErrCapInvalid", err)
+	}
+	payload[len(payload)-1] ^= 1 // break the chain signature
+	if _, err := iss.Verify(capPrefixHMAC + capB64(payload)); !errors.Is(err, ErrCapSignature) {
+		t.Fatalf("bad-chain malformed caveat err=%v, want ErrCapSignature", err)
+	}
+}
+
+// Previous-key tokens verify through the precomputed pad states,
+// and revocation/epoch bumps take effect on the very next Verify
+// (no verification cache anywhere in the path).
+func TestCapVerifyPreviousKeyPadsAndRevocationImmediacy(t *testing.T) {
+	now := time.Now()
+	old := hmacIssuer(t, IssuerKeyID("k1"))
+	capv, err := old.Mint(baseClaims(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newKey := []byte("fedcba9876543210fedcba9876543210")
+	iss, err := NewHMACCapIssuer(newKey, IssuerKeyID("k2"),
+		IssuerPreviousHMACKey("k1", capTestKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := iss.Verify(capv.Token()); err != nil {
+		t.Fatalf("previous-key verify: %v", err)
+	}
+	if err := iss.Revoke(capv.Claims().ID, capv.Claims().ExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := iss.Verify(capv.Token()); !errors.Is(err, ErrCapRevoked) {
+		t.Fatalf("post-revoke verify err=%v, want ErrCapRevoked", err)
+	}
+	fresh, err := iss.Mint(baseClaims(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := iss.Verify(fresh.Token()); err != nil {
+		t.Fatal(err)
+	}
+	iss.BumpEpoch("42")
+	if _, err := iss.Verify(fresh.Token()); !errors.Is(err, ErrCapRevoked) {
+		t.Fatalf("post-epoch-bump verify err=%v, want ErrCapRevoked", err)
+	}
+}
+
+// Typed cap slot: Require storage is visible via Ext/c.Cap, clone
+// retains its own copy, and pooling never leaks a cap into the
+// next request.
+func TestCapExtTypedSlot(t *testing.T) {
+	now := time.Now()
+	iss := hmacIssuer(t)
+	capv, err := iss.Mint(baseClaims(now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := New(Config{Cells: -1})
+	c := getCtx(app)
+	c.setCapExt(capv)
+	if got, ok := c.Ext(CapExtKey).(Cap); !ok || got.Claims().ID != capv.Claims().ID {
+		t.Fatalf("Ext cap = %v", c.Ext(CapExtKey))
+	}
+	if got, ok := c.Ext(CapClaimsExtKey).(CapClaims); !ok || got.ID != capv.Claims().ID {
+		t.Fatalf("Ext claims = %v", c.Ext(CapClaimsExtKey))
+	}
+	if c.Cap("invoice:read").Claims().ID != capv.Claims().ID {
+		t.Fatal("c.Cap mismatch")
+	}
+	clone := c.Clone().(*ctx)
+	putCtx(c)
+	c2 := getCtx(app)
+	if c2.Ext(CapExtKey) != nil || c2.Cap("").Valid() {
+		t.Fatal("cap leaked across pooled ctx")
+	}
+	putCtx(c2)
+	if clone.Cap("invoice:read").Claims().ID != capv.Claims().ID {
+		t.Fatal("clone lost cap after original pooled")
+	}
+	// Generic SetExt with typed values routes to the slot; nil clears.
+	c3 := getCtx(app)
+	c3.SetExt(CapExtKey, capv)
+	if c3.Cap("").Claims().ID != capv.Claims().ID {
+		t.Fatal("SetExt cap not visible via c.Cap")
+	}
+	c3.SetExt(CapExtKey, nil)
+	if c3.Ext(CapExtKey) != nil {
+		t.Fatal("SetExt nil did not clear cap")
+	}
+	putCtx(c3)
 }

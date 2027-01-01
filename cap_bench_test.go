@@ -191,3 +191,49 @@ func BenchmarkCapRequireHMACParallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkDispatchSecured is the in-process secured-route dispatch
+// (route memo + Require cap verify + JSON handler) beside the plain
+// /json dispatch on the same app, for the secured-overhead ratio.
+func BenchmarkDispatchSecured(b *testing.B) {
+	iss, _ := NewHMACCapIssuer(capTestKey)
+	spec := CapSpec{Action: "bench:secured", Resource: "bench/secured",
+		Tenant: "bench", Audience: "bench", Purpose: "bench"}
+	capv, err := iss.Mint(CapClaims{
+		Action: spec.Action, Resource: spec.Resource, Tenant: spec.Tenant,
+		Audience: spec.Audience, Purpose: spec.Purpose, Subject: "bench-load",
+		ExpiresAt: time.Now().Add(2 * time.Hour),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	app := New(Config{Cells: -1})
+	app.Get("/json", func(c Ctx) error { return c.JSON(Map{"hello": "world"}) })
+	app.Route("GET", "/secured").Use(Require(spec, RequireIssuer(iss))).
+		Then(func(c Ctx) error { return c.JSON(Map{"secured": true}) })
+	auth := "Cap " + capv.Token()
+	b.Run("json", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			c := getCtx(app)
+			c.method = "GET"
+			c.path = "/json"
+			app.dispatch(c)
+			putCtx(c)
+		}
+	})
+	b.Run("secured", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			c := getCtx(app)
+			c.method = "GET"
+			c.path = "/secured"
+			c.hdrAuthorization = auth
+			app.dispatch(c)
+			if c.status != 200 {
+				b.Fatalf("secured status %d", c.status)
+			}
+			putCtx(c)
+		}
+	})
+}

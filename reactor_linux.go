@@ -37,6 +37,12 @@ type epollConn struct {
 
 type fdWriter struct{ fd int }
 
+// writeFlushFD is ctx.flush's epoll target (see vayu.go).
+func writeFlushFD(fd int, b []byte) error {
+	_, err := fdWriter{fd}.Write(b)
+	return err
+}
+
 func (w fdWriter) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
@@ -316,10 +322,7 @@ func (r *reactor) serve(ec *epollConn, c *ctx, leftover []byte, keepAlive bool, 
 	} else {
 		c.bufReader = ec.conn
 	}
-	c.flushFn = func(b []byte) error {
-		_, err := fdWriter{ec.fd}.Write(b)
-		return err
-	}
+	c.flushFD, c.flushFDSet = ec.fd, true
 	r.app.dispatch(c)
 	if c.streaming || c.ws != nil {
 		r.closeConn(ec)

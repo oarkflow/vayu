@@ -54,7 +54,19 @@ func main() {
 	flag.Parse()
 	writeAuthFile(*authFile, "Authorization: Bearer "+benchBearer)
 
-	app := fh.New(fh.WithDebug(false))
+	// Fairness (bench/README.md "Fairness audit"): fh.New defaults to
+	// ModeProduction, which silently caps MaxConnectionsPerIP at 100
+	// (applyComplianceDefaults in fh v0.0.39 compliance.go) when unset.
+	// All bench load comes from 127.0.0.1, so that per-IP cap dropped
+	// every connection above 100 (io_errors=100 at c200, 400 at c500)
+	// and fh effectively ran at ~100 achieved concurrency. Set the
+	// same explicit 10,000-connection ceiling the Vayu/Fiber bench
+	// servers use; handlers/payloads unchanged.
+	app := fh.New(
+		fh.WithDebug(false),
+		fh.WithMaxConnections(10_000),
+		fh.WithMaxConnectionsPerIP(10_000),
+	)
 	app.Get("/text", func(c fh.Ctx) error {
 		return c.SendString("Hello, World!")
 	})

@@ -117,7 +117,7 @@ func (a *App) MountMetrics(path string, opts ...InternalSurfaceOption) {
 		b.WriteString("# TYPE vayu_response_bytes_total counter\n")
 		fmt.Fprintf(&b, "vayu_response_bytes_total %d\n", m.bytesOut.Load())
 		b.WriteString("# TYPE vayu_in_flight_requests gauge\n")
-		fmt.Fprintf(&b, "vayu_in_flight_requests %d\n", a.inFlightReqs.Load())
+		fmt.Fprintf(&b, "vayu_in_flight_requests %d\n", a.InFlight())
 		b.WriteString("# TYPE vayu_draining gauge\n")
 		draining := 0
 		if a.isClosing() {

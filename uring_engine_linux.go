@@ -290,10 +290,7 @@ func (r *uringReactor) serve(uc *uringConn, c *ctx, leftover []byte, keepAlive b
 	_ = syscall.SetNonblock(uc.fd, false)
 	_ = uc.conn.SetDeadline(time.Time{})
 	c.bufReader = io.MultiReader(bytes.NewReader(leftover), uc.conn)
-	c.flushFn = func(b []byte) error {
-		_, err := uc.conn.Write(b)
-		return err
-	}
+	c.flushConn = uc.conn
 	r.app.dispatch(c)
 	if c.streaming || c.ws != nil {
 		r.closeConn(uc)

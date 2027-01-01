@@ -17,6 +17,7 @@ type Route struct {
 	Name      string
 	Host      string
 	handler   Handler
+	app       *App // owning app (set by addRoute; .Streaming()/.Blocking() flags)
 	skipAuth  bool
 	streaming bool
 	blocking  bool
@@ -828,7 +829,7 @@ func (a *App) addRoute(method, host, pattern, name string, mw []Middleware, h Ha
 		pattern = "/" + pattern
 	}
 	rt := &Route{Method: method, Pattern: pattern, Name: name, Host: host,
-		handler: a.chain(h, mw), skipAuth: isSkipHandler(h)}
+		handler: a.chain(h, mw), app: a, skipAuth: isSkipHandler(h)}
 	a.router.add(rt)
 	a.mu.Lock()
 	a.routes = append(a.routes, rt)

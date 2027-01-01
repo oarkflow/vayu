@@ -1,5 +1,176 @@
 # Benchmarks
 
+## v7.3.4: high-concurrency transport + bench fairness
+
+Bench fairness fix: fh v0.0.39 `fh.New()` defaults to production
+mode, which silently sets `MaxConnectionsPerIP=100`; all bench load
+is from 127.0.0.1, so fh dropped 100 conns at c200 / 400 at c500
+(~100 achieved concurrency, p50 halved). Bench now sets equal
+10,000 conn ceilings on all three servers and marks any leg with
+errors or achieved concurrency <90% of target `validity=INVALID`
+— never rank an INVALID leg. See bench/README.md fairness audit.
+
+Transport changes (goroutine engine, the darwin path): sharded
+in-flight counter (32 cache-line shards, exact sum; was one
+contended atomic Add pair per dispatch), lock-free isClosing
+(was a mutex twice per request), streaming/promotion route gates
+(no second router match per request while no such route exists),
+flush without per-request closure, conn-local ctx + response
+buffer (no sync.Pool churn, direct conn write), header-parse
+allocs removed (Expect/Connection/Transfer-Encoding). Serve-cycle
+allocs/op: text 2->0, json 4->2 (handler Map), param 6->3
+(handler), echo 3->1 (body). Syscalls (strace, 42k keep-alive
+reqs): ~1.0 write + ~1.005 read per request, no per-request
+deadlines. Hardened/slow-loris limits unchanged.
+
+VM three-way c50+c200 (2s/shape, 5 rotating rounds, medians,
+errors=0, all legs VALID) was steal-bound: p99 ~60-90ms on every
+server, round spreads up to 2x, absolute ~11-21k vs ~55k in
+quieter sessions. Medians (req/s) are recorded for completeness
+but are NOT a ranking — spreads overlap on every shape:
+
+| Shape | c50 Vayu | c50 fh | c50 Fiber | c200 Vayu | c200 fh | c200 Fiber |
+|---|---|---|---|---|---|---|
+| text | 10,989 | 14,550 | 15,764 | 14,991 | 14,049 | 21,392 |
+| json | 11,958 | 14,410 | 17,480 | 14,311 | 12,494 | 17,258 |
+| param | 10,541 | 13,900 | 15,240 | 12,441 | 14,274 | 17,064 |
+| echo | 12,503 | 11,072 | 12,914 | 11,242 | 16,505 | 15,049 |
+| secured | 13,076 | 7,108 | 16,131 | 14,450 | 15,966 | 17,004 |
+
+No win or loss claimed from this VM session. The deciding test is
+Sujit's Mac rerun with the fixed bench:
+`DURATION=10s RUNS=5 CONCURRENCY=10,50,200,500 SERVER_GOMAXPROCS=5 LOAD_GOMAXPROCS=5 ./run.sh`
+
+## v7.3.3: secured-path optimization (cap verify single-pass)
+
+Changes: precomputed HMAC ipad/opad SHA-256 midstates per issuer
+key (root verify/mint clones a midstate instead of re-compressing
+both pad blocks); single-pass verify (bounded structural scan ->
+signature chain -> caveat parse+fold, no caveat/block slices,
+caveats parsed only after the chain verifies); wire-trusting
+validation (parser-enforced checks not re-scanned, SWAR byte
+validation); typed cap slot on ctx (no ext-map alloc/boxing in
+Require); consume against Require's single clock read. No
+verification cache: revocation/epoch/denylist/expiry/canary are
+checked on every request exactly as before, MAC compare stays
+constant-time, attenuation monotonicity unchanged.
+
+Micro (shared VM, go1.27.5, medians; ceilings set before the pass
+in parentheses):
+
+| Benchmark | v7.3.2 | v7.3.3 | Ceiling |
+|---|---|---|---|
+| CapVerifyHMAC | ~3,299 ns, 4 allocs | ~2,300 ns, 1 alloc | <=2,500 ns, <=2 |
+| CapRequireHMAC | ~4,398 ns, 7 allocs | ~3,300 ns, 4 allocs | <=3,500 ns, <=4 |
+| DispatchSecured/secured | ~2,716 ns, 7 allocs | ~2,400 ns, 3 allocs | — |
+| DispatchSecured/json | ~414 ns, 2 allocs | ~430 ns, 2 allocs | — |
+
+In-process secured dispatch is ~5-6x the trivial json dispatch in
+ns/op because cap verification (~2.3us) dominates a ~0.4us handler;
+the meaningful overhead ratio is full-server req/s vs own /json
+below. Ed25519 verify allocs 4->1 (crypto-bound ns unchanged).
+
+VM three-way (50 conns, 3s/shape, 5 rotating rounds, medians,
+errors=0, heavily contended shared VM — spreads overlap on every
+shape, ratios only): text Fiber 58,226 / Vayu 56,653 / fh 53,308;
+json Vayu 54,489 led; param Vayu 53,343 led; echo Vayu 47,575 led;
+secured Fiber 49,677 / Vayu 48,063 / fh 47,887 (Vayu ahead of fh,
+-3.3% vs Fiber bearer, inside spread). Final-build secured rerun
+(json+secured, 5 rounds): json Vayu 47,325 led; secured Vayu
+43,143 / Fiber 40,016 / fh 38,142 — Vayu led the secured leg in
+that session, spreads wide and overlapping, so no win is claimed
+inside noise. Secured overhead vs own /json across the two
+sessions: Vayu -12%/-9%, fh -6%/-13%, Fiber -6%/-9% (bearer).
+Sujit's Mac rerun (below) decides; his 200/500 legs are now
+received and recorded below (fh legs there are INVALID — see the
+per-IP cap fairness defect — and a fixed-config rerun is pending).
+
+## Sujit's Mac sweep (2026-12-31): v7.3.2, concurrency 10/50/200/500
+
+Run by Sujit on his Mac: darwin/arm64, go1.27.5, 10 CPU,
+`SERVER_GOMAXPROCS=5 LOAD_GOMAXPROCS=5`, 10s/shape, 5 rotating
+rounds. Medians, req/s, higher is better. Errors=0 at concurrency
+10/50; the 200/500 legs carry the fh connection-drop defect and
+error churn detailed below. Load generator used ~2.0-2.6 of its 5
+cores; from 50 conns up all three servers compressed to ~85k req/s
+(loopback/load ceiling still compressing gaps — the 200/500
+medians sit on the same ~82-86k plateau, so gaps there are ceiling
+noise as much as server cost).
+
+Concurrency 10:
+
+| Shape | Vayu v7.3.2 | fh v0.0.39 | Fiber v3.8.0 | Winner |
+|---|---|---|---|---|
+| GET /text | **73,286** | 71,492 | 71,606 | Vayu |
+| GET /json | **74,746** | 71,458 | 70,478 | Vayu |
+| GET /users/:id | **75,203** | 71,251 | 68,952 | Vayu |
+| POST /echo | **73,785** | 66,405 | 70,550 | Vayu |
+| GET /secured | 70,628 | 70,442 | **71,229** | Fiber (+0.85% over Vayu) |
+
+Concurrency 50:
+
+| Shape | Vayu v7.3.2 | fh v0.0.39 | Fiber v3.8.0 | Winner |
+|---|---|---|---|---|
+| GET /text | **85,138** | 84,840 | 82,851 | Vayu |
+| GET /json | **85,099** | 84,887 | 82,648 | Vayu |
+| GET /users/:id | **85,462** | 84,735 | 85,151 | Vayu |
+| POST /echo | **85,327** | 85,002 | 85,106 | Vayu |
+| GET /secured | 84,290 | 84,887 | **85,241** | Fiber (+1.13% over Vayu; fh +0.71%) |
+
+Plain shapes: Vayu led every shape at both concurrencies (param
+included — the v7.3.1 Mac tie is closed). Secured is the remaining
+gap, with the asymmetry below: Vayu verifies an attenuated,
+bound, expiring, revocable cap per request; fh/Fiber check a
+static bearer key. Secured overhead vs own /json at 50 conns:
+Vayu -0.95%, fh ~0%, Fiber +3.1% (ceiling noise). v7.3.3 targets
+exactly this leg (cap verify 3,906->~2,300 ns/op, 4->1 allocs on
+the VM; see below) without weakening revocation/expiry checks.
+
+Concurrency 200 (medians; **fh legs INVALID** — see below):
+
+| Shape | Vayu v7.3.2 | fh v0.0.39 | Fiber v3.8.0 | Winner |
+|---|---|---|---|---|
+| GET /text | 83,982 | 84,644 | **85,540** | Fiber (+1.9% over Vayu) |
+| GET /json | 82,692 | 84,819 | **85,778** | Fiber (+3.7% over Vayu) |
+| GET /users/:id | 83,690 | 85,149 | **85,679** | Fiber (+2.4% over Vayu) |
+| POST /echo | 83,158 | 85,569 | **85,985** | Fiber (+3.4% over Vayu) |
+| GET /secured | 82,351 | 85,272 | **85,664** | Fiber (+4.0% over Vayu; bearer) |
+
+fh dropped exactly 100 connections on every shape at c200
+(`io_errors=100`), running at ~100 achieved concurrency — half the
+target — with p50 1.17ms vs Vayu/Fiber 2.35ms (half the queueing).
+Root cause, found in fh v0.0.39 source: `fh.New()` defaults to
+`ModeProduction`, which silently caps `MaxConnectionsPerIP` at 100
+when unset; all bench load comes from 127.0.0.1. That is a
+bench-config fairness defect, so fh's c200 (and c500) numbers are
+**not a ranking** — neither a win nor a loss for fh. The bench now
+sets `fh.WithMaxConnectionsPerIP(10_000)` (and an equal explicit
+10,000 ceiling on Vayu/Fiber; see bench/README.md "Fairness
+audit"), and the load generator marks any leg with errors>0 or
+achieved concurrency <90% of target `validity=INVALID`. A rerun is
+required for valid fh c200/c500 legs. The Vayu-vs-Fiber reading at
+c200 stands: Fiber led every shape by ~2-4%, on the same ~85k
+ceiling plateau as c50.
+
+Concurrency 500 (medians of the leading server only; **error churn
+on all three — not a clean ranking**):
+
+| Shape | Leader | Median req/s |
+|---|---|---|
+| GET /text | Vayu | 83,552 |
+| GET /json | fh | 84,706 |
+| GET /users/:id | fh / Fiber tie | ~82,210 |
+| POST /echo | Fiber | 81,375 |
+| GET /secured | Fiber | 84,524 |
+
+Errors at c500: fh 400/shape (the same 100-per-IP cap — ~100
+achieved), Vayu 0-340 and Fiber 0-188 varying by shape/round,
+achieved concurrency 291-500 varying. With connection churn at
+that scale the medians above are recorded for completeness only;
+no winner is claimed at c500 for any server. Valid c500 numbers
+need the fixed bench config (above), adequate fd limits, and
+error-free legs.
+
 ## v7.3.2: ctx memo + cap-verify optimization, sweep + secured shape
 
 Changes: ctx-local last-route memo (generation-checked, configurable
@@ -38,7 +209,9 @@ dropped 100 conns on every shape with its defaults — io_errors=100,
 Vayu/Fiber clean): at 10 conns Vayu led text/json/echo, fh param
 (+4.0%); at 200 conns Vayu led json/echo, Fiber param (+4.5% over
 Vayu), fh text (+11% over Vayu, with the dropped conns). Contended
-VM, spread wide — the Mac sweep rerun decides:
+VM, spread wide — the Mac sweep rerun (recorded above; fh@200
+there reproduced the same 100-connection drop, now root-caused to
+fh's default 100-per-IP cap and fixed in bench config) decides:
 `DURATION=10s RUNS=5 CONCURRENCY=10,50,200,500 SERVER_GOMAXPROCS=5 LOAD_GOMAXPROCS=5 ./run.sh`
 (raise `ulimit -n` first if `fd_limit=` prints <1000). No universal
 "fastest" claim.
@@ -68,10 +241,11 @@ limit: the load generator and servers shared the same 10 CPUs, so
 the numbers likely understate every server and squeeze the gaps
 between them. Vayu ran its goroutine transport on darwin (no
 epoll/io_uring path there). A concurrency sweep rerun (varying
-connection counts to move off the ceiling) is pending; until then
-this is one workload on one machine with co-located load — no
-universal "fastest" claim, and the shared-VM tables below remain
-the comparison for that environment.
+connection counts to move off the ceiling) was pending at this
+version; it has since been run for v7.3.2 (see the Mac sweep
+above). This remains one workload on one machine with co-located
+load — no universal "fastest" claim, and the shared-VM tables
+below remain the comparison for that environment.
 
 ## v7.3.1 param/text optimizations: three-way vs fh v0.0.39 + Fiber v3.8.0
 

@@ -174,7 +174,7 @@ func (c *ctx) serveFile(f *os.File, info os.FileInfo, contentType, cacheControl 
 		c.headLen, c.hasHeadLen = length, true
 		return nil
 	}
-	if length <= fileInlineMax || c.flushFn == nil {
+	if length <= fileInlineMax || !c.hasFlush() {
 		buf := make([]byte, length)
 		n, err := f.ReadAt(buf, start)
 		if int64(n) != length {
@@ -226,7 +226,7 @@ func (c *ctx) sendFileRaw(f *os.File, start, length int64, status int) error {
 		}
 	}
 	fmt.Fprintf(&b, "Content-Length: %d\r\nConnection: close\r\n\r\n", length)
-	if err := c.flushFn([]byte(b.String())); err != nil {
+	if err := c.flush([]byte(b.String())); err != nil {
 		return err
 	}
 	c.streaming, c.written = true, true

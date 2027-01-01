@@ -60,13 +60,81 @@ func (c *ctx) Target() string {
 func (c *ctx) Metadata(key string) string { return c.Get(key) }
 func (c *ctx) Principal() Principal       { return c.principal }
 func (c *ctx) SetPrincipal(p Principal)   { c.principal = p }
+
+// capExtBox is the typed slot behind CapExtKey/CapClaimsExtKey.
+// Require/ExchangeIdentity store through setCapExt, avoiding the
+// ext map allocation and two interface boxings per secured request;
+// Ext/SetExt with those keys and Cap/CapClaims values route here
+// too, so the observable behavior is unchanged.
+type capExtBox struct {
+	cap      Cap
+	claims   CapClaims
+	capOK    bool
+	claimsOK bool
+}
+
+func (c *ctx) setCapExt(capv Cap) {
+	if c.capBox == nil {
+		c.capBox = &capExtBox{}
+	}
+	c.capBox.cap, c.capBox.claims = capv, capv.claims
+	c.capBox.capOK, c.capBox.claimsOK = true, true
+	if c.ext != nil {
+		delete(c.ext, CapExtKey)
+		delete(c.ext, CapClaimsExtKey)
+	}
+}
+
+// storeCapExt stores capv on c, using the typed slot when c is the
+// concrete ctx and the generic ext map otherwise.
+func storeCapExt(c Ctx, capv Cap) {
+	if cc, ok := c.(*ctx); ok {
+		cc.setCapExt(capv)
+		return
+	}
+	c.SetExt(CapExtKey, capv)
+	c.SetExt(CapClaimsExtKey, capv.claims)
+}
+
 func (c *ctx) Ext(key string) any {
+	if c.capBox != nil {
+		if key == CapExtKey && c.capBox.capOK {
+			return c.capBox.cap
+		}
+		if key == CapClaimsExtKey && c.capBox.claimsOK {
+			return c.capBox.claims
+		}
+	}
 	if c.ext == nil {
 		return nil
 	}
 	return c.ext[key]
 }
 func (c *ctx) SetExt(key string, v any) {
+	switch key {
+	case CapExtKey:
+		if capv, ok := v.(Cap); ok {
+			c.setCapExt(capv)
+			return
+		}
+		if v == nil && c.capBox != nil {
+			c.capBox.cap, c.capBox.capOK = Cap{}, false
+		}
+	case CapClaimsExtKey:
+		if cl, ok := v.(CapClaims); ok {
+			if c.capBox == nil {
+				c.capBox = &capExtBox{}
+			}
+			c.capBox.claims, c.capBox.claimsOK = cl, true
+			if c.ext != nil {
+				delete(c.ext, CapClaimsExtKey)
+			}
+			return
+		}
+		if v == nil && c.capBox != nil {
+			c.capBox.claims, c.capBox.claimsOK = CapClaims{}, false
+		}
+	}
 	if c.ext == nil {
 		c.ext = map[string]any{}
 	}
@@ -307,12 +375,29 @@ func (a *App) UseNamed(name string, mw Middleware) *App {
 // the handler is dispatched after headers and pulls the body via
 // BodyReader()/MultipartReader(), without enabling the global
 // Config.StreamRequestBody for every route.
-func (r *Route) Streaming() *Route { r.streaming = true; return r }
+func (r *Route) Streaming() *Route {
+	r.streaming = true
+	if r.app != nil {
+		// Hot-path gates: transports skip the second router match
+		// per request while no streaming/blocking route exists.
+		// The flag store after the field write publishes it to
+		// readers that load the flag first.
+		r.app.streamingRoutes.Store(true)
+		r.app.promotionRoutes.Store(true)
+	}
+	return r
+}
 
 // Blocking marks the route's handler as blocking/streaming work:
 // on the epoll reactor it is promoted off the event loop onto its
 // own goroutine (adaptive execution) instead of stalling the loop.
-func (r *Route) Blocking() *Route { r.blocking = true; return r }
+func (r *Route) Blocking() *Route {
+	r.blocking = true
+	if r.app != nil {
+		r.app.promotionRoutes.Store(true)
+	}
+	return r
+}
 
 // Require declares capabilities the route needs; validated at startup.
 func (r *Route) Require(caps ...Capability) *Route {
@@ -325,6 +410,8 @@ func (a *App) routeFor(method, host, path string) *Route {
 	return rt
 }
 
+// hasStreamingRoutes is the exact scan, for cold paths (transport
+// selection at Start). Per-request gates use a.streamingRoutes.
 func (a *App) hasStreamingRoutes() bool {
 	for _, r := range a.routes {
 		if r.streaming {
@@ -414,6 +501,9 @@ func (a *App) DispatchExchange(ctx context.Context, req ExchangeRequest) Exchang
 // routeNeedsPromotion reports whether the matched route must run
 // off the event loop (adaptive execution).
 func (a *App) routeNeedsPromotion(c *ctx) bool {
+	if !a.promotionRoutes.Load() {
+		return false // no .Blocking()/.Streaming() route: skip second match
+	}
 	rt := a.routeFor(c.method, c.host, c.path)
 	return rt != nil && (rt.blocking || rt.streaming)
 }
