@@ -11,7 +11,7 @@ import (
 func MarshalTyped[T any](v T) ([]byte, error) {
 	bp := bufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
-	buf, err := appendTyped(buf, &v, true)
+	buf, err := appendTyped(buf, &v, flagHTML)
 	if err != nil {
 		if cap(buf) <= maxPooledBufferSize {
 			*bp = buf
@@ -30,10 +30,10 @@ func MarshalTyped[T any](v T) ([]byte, error) {
 
 // MarshalAppendTyped appends the JSON encoding of v to buf without boxing v into any.
 func MarshalAppendTyped[T any](buf []byte, v T) ([]byte, error) {
-	return appendTyped(buf, &v, true)
+	return appendTyped(buf, &v, flagHTML)
 }
 
-func appendTyped[T any](buf []byte, vp *T, escapeHTML bool) ([]byte, error) {
+func appendTyped[T any](buf []byte, vp *T, escapeHTML encFlags) ([]byte, error) {
 	t := reflect.TypeFor[T]()
 	if t == nil {
 		return append(buf, "null"...), nil
@@ -48,7 +48,7 @@ func appendTyped[T any](buf []byte, vp *T, escapeHTML bool) ([]byte, error) {
 				if ptr == nil {
 					return append(buf, "null"...), nil
 				}
-				return appendCompiledStruct(buf, getCompiledStruct(t.Elem()), ptr, escapeHTML)
+				return appendCompiledStruct(buf, getCompiledStruct(t.Elem()), ptr, escapeHTML|flagAddr)
 			}
 		case reflect.Map:
 			if t == mapStringAnyType {
@@ -88,7 +88,7 @@ func appendTyped[T any](buf []byte, vp *T, escapeHTML bool) ([]byte, error) {
 				return appendBase64(buf, b), nil
 			}
 		case reflect.String:
-			if t != numberType {
+			if !isNumberType(t) {
 				return appendString(buf, *(*string)(unsafe.Pointer(vp)), escapeHTML), nil
 			}
 		}
@@ -103,6 +103,12 @@ func UnmarshalTyped[T any](data []byte, v *T) error {
 
 func unmarshalTypedOptions[T any](data []byte, v *T, useNumber, disallowUnknown bool) error {
 	t := reflect.TypeFor[T]()
+	if !Valid(data) {
+		if err := checkValid(data); err != nil {
+			return err
+		}
+		return &SyntaxError{msg: "invalid JSON", Offset: 0}
+	}
 	if v == nil {
 		return &InvalidUnmarshalError{Type: reflect.PointerTo(t)}
 	}
@@ -111,11 +117,7 @@ func unmarshalTypedOptions[T any](data []byte, v *T, useNumber, disallowUnknown 
 	if err := decodeTyped(&d, t, unsafe.Pointer(v)); err != nil {
 		return err
 	}
-	d.skipWS()
-	if d.pos != len(d.data) {
-		return &SyntaxError{msg: "invalid character after top-level value", Offset: int64(d.pos)}
-	}
-	return nil
+	return d.saved
 }
 
 func decodeTyped(d *decoder, t reflect.Type, p unsafe.Pointer) error {
@@ -206,16 +208,16 @@ func (e *TypedEncoder[T]) EncodePtr(v *T) error {
 	var err error
 	switch {
 	case e.isStruct:
-		b, err = appendCompiledStruct(b, e.cs, unsafe.Pointer(v), e.escapeHTML)
+		b, err = appendCompiledStruct(b, e.cs, unsafe.Pointer(v), htmlFlags(e.escapeHTML)|flagAddr)
 	case e.isPtrStr:
 		ptr := *(*unsafe.Pointer)(unsafe.Pointer(v))
 		if ptr == nil {
 			b = append(b, "null"...)
 		} else {
-			b, err = appendCompiledStruct(b, e.cs, ptr, e.escapeHTML)
+			b, err = appendCompiledStruct(b, e.cs, ptr, htmlFlags(e.escapeHTML)|flagAddr)
 		}
 	case e.enc != nil:
-		b, err = e.enc(b, unsafe.Pointer(v), e.escapeHTML)
+		b, err = e.enc(b, unsafe.Pointer(v), htmlFlags(e.escapeHTML))
 	default:
 		b = append(b, "null"...)
 	}
@@ -250,164 +252,4 @@ func (e *TypedEncoder[T]) EncodePtr(v *T) error {
 		bufPool.Put(bp)
 	}
 	return err
-}
-
-// TypedDecoder reads and decodes JSON values of type T from an input stream.
-type TypedDecoder[T any] struct {
-	r         io.Reader
-	buf       []byte
-	useNumber bool
-	disallow  bool
-	eof       bool
-	t         reflect.Type
-	cs        *compiledDecStruct
-	dec       decFunc
-	isStruct  bool
-	isAny     bool
-}
-
-// NewTypedDecoder returns a new TypedDecoder that reads from r.
-func NewTypedDecoder[T any](r io.Reader) *TypedDecoder[T] {
-	d := &TypedDecoder[T]{r: r, t: reflect.TypeFor[T]()}
-	if d.t == nil || (d.t.Kind() == reflect.Interface && d.t.NumMethod() == 0) {
-		d.isAny = true
-	} else if d.t.Kind() == reflect.Struct && !typeImplementsUnmarshaler(reflect.PointerTo(d.t)) && !typeImplementsUnmarshaler(d.t) && !typeImplementsTextUnmarshaler(reflect.PointerTo(d.t)) {
-		d.cs = getCompiledDecStruct(d.t)
-		d.isStruct = true
-	} else {
-		d.dec = compileDecoder(d.t)
-	}
-	return d
-}
-
-// UseNumber causes the decoder to unmarshal a number into an interface{} as a Number instead of a float64.
-func (d *TypedDecoder[T]) UseNumber() { d.useNumber = true }
-
-// DisallowUnknownFields causes the decoder to return an error when the destination is a struct and the input contains unknown object keys.
-func (d *TypedDecoder[T]) DisallowUnknownFields() { d.disallow = true }
-
-// Buffered returns a reader of the data remaining in the decoder's buffer.
-func (d *TypedDecoder[T]) Buffered() io.Reader { return bytes.NewReader(d.buf) }
-
-// More reports whether there is another element in the current array or object being parsed.
-func (d *TypedDecoder[T]) More() bool {
-	d.trimBuffer()
-	for len(d.buf) == 0 && !d.eof {
-		if err := d.readChunk(); err != nil {
-			return false
-		}
-		d.trimBuffer()
-	}
-	return len(d.buf) > 0 && d.buf[0] != ']' && d.buf[0] != '}'
-}
-
-func (d *TypedDecoder[T]) trimBuffer() {
-	d.buf = trimLeftWS(d.buf)
-}
-
-func (d *TypedDecoder[T]) readChunk() error {
-	if len(d.buf) == 0 {
-		if cap(d.buf) > 4096 {
-			d.buf = d.buf[:0]
-		}
-		var chunk [512]byte
-		n, err := d.r.Read(chunk[:])
-		if n > 0 {
-			d.buf = append(d.buf, chunk[:n]...)
-		}
-		if err != nil {
-			if err == io.EOF {
-				d.eof = true
-			} else {
-				return err
-			}
-		}
-		return nil
-	}
-	var chunk [4096]byte
-	n, err := d.r.Read(chunk[:])
-	if n > 0 {
-		d.buf = append(d.buf, chunk[:n]...)
-	}
-	if err != nil {
-		if err == io.EOF {
-			d.eof = true
-		} else {
-			return err
-		}
-	}
-	return nil
-}
-
-// Decode reads the next JSON-encoded value from its input and stores it in v.
-func (d *TypedDecoder[T]) Decode(v *T) error {
-	if v == nil {
-		return &InvalidUnmarshalError{Type: reflect.PointerTo(d.t)}
-	}
-	for {
-		d.trimBuffer()
-		if len(d.buf) > 0 {
-			if end, err := scanValue(d.buf, 0); err == nil {
-				if !d.eof && end == len(d.buf) && d.buf[0] != '{' && d.buf[0] != '[' && d.buf[0] != '"' {
-					goto readMore
-				}
-				if err := d.decodeSlice(d.buf[:end], v); err != nil {
-					return err
-				}
-				d.buf = d.buf[end:]
-				if len(d.buf) == 0 {
-					d.buf = d.buf[:0]
-				} else if cap(d.buf) > 8192 && len(d.buf) < cap(d.buf)/4 {
-					copy(d.buf[:cap(d.buf)], d.buf)
-					d.buf = d.buf[:len(d.buf)]
-				}
-				return nil
-			}
-		}
-	readMore:
-		if d.eof {
-			if len(trimLeftWS(d.buf)) == 0 {
-				return io.EOF
-			}
-			return &SyntaxError{msg: "unexpected end of JSON input", Offset: int64(len(d.buf))}
-		}
-		if err := d.readChunk(); err != nil {
-			return err
-		}
-	}
-}
-
-func (d *TypedDecoder[T]) decodeSlice(data []byte, v *T) error {
-	dec := decoder{data: data, useNumber: d.useNumber, disallowUnknown: d.disallow}
-	dec.skipWS()
-	switch {
-	case d.isAny:
-		val, err := dec.parseAny()
-		if err != nil {
-			return err
-		}
-		*(*any)(unsafe.Pointer(v)) = val
-		return nil
-	case d.isStruct:
-		if dec.pos >= len(dec.data) {
-			return dec.err("unexpected end of JSON input")
-		}
-		if dec.data[dec.pos] == 'n' {
-			return dec.literal("null")
-		}
-		if dec.data[dec.pos] != '{' {
-			return &UnmarshalTypeError{Value: valueKindName(dec.data[dec.pos]), Type: d.t, Offset: int64(dec.pos)}
-		}
-		return dec.decodeCompiledStruct(d.cs, unsafe.Pointer(v))
-	default:
-		return d.dec(&dec, unsafe.Pointer(v))
-	}
-}
-
-func trimLeftWS(b []byte) []byte {
-	i := 0
-	for i < len(b) && isWS(b[i]) {
-		i++
-	}
-	return b[i:]
 }

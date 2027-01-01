@@ -1,4 +1,4 @@
-# Vayu v7.3.4 — Implementation Status
+# Vayu v7.3.6 — Implementation Status
 
 > v7.3.0 "Kavach" implements the capability-closed security design
 > (caps, compartments, labels, seal, ledger, proof transport) on top of

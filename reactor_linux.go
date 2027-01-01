@@ -88,9 +88,9 @@ func (a *App) startEpoll(addr string) error {
 	var first net.Listener
 	var err error
 	if n > 1 {
-		first, err = reusePortListen(addr)
+		first, err = listenBacklog(addr, a.cfg.ListenBacklog, true)
 	} else {
-		first, err = net.Listen("tcp", addr)
+		first, err = listenBacklog(addr, a.cfg.ListenBacklog, false)
 	}
 	if err != nil {
 		return err
@@ -101,7 +101,7 @@ func (a *App) startEpoll(addr string) error {
 	}
 	realAddr := first.Addr().String()
 	for i := 1; i < n; i++ {
-		ln, err := reusePortListen(realAddr)
+		ln, err := listenBacklog(realAddr, a.cfg.ListenBacklog, true)
 		if err != nil {
 			return err
 		}

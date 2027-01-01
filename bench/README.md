@@ -13,8 +13,8 @@ This benchmark compares Vayu, FH, and GoFiber v3 using the same endpoints:
   on each server
 
 The load generator is a raw keep-alive client (one connection per worker,
-minimal parsing, per-worker latency slices, all workers connected before
-the clock starts) and reports each shape separately: text, json, param
+minimal parsing, per-worker latency slices, staggered ramp, redialing workers,
+warmup on the same connections) and reports each shape separately: text, json, param
 (`/users/42`), echo (JSON bind+encode), secured. Warmup 0.7s per shape,
 rotating server order per round. Report medians and spread; shared-VM
 numbers are directional — rerun on the target machine before quoting.
@@ -26,13 +26,18 @@ secured shape enables exactly one auth middleware per server (below).
 
 ```bash
 cd bench
-./run.sh
+SHORT=1 SERVER_GOMAXPROCS=5 LOAD_GOMAXPROCS=5 ./run.sh   # ~9-10min deciding sweep
+./run.sh                                                  # full sweep (~50min at 10s/5runs/4 conc)
 ```
+
+Paste ONLY the `=== SUMMARY ===` block printed at the end (valid-leg
+medians, winner per shape, spread, invalid counts).
 
 Environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `SHORT` | (off) | `1` = c50/200/500, 5s, 3 runs, text/json/param/secured (~9-10min); explicit vars win |
 | `DURATION` | `10s` | measured seconds per shape |
 | `RUNS` | `3` | rounds per concurrency level |
 | `CONCURRENCY` | `50` | one value, or a comma sweep: `10,50,200,500` |
@@ -55,16 +60,13 @@ concurrency) does not abort the sweep; the script finishes all levels,
 prints a warning, and exits nonzero. `dial_errors` / `io_errors` /
 `status_errors` break the error count down.
 
-**Validity:** a leg with `errors > 0` or `achieved_concurrency` below
-90% of the target `concurrency` is marked `validity=INVALID` on its
-result line, flagged with a `*** INVALID leg … DO NOT RANK ***` line,
-counted in the end-of-sweep summary warning, and makes the sweep exit
-nonzero. INVALID legs ran at reduced or unequal concurrency (or with
-dropped/reset connections) — exclude them from rankings and medians.
-Note `achieved_concurrency` alone does not catch post-connect drops:
-workers dial before the clock starts, so a server that accepts then
-drops connections still peaks at full concurrency; the `errors > 0`
-half of the rule is what catches that case.
+**Validity (v7.3.5):** workers redial with jittered backoff on
+dial/io error (target concurrency recovers; errors counted),
+ramp is staggered, warmup runs on the same connections, and
+`achieved_mean` is the time-weighted mean active workers. A leg is
+`validity=INVALID` only when `error_rate > 0.1%` or
+`achieved_mean < 90%` of target. INVALID legs are excluded from
+summary medians and counted there.
 
 ### Why sweep concurrency
 
@@ -150,7 +152,7 @@ like global caps. Every bench server now has an explicit
 
 | | Config in bench | Default if unset | Source |
 |---|---|---|---|
-| Vayu | `MaxConns: 10_000`, `MaxConnsPerIP: 10_000` | both unlimited (`0`) outside `Hardened` (100,000 global under Hardened) | `conn_limits.go`, `vayu.go` Config |
+| Vayu | `MaxConns: 10_000`, `MaxConnsPerIP: 10_000`, `ListenBacklog: 4096`, `Acceptors: 1` per cell | both unlimited (`0`) outside `Hardened` (100,000 global under Hardened) | `conn_limits.go`, `vayu.go` Config |
 | fh v0.0.39 | `fh.WithMaxConnections(10_000)`, `fh.WithMaxConnectionsPerIP(10_000)` | global 10,000, **per-IP 100** | fh `app.go` `defaultConfig`; `compliance.go` `applyComplianceDefaults` |
 | Fiber v3.8.0 | `fiber.Config{Concurrency: 10_000}` | 256×1024 | Fiber `app.go` `DefaultConcurrency`; fasthttp v1.83.0 `server.go` `DefaultConcurrency` |
 
@@ -163,9 +165,25 @@ served ~100 concurrent connections and dropped the rest
 concurrency, half the queueing). An explicit positive
 `WithMaxConnectionsPerIP` overrides the default. Vayu's admission
 check is accept-time only and its bench engine is already
-`Reactor: "goroutine"` with `Cells: -1` (SO_REUSEPORT acceptors =
-NumCPU), so pinning its caps changes no request path. Fiber has no
+`Reactor: "goroutine"` with `Cells: -1` (SO_REUSEPORT cells =
+GOMAXPROCS since v7.3.6; previously NumCPU, which ran 10 cells
+under SERVER_GOMAXPROCS=5 on a 10-core Mac), so pinning its caps
+changes no request path. One acceptor per cell: cells already
+parallelize accept; the v7.3.5 bench pin of 4 acceptors/cell
+(40 parked accept goroutines at GOMAXPROCS=5/NumCPU=10) measured
+~6% below acc1/cells1 on text c50 in the v7.3.6 VM A/B. Fiber has no
 per-IP cap in this config; `Concurrency` is its global ceiling.
+
+### Listen backlog (v7.3.5)
+
+Vayu previously inherited the OS backlog via net.Listen (darwin
+`kern.ipc.somaxconn` default 128) while fh's kernel defaults to
+backlog 4096 and Fiber/tcplisten requests somaxconn. Vayu now
+defaults `Config.ListenBacklog` to 1024 (bench pins 4096, matching
+fh); the kernel may still cap the queue at somaxconn — on darwin
+`sudo sysctl -w kern.ipc.somaxconn=4096` raises it for all three
+servers equally. The load generator's staggered ramp + redial
+makes legs robust either way.
 
 ### Handler payload types (identical bodies, idiomatic types)
 
@@ -203,6 +221,8 @@ own-plain overhead or as cost of the stronger guarantee.
   `Connection: close`, all workers dialed before the measured clock,
   0.7s warmup on fresh connections per shape. No TLS, loopback only.
 - Server order rotates per round; each server restarts per round.
+- Shape order rotates by round+server position (v7.3.6) so no
+  shape always eats the cold-server ramp or always runs warm.
 - Versions: fh `v0.0.39`, Fiber `v3.8.0` on fasthttp `v1.83.0`,
   Vayu local checkout; Go version printed in the environment header.
 

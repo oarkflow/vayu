@@ -3,12 +3,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 
-duration="${DURATION:-10s}"
+# SHORT=1: ~9-10min deciding sweep (c50/200/500, 5s, 3 runs,
+# text/json/param/secured). Explicit vars always win over SHORT.
+if [[ "${SHORT:-}" == "1" ]]; then
+	duration="${DURATION:-5s}"
+	concurrency="${CONCURRENCY:-50,200,500}"
+	runs="${runs:-${RUNS:-3}}"
+	shapes="${SHAPES:-text json param secured}"
+else
+	duration="${DURATION:-10s}"
+fi
 # CONCURRENCY: single value (back-compat, default 50) or comma sweep,
 # e.g. CONCURRENCY=10,50,200,500
-concurrency="${CONCURRENCY:-50}"
-runs="${RUNS:-3}"
-shapes="${SHAPES:-text json param echo secured}"
+concurrency="${concurrency:-${CONCURRENCY:-50}}"
+runs="${runs:-${RUNS:-3}}"
+shapes="${shapes:-${SHAPES:-text json param echo secured}}"
 server_gomaxprocs="${SERVER_GOMAXPROCS:-}"
 load_gomaxprocs="${LOAD_GOMAXPROCS:-}"
 vayu_port="${VAYU_PORT:-28081}"
@@ -47,6 +56,9 @@ go build -o "$workdir/vayu" ./cmd/vayu
 go build -o "$workdir/fh" ./cmd/fh
 go build -o "$workdir/gofiber" ./cmd/gofiber
 go build -o "$workdir/load" ./cmd/load
+go build -o "$workdir/summary" ./cmd/summary
+results="$workdir/results.txt"
+: >"$results"
 
 run_server() {
 	local name="$1"
@@ -91,8 +103,19 @@ run_server() {
 	fi
 
 	echo "server=$name concurrency=$conc"
+	echo "server=$name concurrency=$conc" >>"$results"
+	# Rotate shape order by round+server position (shape_offset set
+	# by the caller) so no shape always runs first on a cold server
+	# or last on a warm one — first-shape legs otherwise eat the
+	# frequency/GC ramp for every server, unevenly.
+	local shape_arr=($shapes)
+	local n_shapes=${#shape_arr[@]}
+	local shape_order=()
+	for ((k = 0; k < n_shapes; k++)); do
+		shape_order+=("${shape_arr[$(((k + shape_offset) % n_shapes))]}")
+	done
 	local shape
-	for shape in $shapes; do
+	for shape in "${shape_order[@]}"; do
 		# Credential header only on the secured shape; plain shapes stay
 		# byte-identical to the pre-secured bench.
 		local shape_header=""
@@ -112,9 +135,10 @@ run_server() {
 				-duration "$duration" -concurrency "$conc" -header "$shape_header") || leg_rc=$?
 		fi
 		echo "  $leg_out"
+		echo "  $leg_out" >>"$results"
 		if [[ "$leg_out" == *"validity=INVALID"* ]]; then
 			invalid=$((invalid + 1))
-			echo "  *** INVALID leg (server=$name shape=$shape concurrency=$conc): errors>0 or achieved_concurrency <90% of target — DO NOT RANK ***" >&2
+			echo "  *** INVALID leg (server=$name shape=$shape concurrency=$conc): error_rate>0.1% or achieved <90% — DO NOT RANK ***" >&2
 		fi
 		if ((leg_rc != 0)); then failures=$((failures + 1)); fi
 	done
@@ -131,7 +155,7 @@ echo "  server_gomaxprocs=${server_gomaxprocs:-default} load_gomaxprocs=${load_g
 echo "  cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown) fd_limit=$(ulimit -n)"
 echo "  load-bound check: if load_cpu_cores approaches load_gomaxprocs (or cpus when unset),"
 echo "  the load generator is the ceiling — rps is then a floor for all servers, not a ranking."
-echo "  validity: legs with errors>0 or achieved_concurrency <90% of target are marked"
+echo "  validity: legs with error_rate>0.1% or time-weighted achieved <90% of target are marked"
 echo "  validity=INVALID and counted in the summary — never rank an INVALID leg."
 echo
 
@@ -145,7 +169,10 @@ for conc in "${conc_list[@]}"; do
 			order=(gofiber fh vayu)
 		fi
 		echo "Round $i concurrency=$conc"
+		server_idx=0
 		for name in "${order[@]}"; do
+			shape_offset=$((i + server_idx))
+			server_idx=$((server_idx + 1))
 			case "$name" in
 				vayu) run_server vayu "$workdir/vayu" "127.0.0.1:$vayu_port" "http://127.0.0.1:$vayu_port" "$conc" ;;
 				fh) run_server fh "$workdir/fh" "127.0.0.1:$fh_port" "http://127.0.0.1:$fh_port" "$conc" ;;
@@ -155,8 +182,10 @@ for conc in "${conc_list[@]}"; do
 	done
 done
 
+"$workdir/summary" <"$results"
+echo "Paste ONLY the SUMMARY block above."
 if ((invalid > 0)); then
-	echo "WARNING: $invalid INVALID leg(s) (validity=INVALID above: errors>0 or achieved_concurrency <90% of target)." >&2
+	echo "WARNING: $invalid INVALID leg(s) (error_rate>0.1% or achieved <90% of target)." >&2
 	echo "WARNING: INVALID legs ran at reduced/unequal concurrency — exclude them from any ranking or median." >&2
 fi
 if ((failures > 0)); then

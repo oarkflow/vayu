@@ -40,7 +40,7 @@ type kqueueReactor struct {
 func (a *App) startEpoll(addr string) error { return a.startKqueue(addr) }
 
 func (a *App) startKqueue(addr string) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenBacklog(addr, a.cfg.ListenBacklog, false)
 	if err != nil {
 		return err
 	}

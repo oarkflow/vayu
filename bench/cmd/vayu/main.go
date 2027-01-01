@@ -48,6 +48,18 @@ func largePayload() vayu.Map {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:28081", "listen address")
 	authFile := flag.String("auth-file", "", "write secured-shape Authorization header line to this file")
+	// Transport A/B knobs (defaults = the pinned bench config in
+	// bench/README.md fairness audit; flags exist so a suspect knob
+	// can be isolated without editing code between legs).
+	cells := flag.Int("cells", -1, "Config.Cells")
+	// One acceptor per cell: cells already parallelize accept across
+	// GOMAXPROCS listeners; extra acceptors per listener only park
+	// goroutines on the same cores (v7.3.6 A/B: acc4 text c50
+	// medians ~6% below acc1/cells1 on the VM). Backlog 4096 +
+	// load-gen ramp/redial cover dial bursts.
+	acceptors := flag.Int("acceptors", 1, "Config.Acceptors")
+	backlog := flag.Int("backlog", 4096, "Config.ListenBacklog")
+	reactor := flag.String("reactor", "goroutine", "Config.Reactor")
 	flag.Parse()
 
 	// Secured shape: Kavach Require with HMAC cap verification. The cap
@@ -76,15 +88,17 @@ func main() {
 	writeAuthFile(*authFile, "Authorization: Cap "+capv.Token())
 
 	app := vayu.New(vayu.Config{
-		Cells:                 -1,
+		Cells:                 *cells,
 		DisableStartupMessage: true,
-		Reactor:               "goroutine",
+		Reactor:               *reactor,
 		// Fairness (bench/README.md "Fairness audit"): MaxConns /
 		// MaxConnsPerIP default to unlimited (0) outside Hardened;
 		// pin the same explicit 10,000-connection ceiling as the
 		// fh/Fiber bench servers. Admission is accept-time only and
 		// the engine is already "goroutine", so no path changes.
 		MaxConns:      10_000,
+		ListenBacklog: *backlog, // explicit deep queue vs dial bursts (darwin somaxconn default 128)
+		Acceptors:     *acceptors,
 		MaxConnsPerIP: 10_000,
 		Caps:          vayu.NewCapConfig(vayu.WithCapIssuer(issuer)),
 	})

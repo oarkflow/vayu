@@ -5,7 +5,7 @@ Fiber-like API, fast compiled router, n8n-style workflow/DAG pipelines,
 server-rendered pages, WebSocket, SSE, raw TCP/UDP — **standard library
 only** (`go.mod` has no `require` lines).
 
-> Status: v7.3.4 (Kavach security release + high-concurrency transport optimizations). See [docs/STATUS.md](docs/STATUS.md) for exactly what
+> Status: v7.3.6 (Kavach security release + high-concurrency transport + connection-churn + c50 latency fixes). See [docs/STATUS.md](docs/STATUS.md) for exactly what
 > is implemented and tested vs. the honest limits (io_uring multishot
 > runtime and external HTTP/3 interop still need validation on real
 > hardware; HTTP/3/QUIC itself is implemented — see `examples/http3`).
@@ -475,7 +475,7 @@ not fully true; v4.6 fixes it principle-wide and proves it with tests:
   breaker, audit log) under `middlewares.<snake_name>.<field>`, each
   honoring `.enabled`; call-site options override. Non-scalar params
   (users, rules, functions, stores, token lists) stay at call site.
-- **Version single source of truth:** `vayu.Version` = "7.3.4" (SBOM
+- **Version single source of truth:** `vayu.Version` = "7.3.6" (SBOM
   previously hardcoded 3.4.0, MCP 3.1.0; CLI/banner/docs now agree).
 - Bug fix found by new tests: `Ctx.HasResponseHeader` stayed true on
   pooled contexts after first use (broke repeat Compress).

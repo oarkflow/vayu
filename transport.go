@@ -74,7 +74,7 @@ func init() {
 			return err
 		}
 		app.registerListener(ln)
-		go app.acceptLoop(ln, nil)
+		app.startAcceptors(ln, nil)
 		signalUpgradeReady()
 		return nil
 	}})

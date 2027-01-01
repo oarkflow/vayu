@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"unsafe"
 )
@@ -24,7 +23,39 @@ var keySlicePool = sync.Pool{
 	},
 }
 
-type encFunc func(buf []byte, ptr unsafe.Pointer, escapeHTML bool) ([]byte, error)
+// encFlags carries the HTML-escape flag (bit 0), whether the value being
+// encoded is addressable (bit 1, which enables pointer-receiver marshalers as
+// in encoding/json) and the current nesting depth (bits 2+) through the encoder. The depth bounds recursion so cyclic values
+// produce an error, as in encoding/json, instead of overflowing the stack.
+type encFlags uint32
+
+const (
+	flagHTML       encFlags = 1
+	flagAddr       encFlags = 2
+	maxEncodeDepth          = 10000
+)
+
+func htmlFlags(on bool) encFlags {
+	if on {
+		return flagHTML
+	}
+	return 0
+}
+
+func (f encFlags) html() bool { return f&flagHTML != 0 }
+func (f encFlags) addr() bool { return f&flagAddr != 0 }
+
+// enter returns f one level deeper, or an error once nesting is implausibly
+// deep (almost certainly a cycle).
+func (f encFlags) enter() (encFlags, error) {
+	f += 4
+	if f>>2 > maxEncodeDepth {
+		return f, &UnsupportedValueError{Str: "encountered a cycle, or nesting deeper than 10000 levels"}
+	}
+	return f, nil
+}
+
+type encFunc func(buf []byte, ptr unsafe.Pointer, escapeHTML encFlags) ([]byte, error)
 type isEmptyFunc func(ptr unsafe.Pointer) bool
 
 type ptrStep struct {
@@ -34,15 +65,18 @@ type ptrStep struct {
 }
 
 type encField struct {
-	quotedColon []byte // e.g. `"id":`
-	offset      uintptr
-	steps       []ptrStep // used when embedded pointer indirection is needed
-	hasPtr      bool
-	omitEmpty   bool
-	asString    bool
-	typ         reflect.Type
-	enc         encFunc
-	isEmpty     isEmptyFunc
+	quotedColon    []byte // e.g. `"id":`, HTML-escaped name
+	quotedColonRaw []byte // same, with no HTML escaping
+	ptrQuoted      bool   // `,string` on a pointer field: nil encodes as null
+	isZero         isEmptyFunc
+	offset         uintptr
+	steps          []ptrStep // used when embedded pointer indirection is needed
+	hasPtr         bool
+	omitEmpty      bool
+	asString       bool
+	typ            reflect.Type
+	enc            encFunc
+	isEmpty        isEmptyFunc
 }
 
 type compiledStruct struct {
@@ -86,71 +120,50 @@ func isDirectIfaceType(t reflect.Type) bool {
 }
 
 func compileStruct(t reflect.Type) *compiledStruct {
-	cs := &compiledStruct{
-		directIface: isDirectIfaceType(t),
-	}
-	var walk func(t reflect.Type, baseOffset uintptr, steps []ptrStep, hasPtr bool)
-	walk = func(t reflect.Type, baseOffset uintptr, steps []ptrStep, hasPtr bool) {
-		for i := 0; i < t.NumField(); i++ {
-			f := t.Field(i)
-			if f.PkgPath != "" && !f.Anonymous {
-				continue
-			}
-			tag := f.Tag.Get("json")
-			if tag == "-" {
-				continue
-			}
-			name, opts := parseTag(tag)
-			off := baseOffset + f.Offset
-			if f.Anonymous && name == "" {
-				ft := f.Type
-				if ft.Kind() == reflect.Pointer {
-					ft = ft.Elem()
-					if ft.Kind() == reflect.Struct {
-						nextSteps := append(append([]ptrStep(nil), steps...), ptrStep{offset: off, deref: true, elemType: ft})
-						walk(ft, 0, nextSteps, true)
-						continue
-					}
-				} else if ft.Kind() == reflect.Struct {
-					walk(ft, off, steps, hasPtr)
-					continue
-				}
-			}
-			if name == "" {
-				name = f.Name
-			}
-			omitEmpty, asString := false, false
-			if opts != "" {
-				for _, opt := range strings.Split(opts, ",") {
-					switch opt {
-					case "omitempty":
-						omitEmpty = true
-					case "string":
-						asString = true
-					}
-				}
-			}
-			qc := append(appendString(nil, name, true), ':')
-			var fieldSteps []ptrStep
-			if hasPtr {
-				fieldSteps = append(append([]ptrStep(nil), steps...), ptrStep{offset: off, deref: false})
-			}
-			ef := encField{
-				quotedColon: qc,
-				offset:      off,
-				steps:       fieldSteps,
-				hasPtr:      hasPtr,
-				omitEmpty:   omitEmpty,
-				asString:    asString,
-				typ:         f.Type,
-				enc:         compileEncoder(f.Type),
-				isEmpty:     compileIsEmpty(f.Type),
-			}
-			cs.fields = append(cs.fields, ef)
+	cs := &compiledStruct{directIface: isDirectIfaceType(t)}
+	for _, f := range cachedStructFields(t) {
+		off, steps, hasPtr := fieldAccess(t, f.index)
+		ef := encField{
+			quotedColon:    append(appendString(nil, f.name, flagHTML), ':'),
+			quotedColonRaw: append(appendString(nil, f.name, 0), ':'),
+			offset:         off,
+			steps:          steps,
+			hasPtr:         hasPtr,
+			omitEmpty:      f.omitEmpty,
+			asString:       f.quoted,
+			ptrQuoted:      f.quoted && f.typ.Kind() == reflect.Pointer,
+			typ:            f.typ,
+			enc:            compileEncoder(f.typ),
+			isEmpty:        compileIsEmpty(f.typ),
 		}
+		if f.omitZero {
+			ef.isZero = compileIsZero(f.typ)
+		}
+		cs.fields = append(cs.fields, ef)
 	}
-	walk(t, 0, nil, false)
 	return cs
+}
+
+type isZeroer interface{ IsZero() bool }
+
+var isZeroerType = reflect.TypeOf((*isZeroer)(nil)).Elem()
+
+// compileIsZero implements the `omitzero` tag: a value is omitted when it is
+// the zero value of its type or its IsZero method reports true.
+func compileIsZero(t reflect.Type) isEmptyFunc {
+	switch {
+	case t.Implements(isZeroerType):
+		return func(p unsafe.Pointer) bool {
+			rv := reflect.NewAt(t, p).Elem()
+			if t.Kind() == reflect.Pointer && rv.IsNil() {
+				return true
+			}
+			return rv.Interface().(isZeroer).IsZero()
+		}
+	case t.Kind() != reflect.Pointer && reflect.PointerTo(t).Implements(isZeroerType):
+		return func(p unsafe.Pointer) bool { return reflect.NewAt(t, p).Interface().(isZeroer).IsZero() }
+	}
+	return func(p unsafe.Pointer) bool { return reflect.NewAt(t, p).Elem().IsZero() }
 }
 
 func compileIsEmpty(t reflect.Type) isEmptyFunc {
@@ -226,21 +239,60 @@ var (
 	rawMessageType      = reflect.TypeOf((RawMessage)(nil))
 )
 
+// compileEncoder returns the encoder for t. For a non-pointer type whose
+// pointer type implements Marshaler or TextMarshaler, the pointer-receiver
+// method is used when the value is addressable, as in encoding/json.
 func compileEncoder(t reflect.Type) encFunc {
+	base := compileEncoderBase(t)
+	if t.Kind() != reflect.Pointer && t.Kind() != reflect.Interface {
+		pt := reflect.PointerTo(t)
+		switch {
+		case !typeImplementsMarshaler(t) && typeImplementsMarshaler(pt):
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
+				if !escapeHTML.addr() {
+					return base(buf, p, escapeHTML)
+				}
+				m := reflect.NewAt(t, p).Interface().(Marshaler)
+				b, err := m.MarshalJSON()
+				if err != nil {
+					return buf, &MarshalerError{Type: pt, Err: err}
+				}
+				if err := validateMarshaled(b); err != nil {
+					return buf, &MarshalerError{Type: pt, Err: err}
+				}
+				return appendMarshaled(buf, b, escapeHTML), nil
+			}
+		case !typeImplementsMarshaler(t) && !typeImplementsTextMarshaler(t) && typeImplementsTextMarshaler(pt):
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
+				if !escapeHTML.addr() {
+					return base(buf, p, escapeHTML)
+				}
+				b, err := reflect.NewAt(t, p).Interface().(encoding.TextMarshaler).MarshalText()
+				if err != nil {
+					return buf, &MarshalerError{Type: pt, Err: err}
+				}
+				return appendStringBytes(buf, b, escapeHTML), nil
+			}
+		}
+	}
+	return base
+}
+
+func compileEncoderBase(t reflect.Type) encFunc {
 	if t == rawMessageType {
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rm := *(*RawMessage)(p)
 			if rm == nil {
 				return append(buf, "null"...), nil
 			}
-			if !Valid(rm) {
-				return buf, &MarshalerError{Type: t, Err: errors.New("unexpected end of JSON input")}
+			if err := validateMarshaled(rm); err != nil {
+				return buf, &MarshalerError{Type: t, Err: err}
 			}
-			return append(buf, rm...), nil
+			return appendMarshaled(buf, rm, escapeHTML), nil
 		}
 	}
-	if t == numberType {
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+	if isNumberType(t) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			s := *(*string)(p)
 			if s == "" {
 				return append(buf, '0'), nil
@@ -252,7 +304,7 @@ func compileEncoder(t reflect.Type) encFunc {
 		}
 	}
 	if t.Implements(appenderType) {
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
 			if t.Kind() == reflect.Pointer && rv.IsNil() {
 				return append(buf, "null"...), nil
@@ -266,7 +318,7 @@ func compileEncoder(t reflect.Type) encFunc {
 		}
 	}
 	if typeImplementsMarshaler(t) {
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
 			if t.Kind() == reflect.Pointer && rv.IsNil() {
 				return append(buf, "null"...), nil
@@ -276,14 +328,14 @@ func compileEncoder(t reflect.Type) encFunc {
 			if err != nil {
 				return buf, &MarshalerError{Type: t, Err: err}
 			}
-			if !Valid(b) {
-				return buf, &MarshalerError{Type: t, Err: errors.New("unexpected end of JSON input")}
+			if err := validateMarshaled(b); err != nil {
+				return buf, &MarshalerError{Type: t, Err: err}
 			}
-			return append(buf, b...), nil
+			return appendMarshaled(buf, b, escapeHTML), nil
 		}
 	}
 	if typeImplementsTextMarshaler(t) {
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
 			if t.Kind() == reflect.Pointer && rv.IsNil() {
 				return append(buf, "null"...), nil
@@ -298,79 +350,79 @@ func compileEncoder(t reflect.Type) encFunc {
 	}
 	switch t.Kind() {
 	case reflect.String:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return appendString(buf, *(*string)(p), escapeHTML), nil
 		}
 	case reflect.Bool:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			if *(*bool)(p) {
 				return append(buf, "true"...), nil
 			}
 			return append(buf, "false"...), nil
 		}
 	case reflect.Int:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendInt(buf, int64(*(*int)(p)), 10), nil
 		}
 	case reflect.Int8:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendInt(buf, int64(*(*int8)(p)), 10), nil
 		}
 	case reflect.Int16:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendInt(buf, int64(*(*int16)(p)), 10), nil
 		}
 	case reflect.Int32:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendInt(buf, int64(*(*int32)(p)), 10), nil
 		}
 	case reflect.Int64:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendInt(buf, *(*int64)(p), 10), nil
 		}
 	case reflect.Uint:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, uint64(*(*uint)(p)), 10), nil
 		}
 	case reflect.Uint8:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, uint64(*(*uint8)(p)), 10), nil
 		}
 	case reflect.Uint16:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, uint64(*(*uint16)(p)), 10), nil
 		}
 	case reflect.Uint32:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, uint64(*(*uint32)(p)), 10), nil
 		}
 	case reflect.Uint64:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, *(*uint64)(p), 10), nil
 		}
 	case reflect.Uintptr:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return strconv.AppendUint(buf, uint64(*(*uintptr)(p)), 10), nil
 		}
 	case reflect.Float32:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			f := float64(*(*float32)(p))
 			if math.IsInf(f, 0) || math.IsNaN(f) {
-				return buf, errors.New("json: unsupported value: " + strconv.FormatFloat(f, 'g', -1, 64))
+				return buf, unsupportedFloat(f)
 			}
-			return strconv.AppendFloat(buf, f, 'g', -1, 32), nil
+			return appendFloatBits(buf, f, 32), nil
 		}
 	case reflect.Float64:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			f := *(*float64)(p)
 			if math.IsInf(f, 0) || math.IsNaN(f) {
-				return buf, errors.New("json: unsupported value: " + strconv.FormatFloat(f, 'g', -1, 64))
+				return buf, unsupportedFloat(f)
 			}
 			return appendFloat(buf, f), nil
 		}
 	case reflect.Slice:
 		if t == sliceStringType {
-			return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 				ss := *(*[]string)(p)
 				if ss == nil {
 					return append(buf, "null"...), nil
@@ -386,7 +438,7 @@ func compileEncoder(t reflect.Type) encFunc {
 			}
 		}
 		if t == sliceByteType || t.Elem().Kind() == reflect.Uint8 {
-			return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 				b := *(*[]byte)(p)
 				if b == nil {
 					return append(buf, "null"...), nil
@@ -397,8 +449,8 @@ func compileEncoder(t reflect.Type) encFunc {
 		elemType := t.Elem()
 		elemSize := elemType.Size()
 		// Avoid infinite recursion for self-referential types by resolving lazily if needed
-		var elemEnc encFunc
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		getElemEnc := sync.OnceValue(func() encFunc { return compileEncoder(elemType) })
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			type sliceHdr struct {
 				data unsafe.Pointer
 				len  int
@@ -408,9 +460,12 @@ func compileEncoder(t reflect.Type) encFunc {
 			if sh.data == nil {
 				return append(buf, "null"...), nil
 			}
-			if elemEnc == nil {
-				elemEnc = compileEncoder(elemType)
+			escapeHTML, err := escapeHTML.enter()
+			if err != nil {
+				return buf, err
 			}
+			escapeHTML |= flagAddr // slice elements are addressable
+			elemEnc := getElemEnc()
 			buf = append(buf, '[')
 			for i := 0; i < sh.len; i++ {
 				if i > 0 {
@@ -426,7 +481,7 @@ func compileEncoder(t reflect.Type) encFunc {
 		}
 	case reflect.Map:
 		if t == mapStringAnyType {
-			return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 				m := *(*map[string]any)(p)
 				if m == nil {
 					return append(buf, "null"...), nil
@@ -435,7 +490,7 @@ func compileEncoder(t reflect.Type) encFunc {
 			}
 		}
 		if t == mapStringStringType {
-			return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+			return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 				m := *(*map[string]string)(p)
 				if m == nil {
 					return append(buf, "null"...), nil
@@ -443,15 +498,20 @@ func compileEncoder(t reflect.Type) encFunc {
 				return appendMapString(buf, m, escapeHTML), nil
 			}
 		}
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
 			return appendValue(buf, rv, escapeHTML)
 		}
 	case reflect.Interface:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			if (*eface)(p).typ == nil {
 				return append(buf, "null"...), nil
 			}
+			escapeHTML, err := escapeHTML.enter()
+			if err != nil {
+				return buf, err
+			}
+			escapeHTML &^= flagAddr // interface contents are not addressable
 			if t.NumMethod() == 0 {
 				return appendAny(buf, *(*any)(p), escapeHTML)
 			}
@@ -460,30 +520,32 @@ func compileEncoder(t reflect.Type) encFunc {
 		}
 	case reflect.Pointer:
 		elemType := t.Elem()
-		var elemEnc encFunc
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		getElemEnc := sync.OnceValue(func() encFunc { return compileEncoder(elemType) })
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			ptr := *(*unsafe.Pointer)(p)
 			if ptr == nil {
 				return append(buf, "null"...), nil
 			}
-			if elemEnc == nil {
-				elemEnc = compileEncoder(elemType)
+			escapeHTML, err := escapeHTML.enter()
+			if err != nil {
+				return buf, err
 			}
-			return elemEnc(buf, ptr, escapeHTML)
+			elemEnc := getElemEnc()
+			return elemEnc(buf, ptr, escapeHTML|flagAddr)
 		}
 	case reflect.Struct:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			return appendCompiledStruct(buf, getCompiledStruct(t), p, escapeHTML)
 		}
 	default:
-		return func(buf []byte, p unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+		return func(buf []byte, p unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 			rv := reflect.NewAt(t, p).Elem()
 			return appendValue(buf, rv, escapeHTML)
 		}
 	}
 }
 
-func appendCompiledStruct(buf []byte, cs *compiledStruct, base unsafe.Pointer, escapeHTML bool) ([]byte, error) {
+func appendCompiledStruct(buf []byte, cs *compiledStruct, base unsafe.Pointer, escapeHTML encFlags) ([]byte, error) {
 	buf = append(buf, '{')
 	first := true
 	for i := range cs.fields {
@@ -509,13 +571,24 @@ func appendCompiledStruct(buf []byte, cs *compiledStruct, base unsafe.Pointer, e
 		if f.omitEmpty && f.isEmpty(fp) {
 			continue
 		}
+		if f.isZero != nil && f.isZero(fp) {
+			continue
+		}
 		if !first {
 			buf = append(buf, ',')
 		}
 		first = false
-		buf = append(buf, f.quotedColon...)
+		if escapeHTML.html() {
+			buf = append(buf, f.quotedColon...)
+		} else {
+			buf = append(buf, f.quotedColonRaw...)
+		}
 		var err error
 		if f.asString {
+			if f.ptrQuoted && *(*unsafe.Pointer)(fp) == nil {
+				buf = append(buf, "null"...)
+				continue
+			}
 			var tmp [64]byte
 			inner, err := f.enc(tmp[:0], fp, escapeHTML)
 			if err != nil {
@@ -532,7 +605,7 @@ func appendCompiledStruct(buf []byte, cs *compiledStruct, base unsafe.Pointer, e
 	return append(buf, '}'), nil
 }
 
-func appendMapAny(buf []byte, m map[string]any, escapeHTML bool) ([]byte, error) {
+func appendMapAny(buf []byte, m map[string]any, escapeHTML encFlags) ([]byte, error) {
 	n := len(m)
 	if n == 0 {
 		return append(buf, "{}"...), nil
@@ -608,7 +681,7 @@ func appendMapAny(buf []byte, m map[string]any, escapeHTML bool) ([]byte, error)
 	return append(buf, '}'), nil
 }
 
-func appendMapString(buf []byte, m map[string]string, escapeHTML bool) []byte {
+func appendMapString(buf []byte, m map[string]string, escapeHTML encFlags) []byte {
 	n := len(m)
 	if n == 0 {
 		return append(buf, "{}"...)

@@ -44,7 +44,7 @@ const (
 
 // Version is the Vayu release version (single source of truth:
 // SBOM, MCP manifest, CLI and banner all read it).
-const Version = "7.3.4"
+const Version = "7.3.6"
 
 // Config configures an App. Zero values get production defaults.
 type Config struct {
@@ -73,6 +73,8 @@ type Config struct {
 	QUICMaxEarlyData            int           // >0 enables 0-RTT session tickets
 	QPACKCapacity               int           // QPACK dynamic table capacity (0 = static only)
 	MaxConns                    int           // max concurrent TCP connections (0 = unlimited, 100000 under Hardened)
+	ListenBacklog               int           // TCP listen backlog (0 = 1024, negative = OS default via net.Listen; kernel may cap, e.g. darwin somaxconn)
+	Acceptors                   int           // accept-loop goroutines per listener (0 = 1, max 64)
 	MaxConnsPerIP               int           // max concurrent connections per source IP (0 = unlimited; set behind no proxy)
 	MaxInFlight                 int64         // max concurrent in-flight requests (0 = unlimited)
 	InFlightShards              int           // in-flight counter shards (0 = 32, rounded up to a power of two, max 256; 1 = single counter)
@@ -86,7 +88,7 @@ type Config struct {
 	OCSPStaple                  []byte        // DER OCSP response stapled to TLS cert
 	ECHKeys                     []byte        // ECH config list
 	ECHPrivateKey               []byte        // ECH private key (DER)
-	Cells                       int           // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 NumCPU (Linux)
+	Cells                       int           // SO_REUSEPORT acceptors: 0/1 single, >1 n, -1 GOMAXPROCS
 	Transport                   string        // extensible transport name (RegisterTransport); empty = platform default
 	Reactor                     string        // "" = epoll on Linux (fast default); "goroutine" opt-out; "io_uring"
 	ReactorInline               bool          // run handlers on reactor goroutine (fast, handlers must not block)

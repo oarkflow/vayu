@@ -25,7 +25,7 @@ func (a *App) listenTCP(addr string) (net.Listener, error) {
 		return nil, err
 	}
 	if ln == nil {
-		if ln, err = net.Listen("tcp", addr); err != nil {
+		if ln, err = listenBacklog(addr, a.cfg.ListenBacklog, false); err != nil {
 			return nil, err
 		}
 	}

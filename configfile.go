@@ -29,6 +29,8 @@ type FileConfig struct {
 	Cells             int    `json:"cells"`
 	Reactor           string `json:"reactor"`
 	MaxConns          int    `json:"maxConns"`
+	ListenBacklog     int    `json:"listenBacklog"`
+	Acceptors         int    `json:"acceptors"`
 	ReadTimeoutSec    int    `json:"readTimeoutSec"`
 	WriteTimeoutSec   int    `json:"writeTimeoutSec"`
 	IdleTimeoutSec    int    `json:"idleTimeoutSec"`
@@ -144,6 +146,7 @@ func LoadFileConfigOpts(path string, opts ...FileConfigOption) (*FileConfig, err
 func (fc *FileConfig) AppConfig() Config {
 	cfg := Config{
 		Cells: fc.Cells, Reactor: fc.Reactor, MaxConns: fc.MaxConns,
+		ListenBacklog: fc.ListenBacklog, Acceptors: fc.Acceptors,
 		AltSvc: fc.AltSvc, Hardened: fc.Hardened,
 		HardenedNoAuth: fc.HardenedNoAuth, AllowPlainHTTP: fc.AllowPlainHTTP,
 		AllowUnknownConfigKeys: fc.AllowUnknownKeys,

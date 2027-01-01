@@ -137,7 +137,7 @@ type uringReactor struct {
 }
 
 func (a *App) startIOUring(addr string) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenBacklog(addr, a.cfg.ListenBacklog, false)
 	if err != nil {
 		return err
 	}

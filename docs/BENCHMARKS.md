@@ -1,5 +1,119 @@
 # Benchmarks
 
+## v7.3.6: c50 latency (cells/acceptors) + shape rotation
+
+Diagnosis of the v7.3.5 Mac c50 text/json gap: dispatch micro
+was unchanged (~400ns static JSON, text 0 allocs), so the gap
+was scheduling, not handler work. Two suspects confirmed by VM
+A/B (c50, 3 rounds, GOMAXPROCS 2/2, medians): bench pinned
+`Acceptors: 4` per cell and `Cells: -1` resolved to NumCPU —
+on Sujit's Mac that is 10 cells × 4 = 40 parked accept
+goroutines under SERVER_GOMAXPROCS=5. VM medians text/json:
+base (cells=NumCPU, acc4) 61,048/60,045; acc1 64,596/61,187;
+cells1+acc1 64,774/60,181; fh 58,326/54,544; Fiber
+61,131/60,544. Fixes: `Cells: -1` now resolves to GOMAXPROCS
+(production default too — extra cells beyond process
+parallelism only add parked acceptors), bench pins 1
+acceptor/cell (backlog 4096 + ramp/redial cover bursts),
+run.sh rotates shape order by round+server so no shape always
+eats the cold-server ramp, bench vayu gained transport A/B
+flags (`-cells/-acceptors/-backlog/-reactor`, defaults = pinned
+config).
+
+VM SHORT-equivalent (linux, c50/200/500, 3s, 3 runs,
+GOMAXPROCS 2/2, 0 invalid legs) medians: c50 text Vayu 64,358
+led (fh 54,474, Fiber 62,023), json 62,366 led, param 60,496
+led, secured Fiber 56,237 vs Vayu 53,827 (spreads overlap);
+c200 Vayu led json/param, text Fiber tie, secured Fiber;
+c500 Vayu led json/param/secured, text Fiber. VM is
+steal-bound with wide spreads — directional only, no win
+claimed inside noise; Mac SHORT rerun decides c50.
+
+## v7.3.5 Mac SHORT run (Sujit, 2027-01-01) — churn fix confirmed
+
+darwin/arm64, go1.27.5, SERVER/LOAD GOMAXPROCS 5/5, 5s legs,
+3 runs, shapes text/json/param/secured, fh v0.0.39, Fiber v3.8.0.
+**Zero errors, 0 invalid legs at c50/c200/c500** — the v7.3.5
+redial/ramp/backlog fixes held on his Mac (v7.3.4 run had
+hundreds of dial errors and collapsed achieved concurrency).
+Medians of valid legs, req/s:
+
+| Conc | Shape | Vayu | fh | Fiber | Winner |
+|---|---|---|---|---|---|
+| 50 | text | 79,540 | **84,349** | 81,685 | fh |
+| 50 | json | 78,446 | 81,802 | **84,384** | Fiber |
+| 50 | param | 83,283 | 83,530 | 81,177 | tie |
+| 50 | secured | 80,783 | 81,961 | 81,053 | tie |
+| 200 | text | **85,229** | 80,120 | 78,979 | Vayu |
+| 200 | json | **85,871** | 82,394 | 82,936 | Vayu |
+| 200 | param | **86,137** | 84,216 | 83,728 | Vayu |
+| 200 | secured | **84,898** | 84,065 | 81,131 | Vayu (tie fh) |
+| 500 | text | **83,065** | 80,528 | 82,244 | Vayu (tie) |
+| 500 | json | **84,713** | 81,044 | 83,878 | Vayu (tie) |
+| 500 | param | **84,602** | 78,256 | 81,767 | Vayu |
+| 500 | secured | 79,434 | **81,614** | 80,259 | fh (tie) |
+
+Caveats: 5s legs / 3 runs and machine variance are large (fh text
+c50 spread 75,521–87,301; Vayu json c50 rounds 78.4/78.4/85.7k),
+all servers compress near the ~85k loopback ceiling, and c50 is
+latency-bound (p50 ~590µs). Vayu c50 text rounds were
+consistently 78.7–81.0k vs 85,138 in the v7.3.2 10s/5-run sweep
+while fh/Fiber stayed similar — that c50 text/json gap is the
+v7.3.6 lever. Secured is Kavach cap vs fh/Fiber static bearer
+(not same work; see bench/README.md fairness audit).
+
+## v7.3.5: connection-churn fix (load gen + listen backlog)
+
+Sujit's v7.3.4 Mac sweep (2027-01-01, darwin/arm64, 5/5
+GOMAXPROCS, 10s, 5 rounds; paste truncated at c500 round 4)
+medians, req/s:
+
+Concurrency 10: text Vayu 70,320 / fh 66,778 / Fiber 66,728;
+json 70,304 / 68,528 / 66,894; param 70,593 / **72,183** / 65,994;
+echo 69,388 / **71,247** / 66,384; secured **72,488** / 66,663 /
+68,697 (Vayu secured leads c10 after the v7.3.3 optimization).
+Concurrency 50: text 82,160 / **83,595** / 82,444; json 83,240 /
+83,163 / **83,559**; param **84,315** / 80,823 / 83,240; echo
+**83,416** / 82,735 / 82,791; secured 83,574 / 83,518 / **84,363**
+(Fiber +0.9%). Contamination caveat: several legs collapse across
+ALL servers (load_cpu_cores 1.2-1.6 vs ~2.5, p95 4-11ms, p99
+10-50ms) — machine contention/throttling, medians contaminated.
+c200: Vayu io_errors 7-47 on several legs (text INVALID 3/5
+rounds), fh/Fiber mostly clean; valid medians Fiber ~84-85k
+leading, Vayu ~83-85k. c500: dial_errors in the hundreds for all
+three, achieved concurrency collapsed — most legs INVALID,
+unrankable. Full sweep ~50min: too long.
+
+Root causes found in code (v7.3.5 fixes):
+1. Load workers exited on first dial/io error — concurrency never
+   recovered (347 dial errors = achieved 153 all leg). Now workers
+   redial with jittered backoff, ramp staggered, warmup on the
+   same connections (no TIME_WAIT churn), achieved concurrency is
+   time-weighted, validity = error_rate >0.1% or achieved <90%.
+2. Vayu used net.Listen everywhere = OS backlog (darwin
+   kern.ipc.somaxconn default 128) vs 500 simultaneous dials; fh
+   kernel defaults backlog 4096, Fiber/tcplisten uses somaxconn.
+   Now Config.ListenBacklog (default 1024, raw listen(2) on
+   linux/darwin, negative = OS default) + Config.Acceptors
+   (bench: 4096/4). Operators on darwin may still need
+   `sudo sysctl -w kern.ipc.somaxconn=4096` — the kernel caps the
+   queue regardless of the requested backlog.
+3. run.sh prints a compact SUMMARY (valid-leg medians, winner,
+   spread, invalid counts) — paste only that. SHORT=1 runs the
+   deciding sweep in ~9-10min (c50/200/500, 5s, 3 runs,
+   text/json/param/secured).
+
+VM verify (linux, c200+c500, text+secured, 3s, 2 rounds): zero
+errors on every leg for all three servers, achieved_mean
+>=498.9/500, summary auto-printed. Medians: c200 text Vayu 63,648
+led, secured Fiber 55,302 vs Vayu 54,318 (within 2%, tie); c500
+text Fiber 64,447 / fh 60,014 / Vayu 57,704, secured Fiber 56,198
+/ Vayu 54,694 / fh 52,280. VM steal-bound (p95 ~64ms all servers)
+— churn fix proven, ranking is not; Mac SHORT rerun decides.
+Fault-injection proof: server killing every conn after 100
+requests held achieved_mean 49.3/50 with redial (old generator
+collapsed to 0), error_rate 0.99% correctly INVALID.
+
 ## v7.3.4: high-concurrency transport + bench fairness
 
 Bench fairness fix: fh v0.0.39 `fh.New()` defaults to production

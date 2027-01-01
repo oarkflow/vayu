@@ -5,11 +5,29 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// Cells=-1 must resolve to GOMAXPROCS, not NumCPU: extra cells
+// beyond the process parallelism only add parked acceptors.
+func TestCellCountAutoIsGOMAXPROCS(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	runtime.GOMAXPROCS(2)
+	app := New(Config{Cells: -1})
+	if got := app.cellCount(); got != 2 {
+		t.Fatalf("Cells=-1 with GOMAXPROCS=2: cellCount=%d, want 2", got)
+	}
+	if got := New(Config{Cells: 3}).cellCount(); got != 3 {
+		t.Fatalf("Cells=3: cellCount=%d, want 3", got)
+	}
+	if got := New(Config{}).cellCount(); got != 1 {
+		t.Fatalf("Cells=0: cellCount=%d, want 1", got)
+	}
+}
 
 func TestCellsReusePort(t *testing.T) {
 	app := New(Config{Cells: 2})

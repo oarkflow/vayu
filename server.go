@@ -196,7 +196,7 @@ func (a *App) StartTLSConfig(addr string, tc *tls.Config) error {
 	}
 	ln := tls.NewListener(raw, tc)
 	a.registerListener(ln)
-	go a.acceptLoop(ln, tc)
+	a.startAcceptors(ln, tc)
 	signalUpgradeReady()
 	return nil
 }
@@ -210,16 +210,42 @@ func (a *App) registerListener(ln net.Listener) {
 	a.startRawServices()
 }
 
+// startAcceptors runs cfg.Acceptors accept loops on ln (default 1).
+// Multiple acceptors drain a deep backlog faster after connection
+// bursts (e.g. 500 simultaneous dials against a 128-deep darwin
+// somaxconn queue); Go's netpoller wakes one waiter per readiness
+// event, so this does not thundering-herd.
+func (a *App) startAcceptors(ln net.Listener, tc *tls.Config) {
+	n := a.cfg.Acceptors
+	if n <= 0 {
+		n = 1
+	}
+	if n > 64 {
+		n = 64
+	}
+	for i := 0; i < n; i++ {
+		go a.acceptLoop(ln, tc)
+	}
+}
+
 func (a *App) acceptLoop(ln net.Listener, tc *tls.Config) {
+	backoff := time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if a.isClosing() {
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			// Temporary accept errors (EMFILE/ENFILE under fd
+			// pressure, ECONNABORTED from a reset queued conn)
+			// must not spin or kill the loop: bounded backoff.
+			time.Sleep(backoff)
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
+		backoff = time.Millisecond
 		if !a.admitConn(conn) {
 			// Shed load: 503 + close rather than queue unboundedly.
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))

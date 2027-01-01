@@ -24,6 +24,7 @@ type decField struct {
 }
 
 type compiledDecStruct struct {
+	typ    reflect.Type
 	fields []decField
 	byName map[string]int
 	byFold map[string]int
@@ -41,70 +42,44 @@ func getCompiledDecStruct(t reflect.Type) *compiledDecStruct {
 }
 
 func compileDecStruct(t reflect.Type) *compiledDecStruct {
-	cs := &compiledDecStruct{}
-	var walk func(t reflect.Type, baseOffset uintptr, steps []ptrStep, hasPtr bool)
-	walk = func(t reflect.Type, baseOffset uintptr, steps []ptrStep, hasPtr bool) {
-		for i := 0; i < t.NumField(); i++ {
-			f := t.Field(i)
-			if f.PkgPath != "" && !f.Anonymous {
-				continue
-			}
-			tag := f.Tag.Get("json")
-			if tag == "-" {
-				continue
-			}
-			name, opts := parseTag(tag)
-			off := baseOffset + f.Offset
-			if f.Anonymous && name == "" {
-				ft := f.Type
-				if ft.Kind() == reflect.Pointer {
-					ft = ft.Elem()
-					if ft.Kind() == reflect.Struct {
-						nextSteps := append(append([]ptrStep(nil), steps...), ptrStep{offset: off, deref: true, elemType: ft})
-						walk(ft, 0, nextSteps, true)
-						continue
-					}
-				} else if ft.Kind() == reflect.Struct {
-					walk(ft, off, steps, hasPtr)
-					continue
-				}
-			}
-			if name == "" {
-				name = f.Name
-			}
-			asString := false
-			if opts != "" {
-				for _, opt := range strings.Split(opts, ",") {
-					if opt == "string" {
-						asString = true
-					}
-				}
-			}
-			var fieldSteps []ptrStep
-			if hasPtr {
-				fieldSteps = append(append([]ptrStep(nil), steps...), ptrStep{offset: off, deref: false})
-			}
-			cs.fields = append(cs.fields, decField{
-				name:     name,
-				offset:   off,
-				steps:    fieldSteps,
-				hasPtr:   hasPtr,
-				asString: asString,
-				typ:      f.Type,
-				dec:      compileDecoder(f.Type),
-			})
-		}
+	cs := &compiledDecStruct{typ: t}
+	for _, f := range cachedStructFields(t) {
+		off, steps, hasPtr := fieldAccess(t, f.index)
+		cs.fields = append(cs.fields, decField{
+			name:     f.name,
+			offset:   off,
+			steps:    steps,
+			hasPtr:   hasPtr,
+			asString: f.quoted,
+			typ:      f.typ,
+			dec:      compileDecoder(f.typ),
+		})
 	}
-	walk(t, 0, nil, false)
 	if len(cs.fields) > 8 {
 		cs.byName = make(map[string]int, len(cs.fields))
 		cs.byFold = make(map[string]int, len(cs.fields))
 		for i := range cs.fields {
 			cs.byName[cs.fields[i].name] = i
-			cs.byFold[strings.ToLower(cs.fields[i].name)] = i
+			k := foldKey(cs.fields[i].name)
+			if _, dup := cs.byFold[k]; !dup {
+				cs.byFold[k] = i
+			}
 		}
 	}
 	return cs
+}
+
+// findHint is find with a guess: JSON objects usually list their keys in
+// struct order, so the field after the previous match is tried first.
+func (cs *compiledDecStruct) findHint(key string, hint int) (*decField, int) {
+	if hint < len(cs.fields) && cs.fields[hint].name == key {
+		return &cs.fields[hint], hint + 1
+	}
+	f := cs.find(key)
+	if f == nil {
+		return nil, hint
+	}
+	return f, int(uintptr(unsafe.Pointer(f))-uintptr(unsafe.Pointer(&cs.fields[0])))/int(unsafe.Sizeof(cs.fields[0])) + 1
 }
 
 func (cs *compiledDecStruct) find(key string) *decField {
@@ -124,7 +99,7 @@ func (cs *compiledDecStruct) find(key string) *decField {
 	if i, ok := cs.byName[key]; ok {
 		return &cs.fields[i]
 	}
-	if i, ok := cs.byFold[strings.ToLower(key)]; ok {
+	if i, ok := cs.byFold[foldKey(key)]; ok {
 		return &cs.fields[i]
 	}
 	return nil
@@ -139,7 +114,7 @@ func compileDecoder(t reflect.Type) decFunc {
 	}
 	switch t.Kind() {
 	case reflect.String:
-		if t == numberType {
+		if isNumberType(t) {
 			return func(d *decoder, p unsafe.Pointer) error {
 				rv := reflect.NewAt(t, p).Elem()
 				return d.value(rv)
@@ -356,6 +331,16 @@ func valueKindName(c byte) string {
 }
 
 func (d *decoder) decodeCompiledStruct(cs *compiledDecStruct, base unsafe.Pointer) error {
+	if err := d.enter(); err != nil {
+		return err
+	}
+	err := d.decodeCompiledStructInner(cs, base)
+	d.depth--
+	return err
+}
+
+func (d *decoder) decodeCompiledStructInner(cs *compiledDecStruct, base unsafe.Pointer) error {
+	hint := 0
 	d.pos++ // '{'
 	d.skipWS()
 	if d.pos < len(d.data) && d.data[d.pos] == '}' {
@@ -376,10 +361,11 @@ func (d *decoder) decodeCompiledStruct(cs *compiledDecStruct, base unsafe.Pointe
 			return d.err("invalid character after object key")
 		}
 		d.pos++
-		f := cs.find(key)
+		var f *decField
+		f, hint = cs.findHint(key, hint)
 		if f == nil {
 			if d.disallowUnknown {
-				return fmt.Errorf("json: unknown field %q", key)
+				d.saveError(fmt.Errorf("json: unknown field %q", key))
 			}
 			if err := d.skipValue(); err != nil {
 				return err
@@ -391,21 +377,15 @@ func (d *decoder) decodeCompiledStruct(cs *compiledDecStruct, base unsafe.Pointe
 			} else {
 				fp = d.resolveStepsAlloc(base, f)
 			}
-			if f.asString {
-				d.skipWS()
-				if d.pos < len(d.data) && d.data[d.pos] == '"' {
-					s, err := d.string()
-					if err != nil {
-						return err
-					}
-					sub := decoder{data: []byte(s), useNumber: d.useNumber}
-					if err := f.dec(&sub, fp); err != nil {
-						return err
-					}
-				} else if err := f.dec(d, fp); err != nil {
-					return err
-				}
-			} else if err := f.dec(d, fp); err != nil {
+			d.skipWS()
+			start := d.pos
+			d.fieldStack = append(d.fieldStack, fieldCtx{cs, f})
+			err := d.decodeField(f, fp)
+			if err != nil {
+				err = d.childErr(start, err)
+			}
+			d.fieldStack = d.fieldStack[:len(d.fieldStack)-1]
+			if err != nil {
 				return err
 			}
 		}
